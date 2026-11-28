@@ -4934,9 +4934,12 @@ type CommandResponse struct {
 	// the command was written to LinuxCNC's command queue, but the task had
 	// not echoed it after LinuxCNC's own wait of about 5 seconds, so the task
 	// is not answering. The command is not withdrawn: it stays in the queue
-	// and runs when the task answers again. Unset when the server cannot tell:
+	// and runs when the task answers again, unless that LinuxCNC has shut
+	// down or been restarted meanwhile. Unset when the server cannot tell:
 	// nothing was dispatched, the LinuxCNC bindings on the server do not
-	// expose the serial, or the server is older than this field. It does not
+	// expose the serial, the server's status turned out to belong to another
+	// LinuxCNC than the one that took the command (the server then stops),
+	// or the server is older than this field. It does not
 	// change status: RCS_DONE still means "dispatched". For a command sent as
 	// several LinuxCNC messages it describes the last one LinuxCNC took.
 	Acknowledged *bool `protobuf:"varint,5,opt,name=acknowledged,proto3,oneof" json:"acknowledged,omitempty"`

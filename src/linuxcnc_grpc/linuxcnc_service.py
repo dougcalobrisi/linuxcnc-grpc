@@ -5,6 +5,7 @@ Provides real LinuxCNC machine control and status via gRPC.
 Requires the linuxcnc Python module and a running LinuxCNC instance.
 """
 
+import ctypes
 import errno
 import math
 import os
@@ -29,7 +30,14 @@ from linuxcnc_pb import linuxcnc_pb2, linuxcnc_pb2_grpc
 from .linuxcnc_mapper import LinuxCNCMapper
 from .machine_config import build_machine_config
 from .error_broker import BufferedError, ErrorBroker, ERROR_CHANNEL_ON_DEMAND
-from .command_helper import CommandNotHandedOver, HelperCommandChannel
+from .command_helper import (
+    ADMIT_THROUGH_CURRENT_HELPER,
+    ADMIT_THROUGH_FRESH_HELPER,
+    REFUSE,
+    CommandNotHandedOver,
+    HelperCommandChannel,
+)
+from . import linuxcnc_instance
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +49,22 @@ MAX_RECONNECT_INTERVAL = 30  # seconds
 # a minute after starting LinuxCNC.
 MAX_WAIT_FOR_LINUXCNC_INTERVAL = 5.0  # seconds
 # The reachability check runs in a separate Python process (see
-# _linuxcnc_is_reachable for why). This is that process's whole program.
-REACHABILITY_PROBE_CODE = "import linuxcnc; linuxcnc.stat().poll()"
+# _linuxcnc_is_reachable for why). This is that process's whole program. It
+# polls twice: the first poll in a process also opens LinuxCNC's tool table
+# memory, and if that is not there yet (LinuxCNC still starting) the poll
+# succeeds but every later poll in the process fails (see
+# _linuxcnc_is_reachable). Only the second poll shows that. It ends with
+# os._exit, so its stat object is never destroyed (see _never_destroy): a
+# probe made while LinuxCNC is being restarted can hold the old status.
+REACHABILITY_PROBE_CODE = (
+    "import os\n"
+    "try:\n"
+    "    import linuxcnc\n"
+    "    s = linuxcnc.stat(); s.poll(); s.poll()\n"
+    "except BaseException:\n"
+    "    os._exit(1)\n"
+    "os._exit(0)\n"
+)
 REACHABILITY_PROBE_TIMEOUT = 10.0  # seconds
 # How many times the waiting thread tries to connect after a check found
 # LinuxCNC running. One failed attempt normally leaves the linuxcnc module
@@ -61,6 +83,23 @@ CLOSE_LOCK_TIMEOUT = 1.0  # seconds
 # Longest close() waits for the waiting thread to end.
 CLOSE_JOIN_TIMEOUT = 2.0  # seconds
 
+# A status poll that fails with anything but linuxcnc.error this many times
+# in a row, over at least MIN_STATUS_POLL_FAILURE_SPAN, means the status
+# channel is broken for good: measured on the 2.9 simulator, a server that
+# connected while LinuxCNC was being restarted got SystemError from every
+# poll and never recovered. A single odd failure must not stop the server,
+# hence both a count and a time span. Every poll counts, whichever RPC or
+# thread makes it; a successful one starts the count again.
+MAX_CONSECUTIVE_STATUS_POLL_FAILURES = 5
+MIN_STATUS_POLL_FAILURE_SPAN = 2.0  # seconds
+# How often the instance watch thread (start_watching_linuxcnc_instance)
+# looks whether the LinuxCNC this process is attached to still exists. Each
+# look reads two small /proc files and polls the status once.
+LINUXCNC_INSTANCE_CHECK_INTERVAL = 2.0  # seconds
+# Where LinuxCNC's packages put the NML file, used when neither the linuxcnc
+# module nor the INI file names one.
+DEFAULT_NML_FILE = "/usr/share/linuxcnc/linuxcnc.nml"
+
 # What the servicer keeps as LinuxCNC's version when the linuxcnc module does
 # not give one. LinuxCNCStatus.version reports it as it is (1.0 behaviour);
 # GetServerInfo reports an empty string instead.
@@ -73,6 +112,16 @@ LINUXCNC_UNAVAILABLE_MESSAGE = (
 # it from an UNAVAILABLE of the transport without reading the text.
 REASON_METADATA_KEY = "linuxcnc-grpc-reason"
 REASON_NOT_CONNECTED = "not-connected"
+# The UNAVAILABLE status once the server has found that the LinuxCNC it is
+# attached to has shut down or been restarted (see _declare_linuxcnc_gone).
+# This process cannot attach to the new one; it is stopping, and a new
+# server process can.
+LINUXCNC_GONE_MESSAGE = (
+    "The LinuxCNC this server was attached to has shut down or been "
+    "restarted; the server is stopping so that a new server process can "
+    "connect"
+)
+REASON_LINUXCNC_GONE = "linuxcnc-gone"
 
 # Input validation limits
 MAX_MDI_COMMAND_LENGTH = 10000  # characters
@@ -126,8 +175,9 @@ MAX_STREAM_STATUS_INTERVAL_MS = 60_000
 DEFAULT_NC_FILES_DIR = "/home/linuxcnc/linuxcnc/nc_files"
 
 
-# SendCommand's error_message when LinuxCNC's command serial did not change
-# across a dispatch, which means the write to its command channel failed.
+# SendCommand's error_message when LinuxCNC took none of a command's messages
+# (see _linuxcnc_took_a_message), which means the write to its command
+# channel failed.
 COMMAND_NOT_ACCEPTED_MESSAGE = (
     "The command was not accepted by LinuxCNC: the write to its command "
     "channel failed, so nothing was sent"
@@ -144,6 +194,63 @@ SERVER_SHUTTING_DOWN_MESSAGE = (
 REQUEST_NO_LONGER_ACTIVE_MESSAGE = (
     "The request was cancelled before its turn; the command was not sent"
 )
+
+
+# The sizes of the binding's status arrays, fixed in LinuxCNC (stat.joint
+# has EMCMOT_MAX_JOINTS = 16 entries, stat.axis 9 for XYZABCUVW, stat.spindle
+# EMCMOT_MAX_SPINDLES = 8). A stop whose index cannot be checked against
+# the machine's own counts is checked against these.
+BINDING_INDEX_BOUNDS = {"joint": 16, "axis": 9, "spindle": 8}
+
+
+class _LinuxCNCFoundGone(Exception):
+    """Leaves a status RPC's try block when LinuxCNC was found gone in it."""
+
+
+# linuxcnc channel objects this process must never destroy (see
+# _never_destroy). Also referenced here so they stay reachable.
+_CHANNELS_NEVER_DESTROYED: list = []
+
+
+def _never_destroy(*linuxcnc_channels) -> None:
+    """
+    Keep linuxcnc.stat(), error_channel() and command() objects alive until
+    the process ends, also through the interpreter's shutdown.
+
+    The rule: no NML channel object this software creates is ever
+    destroyed. _connect pins every channel right after creating it, so it
+    holds also for a connect that fails half-way, for the channels a
+    reconnect replaces and for a server that stops without having noticed
+    that its LinuxCNC is gone (stopping while LinuxCNC is being restarted
+    is the dangerous moment). Child processes (the command helper, the
+    reachability probe) end with os._exit instead.
+
+    Destroying such an object makes LinuxCNC's NML library remove the
+    semaphore of its buffer when this process is the last one attached to
+    the buffer's shared memory. That is the case for a channel of a
+    LinuxCNC that has shut down or been restarted (its shared memory was
+    removed), and a restarted LinuxCNC uses the very same semaphore, under
+    the same key (LinuxCNC's clean-up removes shared memory, not
+    semaphores). Measured on the 2.9.4 simulator, a process holding the old
+    channels that ended normally removed semaphore 0x3e9 (no client could
+    send a command to the restarted LinuxCNC), 0x3ea (no client could read
+    its status) and 0x3eb (its error channel). With one more reference to
+    each object (here, through ctypes, so not even the interpreter's
+    shutdown frees them) all three stayed and the restarted LinuxCNC worked.
+    The memory is released by the kernel when the process ends. None is
+    skipped; command helper channels are not linuxcnc objects (their
+    process never runs the destructors, see command_helper_process).
+    """
+    for linuxcnc_channel in linuxcnc_channels:
+        if linuxcnc_channel is None or isinstance(linuxcnc_channel, HelperCommandChannel):
+            continue
+        _CHANNELS_NEVER_DESTROYED.append(linuxcnc_channel)
+        try:
+            ctypes.pythonapi.Py_IncRef(ctypes.py_object(linuxcnc_channel))
+        except Exception as reference_error:
+            # Not CPython: the list above still keeps it while the module
+            # lives, which covers everything but the interpreter's shutdown.
+            logger.warning(f"Could not pin a LinuxCNC channel for good: {reference_error}")
 
 
 def _only_stops_things(request: linuxcnc_pb2.LinuxCNCCommand) -> bool:
@@ -236,13 +343,18 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
     By default the constructor needs a running LinuxCNC and raises if there
     is none. With require_linuxcnc=False it starts disconnected instead; the
     RPCs that need LinuxCNC then abort with UNAVAILABLE until the waiting
-    thread (start_waiting_for_linuxcnc) has connected. Once connected, the
-    servicer does not watch whether LinuxCNC stays up.
+    thread (start_waiting_for_linuxcnc) has connected.
 
     If the waiting thread's own connection attempts fail although LinuxCNC
     is running, this process cannot connect any more (see
     _linuxcnc_is_reachable). The thread then gives up and reports it through
     on_unrecoverable; the servicer stays disconnected.
+
+    Once connected, the servicer never reconnects to a LinuxCNC that was
+    restarted. If it finds that the LinuxCNC it is attached to is gone (see
+    _declare_linuxcnc_gone), it reports that through on_unrecoverable too,
+    and the RPCs that need LinuxCNC answer UNAVAILABLE until the process is
+    replaced.
     """
 
     def __init__(
@@ -267,13 +379,19 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 not running. If False, start disconnected and leave
                 connecting to start_waiting_for_linuxcnc().
             on_connection_change: Called with True when the servicer
-                connects to LinuxCNC, from the thread that connected.
-            on_unrecoverable: Called once, with a description, when the
-                waiting thread gives up because this process can no longer
-                connect to LinuxCNC and has to be restarted, or because the
-                command helper process could not be started
-                MAX_HELPER_START_FAILURES_AFTER_GOOD_PROBE times in a row. Called from
-                the waiting thread without the servicer lock. It is not
+                connects to LinuxCNC, from the thread that connected, and
+                with False (only) when it finds that LinuxCNC gone, from
+                the thread that found it. Called with the state lock held
+                either way, so it must be quick and must not call close().
+            on_unrecoverable: Called at most once, with a description, when
+                the process has to be restarted: the waiting thread gave up
+                because this process can no longer connect to LinuxCNC, or
+                because the command helper process could not be started
+                MAX_HELPER_START_FAILURES_AFTER_GOOD_PROBE times in a row; or
+                the servicer found that the LinuxCNC it is attached to has
+                shut down or been restarted. Called from a background thread
+                (the waiting thread, or one started for the call) without
+                any servicer lock. It is not
                 called once the thread has seen close(), but nothing makes
                 close() wait for it: the call can arrive while close() runs
                 or just after it has returned. A caller that has decided to
@@ -311,6 +429,10 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         self._stat = None
         self._command_channel = None
         self._handler_reached_command_channel = False
+        # Whether the command being sent only stops things (set in
+        # _send_in_turn, under the command lock). Once LinuxCNC is gone only
+        # such a command may still send messages (see _command).
+        self._sending_only_a_stop = False
         self._error_channel = None
         self._waiting_thread: threading.Thread | None = None
         self._stop_requested = threading.Event()
@@ -342,6 +464,25 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         # Incremented by every _connect(), so a WaitComplete in progress can
         # tell that the command channel it resolved its target on is gone.
         self._connection_generation = 0
+        # Set once (guarded by self._lock, never cleared) when the LinuxCNC
+        # this process is attached to turns out to be gone: a description of
+        # how that was found. From then on the RPCs that need LinuxCNC answer
+        # UNAVAILABLE and nothing connects again (see _declare_linuxcnc_gone).
+        self._linuxcnc_gone_reason: str | None = None
+        # Status polls that failed in a row with anything but linuxcnc.error,
+        # and when the first of them failed (guarded by self._lock).
+        self._consecutive_status_poll_failures = 0
+        self._first_failed_status_poll_time = 0.0
+        # The keys of LinuxCNC's shared memory segments (the NML buffers,
+        # HAL and RTAPI), learnt at connect; only these are watched.
+        self._linuxcnc_segment_keys = linuxcnc_instance.linuxcnc_segment_keys([])
+        # Removed segments with only a guessed key that were logged already.
+        self._guessed_segment_warnings_logged: set[str] = set()
+        self._instance_watch_thread: threading.Thread | None = None
+        # on_unrecoverable is called at most once, whichever condition
+        # comes first.
+        self._unrecoverable_reported = False
+        self._unrecoverable_report_lock = threading.Lock()
 
         self._command_handlers = {
             "state": self._handle_state_cmd,
@@ -429,8 +570,18 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         handler that failed without ever reading it has certainly sent
         nothing, which is what CommandResponse.not_sent reports. Everything
         that is not a handler uses _command_channel.
+
+        Handlers read it right before every message they send, so it also
+        refuses early, once LinuxCNC is gone, a message of a command that
+        does not only stop things. That is a cheap first refusal only: what
+        decides is the helper channel's admission gate at the hand-over
+        (_admit_helper_message), since LinuxCNC can be found gone after
+        this property was read. In-process there is no hand-over, and the
+        command object is attached to the LinuxCNC that is gone anyway.
         """
         self._handler_reached_command_channel = True
+        if self._linuxcnc_gone_reason is not None and not self._sending_only_a_stop:
+            raise CommandNotHandedOver(LINUXCNC_GONE_MESSAGE)
         return self._command_channel
 
     @_command.setter
@@ -453,6 +604,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             new_helper_channel = None
             if self._uses_command_helper:
                 new_helper_channel = HelperCommandChannel(linuxcnc_error_type=linuxcnc.error)
+                new_helper_channel.admission_gate = self._admit_helper_message
                 new_helper_channel.start()
             connection_published = False
             try:
@@ -461,18 +613,33 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     # so nothing connects once close() has passed the lock.
                     if self._stop_requested.is_set():
                         return False
+                    # Nor once the LinuxCNC this process attached to is
+                    # gone: the module's state in this process cannot be
+                    # trusted with a new LinuxCNC (see _declare_linuxcnc_gone).
+                    if self._linuxcnc_gone_reason is not None:
+                        return False
                     # Build and prove the new channels in locals before
                     # touching anything shared. If any of this raises, the
                     # servicer keeps its previous channels, its latest
                     # dispatch record and its connection generation, so a
                     # WaitComplete in progress is not left comparing an old
                     # serial against a half-replaced connection.
+                    # Each channel is pinned as soon as it exists, whether
+                    # this connect succeeds or not (see _never_destroy).
                     new_stat = linuxcnc.stat()
+                    _never_destroy(new_stat)
                     new_command_channel = (
                         new_helper_channel if new_helper_channel is not None
                         else linuxcnc.command()
                     )
+                    _never_destroy(new_command_channel)
                     new_error_channel = linuxcnc.error_channel()
+                    _never_destroy(new_error_channel)
+                    # Twice, for the reason REACHABILITY_PROBE_CODE does:
+                    # a process whose first poll came before LinuxCNC's
+                    # tool table memory existed fails every later poll,
+                    # and only the second poll shows that.
+                    new_stat.poll()
                     new_stat.poll()
 
                     previous_command_channel = self._command_channel
@@ -492,6 +659,21 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     new_helper_channel.close()
             if isinstance(previous_command_channel, HelperCommandChannel):
                 previous_command_channel.close()
+            self._linuxcnc_segment_keys = self._find_linuxcnc_segment_keys(new_stat)
+            segment_keys = self._linuxcnc_segment_keys
+            if segment_keys.nml_file is not None:
+                logger.info(
+                    f"Watching LinuxCNC's shared memory keys read from {segment_keys.nml_file}"
+                )
+            else:
+                logger.warning(
+                    "No NML file could be read; LinuxCNC's stock NML keys are a guess, so a "
+                    "removed segment with one of them alone does not stop the server"
+                )
+            # The first look at the shared memory segments: a process that
+            # attached HAL or the status of a LinuxCNC that was shutting down
+            # finds out here, before it answers anything.
+            self._check_linuxcnc_instance()
             return True
 
     def _set_connected(self, connected: bool) -> None:
@@ -549,16 +731,24 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         finally:
             self._command_lock.release()
 
-    def _abort_if_disconnected(self, context: grpc.ServicerContext) -> bool:
+    def _abort_if_disconnected(
+        self, context: grpc.ServicerContext, allow_when_linuxcnc_is_gone: bool = False
+    ) -> bool:
         """
         Abort the RPC with UNAVAILABLE if there is no connection to LinuxCNC.
 
         Returns True if the RPC was aborted, so the caller can return. Once
         this has passed, the RPC can use the channels: a connection, once
-        made, is only ever replaced by another one.
+        made, is only ever replaced by another one. Also aborts once the
+        LinuxCNC the server is attached to has been found gone, unless
+        allow_when_linuxcnc_is_gone.
         """
         with self._lock:
             connected = self._connected
+            linuxcnc_is_gone = self._linuxcnc_gone_reason is not None
+        if linuxcnc_is_gone and not allow_when_linuxcnc_is_gone:
+            self._abort_linuxcnc_gone(context)
+            return True
         if connected:
             return False
         self._abort_not_connected(context)
@@ -573,6 +763,258 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         context.abort(grpc.StatusCode.UNAVAILABLE, LINUXCNC_UNAVAILABLE_MESSAGE)
 
     @staticmethod
+    def _abort_linuxcnc_gone(context: grpc.ServicerContext) -> None:
+        """Abort with UNAVAILABLE: the LinuxCNC this server knew is gone."""
+        context.set_trailing_metadata(((REASON_METADATA_KEY, REASON_LINUXCNC_GONE),))
+        context.abort(grpc.StatusCode.UNAVAILABLE, LINUXCNC_GONE_MESSAGE)
+
+    def _poll_status(self) -> None:
+        """
+        Poll the status channel, counting failures. Caller holds self._lock.
+
+        Every poll of self._stat goes through here. A failure other than
+        linuxcnc.error (the one failure that has its own reconnect path)
+        counts towards MAX_CONSECUTIVE_STATUS_POLL_FAILURES; a success
+        starts the count again. The exception is raised as it is either way.
+        """
+        try:
+            self._stat.poll()
+        except linuxcnc.error:
+            raise
+        except Exception as poll_error:
+            self._count_failed_status_poll(poll_error)
+            raise
+        self._consecutive_status_poll_failures = 0
+
+    def _count_failed_status_poll(self, poll_error: Exception) -> None:
+        """One more failed status poll; declares LinuxCNC gone at the limit."""
+        now = time.monotonic()
+        if self._consecutive_status_poll_failures == 0:
+            self._first_failed_status_poll_time = now
+        self._consecutive_status_poll_failures += 1
+        failing_for = now - self._first_failed_status_poll_time
+        if (
+            self._consecutive_status_poll_failures >= MAX_CONSECUTIVE_STATUS_POLL_FAILURES
+            and failing_for >= MIN_STATUS_POLL_FAILURE_SPAN
+        ):
+            self._declare_linuxcnc_gone(
+                f"the status channel failed {self._consecutive_status_poll_failures} times "
+                f"in a row over {failing_for:.1f} s "
+                f"(last error: {type(poll_error).__name__}: {poll_error})"
+            )
+
+    def _declare_linuxcnc_gone(self, reason: str) -> None:
+        """
+        Record that the LinuxCNC this process is attached to is gone.
+
+        What leads here: the status channel failing for good, a status that
+        cannot belong to the LinuxCNC that took a command (see
+        _send_in_turn), or the shared memory segments this process has
+        attached having been removed (_check_linuxcnc_instance). Measured
+        on the 2.9 simulator, a server can be left like that when it was
+        started while LinuxCNC was being restarted.
+
+        The servicer does not reconnect: in this process the linuxcnc
+        module's channels were made against segments that no longer exist,
+        and a failed connection attempt leaves the module unable to connect
+        again (see _linuxcnc_is_reachable). Instead health turns NOT_SERVING
+        (through on_connection_change), the RPCs that need LinuxCNC answer
+        UNAVAILABLE with REASON_LINUXCNC_GONE, and on_unrecoverable is
+        called from a thread of its own, so the caller can replace the
+        process. Only the first call does anything. Takes self._lock; may
+        be called with it held.
+        """
+        with self._lock:
+            if self._linuxcnc_gone_reason is not None:
+                return
+            self._linuxcnc_gone_reason = reason
+            logger.error(
+                f"The LinuxCNC this server is attached to is gone: {reason}. "
+                "The server stops answering for it; a new server process is needed"
+            )
+            if self._on_connection_change is not None and self._connected:
+                try:
+                    self._on_connection_change(False)
+                except Exception as listener_error:
+                    logger.error(f"Connection change listener failed: {listener_error}")
+            # Open streams end now rather than at their next look: status
+            # streams are woken (they then abort with the reason), and the
+            # error broker stops, which wakes every StreamErrors call.
+            with self._stream_wake_events_lock:
+                stream_wake_events = list(self._stream_wake_events)
+            for stream_wake_event in stream_wake_events:
+                stream_wake_event.set()
+            self._error_broker.end_delivery()
+        # The listener may stop the server, closing the helper channel can
+        # wait for its lock, and this can be called with either lock held,
+        # so both are done in a thread of its own.
+        reporting_thread = threading.Thread(
+            target=self._end_the_helper_and_report_gone,
+            args=(f"the LinuxCNC this server was attached to is gone: {reason}",),
+            name="linuxcnc-gone-reporter",
+            daemon=True,
+        )
+        try:
+            reporting_thread.start()
+        except RuntimeError as thread_error:
+            # No thread can be started (the interpreter is shutting down);
+            # the RPCs still refuse, which is what matters most.
+            logger.error(f"Could not report that LinuxCNC is gone: {thread_error}")
+
+    def _admit_helper_message(self) -> tuple[str, str | None]:
+        """
+        The helper channel's admission gate: asked under the channel's lock
+        right before each message is handed to a helper, and the only place
+        that decides whether it goes out and through which helper.
+
+        Not gone: through the current helper. Gone and the command only
+        stops things: through a helper started after the transition (one
+        that predates it may be attached to the LinuxCNC that is gone).
+        Gone otherwise: refused, nothing handed over. The gone flag is set
+        once, in one assignment under the state lock, and never cleared, so
+        reading it here sees the transition as soon as it is declared,
+        whether or not the reporting thread has run.
+        """
+        if self._linuxcnc_gone_reason is None:
+            return ADMIT_THROUGH_CURRENT_HELPER, None
+        if self._sending_only_a_stop:
+            return ADMIT_THROUGH_FRESH_HELPER, None
+        return REFUSE, LINUXCNC_GONE_MESSAGE
+
+    @property
+    def linuxcnc_is_gone(self) -> bool:
+        """Whether the LinuxCNC this servicer was attached to has been found gone."""
+        return self._linuxcnc_gone_reason is not None
+
+    def _stops_can_be_sent_when_gone(self) -> bool:
+        """
+        Whether a stop is still sent once LinuxCNC has been found gone.
+
+        Only with the command helper. Its channel is closed then, so every
+        call starts a helper of its own, a new process that attaches to
+        whatever LinuxCNC is running now: a stop reaches a restarted
+        LinuxCNC, or fails with not_sent when there is none. In-process the
+        only command channel is attached to the LinuxCNC that is gone, so a
+        stop would go nowhere and is refused like any command.
+        """
+        return isinstance(self._command_channel, HelperCommandChannel)
+
+    def _end_the_helper_and_report_gone(self, error_text: str) -> None:
+        """
+        The thread _declare_linuxcnc_gone starts: closes the command helper
+        channel (see _stops_can_be_sent_when_gone), then reports through
+        on_unrecoverable. Holds no servicer lock.
+        """
+        command_channel = self._command_channel
+        if isinstance(command_channel, HelperCommandChannel):
+            try:
+                command_channel.close()
+            except Exception:
+                logger.exception("Closing the command helper channel failed")
+        self._report_unrecoverable(error_text, already_logged=True)
+
+    def _find_linuxcnc_segment_keys(self, connected_stat) -> "linuxcnc_instance.LinuxCNCSegmentKeys":
+        """
+        The keys of LinuxCNC's shared memory segments.
+
+        The NML buffers' keys are read from the NML file the linuxcnc module
+        uses (its ``nmlfile``), else the one the INI file names (see
+        linuxcnc_instance.nml_files_named_in_ini), else DEFAULT_NML_FILE,
+        else LinuxCNC's stock keys; HAL's and RTAPI's are fixed. Keys rather
+        than "the segments that appeared when we connected": the HAL
+        component is created by another servicer, can be attached long
+        before the connect (a server started while LinuxCNC was shutting
+        down attached the old HAL), and an embedding program may attach
+        segments of its own at any time.
+        """
+        candidate_nml_files = [getattr(linuxcnc, "nmlfile", None)]
+        # LinuxCNC 2.8's status has no ini_filename.
+        ini_filename = getattr(connected_stat, "ini_filename", "")
+        if isinstance(ini_filename, str) and ini_filename:
+            candidate_nml_files.extend(linuxcnc_instance.nml_files_named_in_ini(ini_filename))
+        candidate_nml_files.append(DEFAULT_NML_FILE)
+        return linuxcnc_instance.linuxcnc_segment_keys(candidate_nml_files)
+
+    def _check_linuxcnc_instance(self) -> bool:
+        """
+        Whether the LinuxCNC this process is attached to still exists, as far
+        as its shared memory segments tell.
+
+        Reads /proc/self/maps and /proc/sysvipc/shm (no lock, no LinuxCNC
+        call). Declares LinuxCNC gone and returns False if a segment this
+        process has attached was removed. Returns True when all is well and
+        when the check cannot be made (not Linux, /proc unreadable), and
+        does nothing before the first connect or once LinuxCNC is gone.
+        """
+        if not self._connected or self._linuxcnc_gone_reason is not None:
+            return self._linuxcnc_gone_reason is None
+        gone_segments = linuxcnc_instance.gone_linuxcnc_segments(self._linuxcnc_segment_keys)
+        if not gone_segments:
+            return True
+        certain = [segment.description for segment in gone_segments if segment.key_is_certain]
+        if not certain:
+            # Only keys guessed from LinuxCNC's stock NML file matched (the
+            # real one could not be read): reported, but not enough on its
+            # own to stop the server. The other two triggers still work.
+            for segment in gone_segments:
+                if segment.description not in self._guessed_segment_warnings_logged:
+                    self._guessed_segment_warnings_logged.add(segment.description)
+                    logger.warning(
+                        f"A removed shared memory segment matches only a guessed LinuxCNC "
+                        f"key ({segment.description}); not treated as LinuxCNC being gone"
+                    )
+            return True
+        self._declare_linuxcnc_gone(
+            "shared memory this process has attached was removed ("
+            + "; ".join(certain) + ")"
+        )
+        return False
+
+    def start_watching_linuxcnc_instance(self) -> None:
+        """
+        Start the thread that checks every LINUXCNC_INSTANCE_CHECK_INTERVAL
+        that the LinuxCNC this process is attached to still exists.
+
+        Each pass, once connected: the shared memory check
+        (_check_linuxcnc_instance) and one status poll, so that a server
+        nobody sends RPCs to still notices within a bounded time, both a
+        LinuxCNC that removed its segments and a status channel that fails
+        for good. It never connects or reconnects and changes nothing but
+        the "gone" state. The thread ends at close() or once LinuxCNC is
+        found gone. Called by create_server, not by the constructor, so a
+        directly constructed servicer has no such thread. Does nothing if
+        the thread was started already.
+        """
+        with self._lock:
+            if self._instance_watch_thread is not None:
+                return
+            watch_thread = threading.Thread(
+                target=self._watch_linuxcnc_instance,
+                name="linuxcnc-instance-watch",
+                daemon=True,
+            )
+            watch_thread.start()
+            self._instance_watch_thread = watch_thread
+
+    def _watch_linuxcnc_instance(self) -> None:
+        """Instance watch thread (see start_watching_linuxcnc_instance)."""
+        while not self._stop_requested.wait(LINUXCNC_INSTANCE_CHECK_INTERVAL):
+            if self._linuxcnc_gone_reason is not None:
+                return
+            if not self._connected:
+                continue
+            if not self._check_linuxcnc_instance():
+                return
+            try:
+                with self._lock:
+                    if self._stop_requested.is_set() or self._linuxcnc_gone_reason is not None:
+                        return
+                    self._poll_status()
+            except Exception as poll_error:
+                # Counted by _poll_status; an RPC that polls reports it.
+                logger.debug(f"Status poll of the instance watch failed: {poll_error}")
+
+    @staticmethod
     def _linuxcnc_is_reachable() -> bool:
         """
         Whether LinuxCNC is running, checked from a separate Python process.
@@ -581,7 +1023,13 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         simulator): a linuxcnc.stat() tried while LinuxCNC is down fails, and
         that one failed attempt breaks the linuxcnc module for the rest of
         the process. Every later attempt fails with "error return without
-        exception set", even after LinuxCNC is up.
+        exception set", even after LinuxCNC is up. The cause is in the
+        module's stat poll (emcmodule.cc, LinuxCNC 2.9 without TOOL_NML):
+        the first poll in a process opens the tool table memory, and if that
+        fails it sets a process-wide flag after which every poll returns NULL
+        without an exception. That first poll can still succeed when the
+        status buffer is up and the tool table memory is not, as during a
+        LinuxCNC start, so the check polls twice.
 
         A short-lived child process pays that price instead. It takes 7 ms
         with LinuxCNC running and 15 ms without, on the simulator. This
@@ -609,7 +1057,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         (INITIAL_RECONNECT_INTERVAL doubling up to
         MAX_WAIT_FOR_LINUXCNC_INTERVAL, for as long as it takes), connects
         when it is there, and then ends. It does not watch the connection
-        afterwards. It also ends, after reporting through on_unrecoverable,
+        afterwards (start_watching_linuxcnc_instance does). It also ends, after reporting through on_unrecoverable,
         once MAX_CONNECT_ATTEMPTS_AFTER_GOOD_PROBE connection attempts have
         failed. Does nothing if LinuxCNC is already connected or the thread
         was already started.
@@ -689,12 +1137,14 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 )
                 return
 
-    def _report_unrecoverable(self, error_text: str) -> None:
+    def _report_unrecoverable(self, error_text: str, already_logged: bool = False) -> None:
         """
-        Log that this process can no longer connect, and tell the listener.
+        Log that this process has to be restarted, and tell the listener.
 
-        Called from the waiting thread with the lock not held, so the
-        listener may take its time or stop the server. Says nothing once
+        Called from a background thread (the waiting thread, or the one
+        _declare_linuxcnc_gone starts) with no lock held, so the listener
+        may take its time or stop the server. Only the first call reports;
+        the conditions behind it all end the same way. Says nothing once
         close() has been called: a server that is stopping needs no restart.
         The flag is read right before the listener is called, and the
         listener is called before anything is logged, to keep the time in
@@ -703,15 +1153,20 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         """
         if self._stop_requested.is_set():
             return
+        with self._unrecoverable_report_lock:
+            if self._unrecoverable_reported:
+                return
+            self._unrecoverable_reported = True
         if self._on_unrecoverable is not None:
             try:
                 self._on_unrecoverable(error_text)
             except Exception as e:
                 logger.error(f"Unrecoverable-connection listener failed: {e}")
-        logger.error(
-            f"This process can no longer connect to LinuxCNC: {error_text}. "
-            "The server stays disconnected until it is restarted."
-        )
+        if not already_logged:
+            logger.error(
+                f"This process can no longer connect to LinuxCNC: {error_text}. "
+                "The server stays disconnected until it is restarted."
+            )
 
     def _reconnect(self, failed_connection: tuple[bool, int] | None = None) -> bool:
         """
@@ -738,7 +1193,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         )
         interval = INITIAL_RECONNECT_INTERVAL
         while interval <= MAX_RECONNECT_INTERVAL:
-            if self._stop_requested.is_set():
+            if self._stop_requested.is_set() or self._linuxcnc_gone_reason is not None:
                 return False
             # Never try to connect from this process while LinuxCNC may be
             # down: one failed attempt breaks the linuxcnc module for good
@@ -750,8 +1205,12 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                         logger.info("Reconnected to LinuxCNC successfully")
                         return True
                     # Another RPC replaced the connection first (leave what
-                    # it did alone), or the servicer is closing.
-                    return not self._stop_requested.is_set()
+                    # it did alone), or the servicer is closing, or the
+                    # LinuxCNC it was attached to is gone.
+                    return not (
+                        self._stop_requested.is_set()
+                        or self._linuxcnc_gone_reason is not None
+                    )
                 except Exception as e:
                     logger.warning(f"Reconnect failed, retrying in {interval}s: {e}")
             else:
@@ -766,7 +1225,11 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         with self._lock:
             # Nothing is read once close() has been called, also by a reader
             # that was waiting for the lock at the time.
-            if not self._connected or self._stop_requested.is_set():
+            if (
+                not self._connected
+                or self._stop_requested.is_set()
+                or self._linuxcnc_gone_reason is not None
+            ):
                 return None
             return self._error_channel.poll()
 
@@ -790,7 +1253,9 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         """
         Poll LinuxCNC and build the status message. Caller must hold self._lock.
         """
-        self._stat.poll()
+        # The poll alone counts towards MAX_CONSECUTIVE_STATUS_POLL_FAILURES;
+        # a value the mapper cannot handle says nothing about the channel.
+        self._poll_status()
         mapper = LinuxCNCMapper(self._stat, version=self._version)
         return mapper.map_to_proto(errors=self._recent_errors())
 
@@ -811,7 +1276,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         """
         Stop the servicer's background threads. Call when the server shuts down.
 
-        Returns within CLOSE_LOCK_TIMEOUT plus the two thread joins (2 s
+        Returns within CLOSE_LOCK_TIMEOUT plus the three thread joins (2 s
         each) and about a second for the command helper, even if the
         servicer lock is never released, so a thread can still be alive
         then. Normally nothing connects to LinuxCNC after this has returned.
@@ -857,6 +1322,11 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             # lock being held, can keep the thread longer; it exits right
             # after without connecting, so there is no need to wait that out.
             waiting_thread.join(timeout=CLOSE_JOIN_TIMEOUT)
+        watch_thread = self._instance_watch_thread
+        if watch_thread is not None and watch_thread is not threading.current_thread():
+            # Wakes at once on the stop flag; at most one status poll or
+            # /proc read is in progress.
+            watch_thread.join(timeout=CLOSE_JOIN_TIMEOUT)
 
     def _next_serial(self) -> int:
         """Get next command serial number, within 1..MAX_RESPONSE_SERIAL."""
@@ -893,12 +1363,17 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
 
         Asked while the command waits for the command lock, and once more
         with that lock held, right before the command's handler runs. A
-        command that only stops things is never refused here.
+        command that only stops things is refused here only once LinuxCNC
+        is gone and commands are sent in-process (_stops_can_be_sent_when_gone).
         """
+        if self._linuxcnc_gone_reason is not None and not self._stops_can_be_sent_when_gone():
+            return LINUXCNC_GONE_MESSAGE
         if _only_stops_things(request):
             return None
         if self._stop_requested.is_set():
             return SERVER_SHUTTING_DOWN_MESSAGE
+        if self._linuxcnc_gone_reason is not None:
+            return LINUXCNC_GONE_MESSAGE
         if not context.is_active():
             return REQUEST_NO_LONGER_ACTIVE_MESSAGE
         return None
@@ -914,34 +1389,63 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         """
         return _as_plain_int(getattr(self._command_channel, "serial", None))
 
-    def _sample_echo_serial_for_fallback(self) -> int | None:
+    def _sample_echo_serial_before_dispatch(self) -> int | None:
         """
-        Sample the echo serial before a dispatch, for the WaitComplete fallback.
+        Sample the echo serial before a dispatch. Caller holds the command lock.
 
-        Only needed when the bindings don't expose ``command.serial``; returns
-        None otherwise so the normal path costs no extra poll. It has to be
-        taken *before* the handler runs: LinuxCNC's send blocks until the echo
-        serial has caught up, so a sample taken afterwards would never be seen
-        to advance. Caller must hold the command lock.
+        It has to be taken *before* the handler runs: LinuxCNC's send blocks
+        until the echo serial has caught up, so a sample taken afterwards
+        would never be seen to advance. Two uses:
 
-        A failed poll is not swallowed: without the sample the command could
-        not be tracked, and WaitComplete would report on an older command or
-        on none. The exception reaches SendCommand, which answers RCS_ERROR
-        without dispatching.
+        - With bindings that expose ``command.serial``, the status check in
+          _send_in_turn: on one LinuxCNC the echo serial read before a send
+          is always behind the serial that send gets. A failed poll returns
+          None (no check is made) and does not stop the command: a stop
+          must still go out when the status cannot be read.
+        - Without them, the WaitComplete fallback baseline. A failed poll is
+          not swallowed there for a command that does not only stop things:
+          without the sample the command could not be tracked, and
+          WaitComplete would report on an older command or on none. The
+          exception reaches SendCommand, which answers RCS_ERROR without
+          dispatching. A stop is sent anyway, without a baseline: it then
+          leaves no dispatch record, so an untargeted WaitComplete reports
+          on the command before it (RCS_DONE at once if there was none), and
+          acknowledged stays unset (there is no serial).
         """
-        if self._read_linuxcnc_command_serial() is not None:
+        if self._read_linuxcnc_command_serial() is None:
+            try:
+                with self._lock:
+                    self._poll_status()
+                    return _as_plain_int(self._stat.echo_serial_number)
+            except Exception as poll_error:
+                if not self._sending_only_a_stop:
+                    raise
+                logger.warning(
+                    f"Could not read the status before sending a stop ({poll_error}); "
+                    "sent without a baseline, so its completion cannot be tracked"
+                )
+                return None
+        try:
+            with self._lock:
+                self._poll_status()
+                return _as_plain_int(self._stat.echo_serial_number)
+        except Exception as poll_error:
+            logger.warning(f"Could not read the status before sending a command: {poll_error}")
             return None
-        with self._lock:
-            self._stat.poll()
-            return _as_plain_int(self._stat.echo_serial_number)
 
-    def _record_dispatch(self, echo_serial_before_dispatch: int | None) -> int | None:
+    def _record_dispatch(
+        self,
+        echo_serial_before_dispatch: int | None,
+        accept_for_targeted_waits: bool = True,
+    ) -> int | None:
         """
         Remember the command just dispatched as the one WaitComplete waits on.
 
         Call only after the handler succeeded, in the same hold of the
         command lock, so the serial read here belongs to this command.
-        Caller must hold both locks.
+        Caller must hold both locks. With accept_for_targeted_waits False
+        the serial is not added to _issued_linuxcnc_serials, so a targeted
+        WaitComplete refuses it.
 
         Returns LinuxCNC's serial for the command, or None if the bindings
         don't expose it.
@@ -955,7 +1459,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 None if linuxcnc_serial is not None else echo_serial_before_dispatch
             ),
         )
-        if linuxcnc_serial is not None:
+        if linuxcnc_serial is not None and accept_for_targeted_waits:
             self._issued_linuxcnc_serials.append(linuxcnc_serial)
         return linuxcnc_serial
 
@@ -1012,8 +1516,9 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         No negative index passes: home and unhome handle their own -1 ("all
         joints") before calling this.
         """
-        with self._lock:
-            self._stat.poll()
+        bound_name = "joint" if is_joint else "axis"
+
+        def bound_from_status():
             if is_joint:
                 max_index = len(self._stat.joint)
                 # stat.joint always has 16 entries; only the first
@@ -1021,24 +1526,59 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 configured_joint_count = _as_plain_int(getattr(self._stat, 'joints', None))
                 if configured_joint_count is not None and 0 < configured_joint_count < max_index:
                     max_index = configured_joint_count
-            else:
-                max_index = len(self._stat.axis)
+                return max_index
+            return len(self._stat.axis)
+
+        max_index = self._index_bound(bound_name, bound_from_status)
         if index == -1 and not is_joint:
             raise ValueError("axis index -1 is not valid")
         if index < 0 or index >= max_index:
             label = "joint" if is_joint else "axis"
             raise ValueError(f"{label} index {index} out of range (0..{max_index - 1})")
 
+    def _index_bound(self, bound_name: str, bound_from_status: Callable[[], int]) -> int:
+        """
+        The bound an index is checked against: the machine's own count from
+        a fresh status read, or, for a stop, the binding's fixed array size.
+
+        A stop must not depend on a status read, nor on the counts of a
+        LinuxCNC that is gone (a restarted one may have more joints or
+        spindles). So a jog stop or spindle off is checked against
+        BINDING_INDEX_BOUNDS once LinuxCNC is gone and whenever the status
+        cannot be read. Whether LinuxCNC is gone is decided under the state
+        lock, in the same hold as the read: it can be found gone while this
+        waits for the lock, and the old machine's counts must not then be
+        used. Negative indices are refused by the callers in every case.
+        Anything that is not a stop re-raises a failed read.
+        """
+        try:
+            with self._lock:
+                if self._sending_only_a_stop and self._linuxcnc_gone_reason is not None:
+                    return BINDING_INDEX_BOUNDS[bound_name]
+                self._poll_status()
+                return bound_from_status()
+        except Exception as poll_error:
+            if not self._sending_only_a_stop:
+                raise
+            logger.warning(
+                f"Status unreadable ({type(poll_error).__name__}); checking the stop's "
+                f"{bound_name} index against the fixed bound {BINDING_INDEX_BOUNDS[bound_name]}"
+            )
+            return BINDING_INDEX_BOUNDS[bound_name]
+
     def _validate_spindle_index(self, index: int) -> None:
         """Validate that a spindle index names a spindle the machine has."""
-        with self._lock:
-            self._stat.poll()
+
+        def bound_from_status():
             max_index = len(self._stat.spindle)
             # stat.spindle always has 8 entries; only the first
             # stat.spindles of them are spindles the machine has.
             configured_spindle_count = _as_plain_int(getattr(self._stat, 'spindles', None))
             if configured_spindle_count is not None and 0 < configured_spindle_count < max_index:
                 max_index = configured_spindle_count
+            return max_index
+
+        max_index = self._index_bound("spindle", bound_from_status)
         if index < 0 or index >= max_index:
             raise ValueError(f"spindle index {index} out of range (0..{max_index - 1})")
 
@@ -1198,17 +1738,26 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         if self._abort_if_disconnected(context):
             return
         connection_polled = None
+        linuxcnc_found_gone = False
         try:
             with self._lock:
-                connection_polled = self._connection_snapshot()
-                return self._poll_and_map_status()
+                # Checked in the lock hold of the poll: LinuxCNC may have been
+                # found gone since the check at the top, and a status read
+                # from it must not be returned as a success.
+                if self._linuxcnc_gone_reason is not None:
+                    linuxcnc_found_gone = True
+                else:
+                    connection_polled = self._connection_snapshot()
+                    return self._poll_and_map_status()
         except linuxcnc.error as e:
             logger.error(f"LinuxCNC error in GetStatus: {e}")
             retry_failure_details = None
             if self._reconnect(connection_polled):
                 try:
                     with self._lock:
-                        return self._poll_and_map_status()
+                        if self._linuxcnc_gone_reason is None:
+                            return self._poll_and_map_status()
+                        linuxcnc_found_gone = True
                 except linuxcnc.error as retry_error:
                     logger.error(f"GetStatus failed after reconnect: {retry_error}")
                 except Exception as retry_error:
@@ -1217,15 +1766,23 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     retry_failure_details = self._unexpected_failure_details(
                         "GetStatus", retry_error
                     )
-            if retry_failure_details is not None:
+            if linuxcnc_found_gone:
+                self._abort_linuxcnc_gone(context)
+            elif retry_failure_details is not None:
                 context.abort(grpc.StatusCode.INTERNAL, retry_failure_details)
             else:
                 context.abort(grpc.StatusCode.UNAVAILABLE, f"LinuxCNC unavailable: {e}")
+            return
         except Exception as e:
             # Nothing in the try block aborts, so this cannot catch an abort.
             context.abort(
                 grpc.StatusCode.INTERNAL, self._unexpected_failure_details("GetStatus", e)
             )
+            return
+        # Outside the try: the abort raises, and the clauses above would
+        # catch it.
+        if linuxcnc_found_gone:
+            self._abort_linuxcnc_gone(context)
 
     # =========================================================================
     # SendCommand RPC
@@ -1258,12 +1815,13 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
 
         A command LinuxCNC did not take is refused. When the write to
         LinuxCNC's command channel fails, the bindings return normally and
-        leave command.serial at the previous command's value. So the serial
-        is read before and after the handler, and if it did not change the
-        answer is RCS_ERROR with no linuxcnc_serial, and nothing is recorded
-        as dispatched. This needs bindings that expose command.serial.
+        leave command.serial at the previous command's value. If LinuxCNC
+        took none of the command's messages (counted through the helper,
+        see _linuxcnc_took_a_message) the answer is RCS_ERROR with no
+        linuxcnc_serial, and nothing is recorded as dispatched. This needs
+        bindings that expose command.serial.
 
-        The comparison sees only "no message was taken at all". A handler
+        The check sees only "no message was taken at all". A handler
         that sends several messages (coolant, set_limit, override_config,
         program_options, and program open, which LinuxCNC sends as a close
         followed by the open) is answered RCS_DONE if at least one message
@@ -1274,8 +1832,21 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         when the send returned (see _task_has_echoed); not_sent is true when
         it is certain that nothing was written to LinuxCNC (see
         _nothing_was_written). Neither changes what the status means.
+
+        Once the LinuxCNC the server is attached to has been found gone,
+        every command is answered UNAVAILABLE, except, with the command
+        helper, one that only stops things. That is sent through a helper
+        started for it (see _stops_can_be_sent_when_gone): it reaches the
+        LinuxCNC that is running now, or fails with not_sent if none is.
+        Its linuxcnc_serial is not accepted by a targeted WaitComplete and
+        acknowledged stays unset, because the status is not that LinuxCNC's.
         """
-        if self._abort_if_disconnected(context):
+        if self._abort_if_disconnected(
+            context,
+            allow_when_linuxcnc_is_gone=(
+                _only_stops_things(request) and self._stops_can_be_sent_when_gone()
+            ),
+        ):
             return
         serial = request.serial or self._next_serial()
         command_type = request.WhichOneof("command")
@@ -1332,18 +1903,23 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 logger.warning(f"Command not sent: {command_type} ({reason_not_to_send})")
                 return self._not_sent_response(serial, reason_not_to_send)
         command_channel = self._command_channel
+        self._sending_only_a_stop = _only_stops_things(request)
         try:
             try:
                 if isinstance(command_channel, HelperCommandChannel):
                     # Replaces a helper that died while idle, before the
                     # serial is read below.
                     command_channel.begin_command()
-                echo_serial_before_dispatch = self._sample_echo_serial_for_fallback()
+                echo_serial_before_dispatch = self._sample_echo_serial_before_dispatch()
             except Exception as preparation_error:
                 # No handler has run, so nothing was sent.
                 logger.error(f"Command not sent: {command_type} ({preparation_error})")
                 return self._not_sent_response(serial, str(preparation_error))
             linuxcnc_serial_before_dispatch = self._read_linuxcnc_command_serial()
+            # Every command looks at the shared memory segments first (two
+            # small /proc reads): a command must not be written into the
+            # queue of a LinuxCNC that has gone away.
+            self._check_linuxcnc_instance()
             # Asked again here, with the command lock held and as the last
             # step before the handler: the answer may have changed while the
             # command waited for its turn or while a helper was started. A
@@ -1370,9 +1946,10 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     linuxcnc_serial_after_failure,
                 ):
                     response.not_sent = True
-                elif (
-                    linuxcnc_serial_after_failure is not None
-                    and linuxcnc_serial_after_failure != linuxcnc_serial_before_dispatch
+                elif self._linuxcnc_took_a_message(
+                    command_channel,
+                    linuxcnc_serial_before_dispatch,
+                    linuxcnc_serial_after_failure,
                 ):
                     # Some handlers send several LinuxCNC messages (coolant,
                     # set_limit, override_config, ...). If one fails after
@@ -1380,32 +1957,44 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     # something new to do, and that is what WaitComplete
                     # must wait on from now on.
                     with self._lock:
-                        self._record_dispatch(None)
+                        self._record_dispatch(
+                            None,
+                            accept_for_targeted_waits=self._status_can_judge(
+                                command_type,
+                                echo_serial_before_dispatch,
+                                linuxcnc_serial_after_failure,
+                            ),
+                        )
                 # Otherwise the previous record stays. That includes a
                 # command lost with its helper before any of its messages
                 # was known to have gone out; if an earlier message of it
-                # is known to have gone out (the serial moved), that
-                # message was recorded just above, as for any part-sent
-                # command.
+                # is known to have gone out, that message was recorded just
+                # above, as for any part-sent command.
                 self._finish_outstanding_dispatch()
                 return response
             with self._lock:
                 linuxcnc_serial_after_dispatch = self._read_linuxcnc_command_serial()
-                if (
-                    linuxcnc_serial_after_dispatch is not None
-                    and linuxcnc_serial_after_dispatch == linuxcnc_serial_before_dispatch
-                ):
+                if self._linuxcnc_took_a_message(
+                    command_channel,
+                    linuxcnc_serial_before_dispatch,
+                    linuxcnc_serial_after_dispatch,
+                ) is False:
                     # LinuxCNC's send returns without raising when its
                     # write fails, and command.serial is then still the
                     # previous command's. Publishing or recording it
                     # would make a wait report on that other command.
                     logger.error(
                         f"Command not accepted by LinuxCNC: {command_type} "
-                        f"(command serial stayed at {linuxcnc_serial_after_dispatch})"
+                        f"(no message taken; command serial {linuxcnc_serial_after_dispatch})"
                     )
                     self._finish_outstanding_dispatch()
                     return self._not_sent_response(serial, COMMAND_NOT_ACCEPTED_MESSAGE)
-                linuxcnc_serial = self._record_dispatch(echo_serial_before_dispatch)
+                status_can_judge = self._status_can_judge(
+                    command_type, echo_serial_before_dispatch, linuxcnc_serial_after_dispatch
+                )
+                linuxcnc_serial = self._record_dispatch(
+                    echo_serial_before_dispatch, accept_for_targeted_waits=status_can_judge
+                )
                 self._finish_outstanding_dispatch()
             response = linuxcnc_pb2.CommandResponse(
                 serial=serial,
@@ -1414,6 +2003,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             )
             if linuxcnc_serial is not None:
                 response.linuxcnc_serial = linuxcnc_serial
+            if linuxcnc_serial is not None and status_can_judge:
                 # The command is dispatched and recorded; whatever happens
                 # to this last look at the status cannot change that.
                 acknowledged = self._task_has_echoed(linuxcnc_serial)
@@ -1423,10 +2013,12 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     logger.warning(
                         f"LinuxCNC's task has not taken the command: {command_type} "
                         f"(serial {linuxcnc_serial}). It stays in LinuxCNC's queue and "
-                        "runs when the task answers again"
+                        "runs when the task answers again, as long as that LinuxCNC "
+                        "is still running"
                     )
             return response
         finally:
+            self._sending_only_a_stop = False
             try:
                 # Normally done already; this covers an exception that
                 # escaped the bookkeeping, so the marker never stays.
@@ -1443,12 +2035,56 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 # for it while holding its turn. That command needs a helper
                 # too: begin_command() takes the one started here, or starts
                 # one itself, whichever comes first (both under the channel's
-                # own lock). Each start reads the new process's own serial,
-                # so the baseline stays right either way.
+                # own lock). Messages are counted per helper process, so it
+                # does not matter which helper a command ends up with.
                 try:
                     command_channel.restart_if_lost()
                 except Exception:
                     logger.exception("Restarting the command helper failed")
+
+    def _status_can_judge(
+        self,
+        command_type: str,
+        echo_serial_before_dispatch: int | None,
+        linuxcnc_serial: int | None,
+    ) -> bool:
+        """
+        Whether this server's status can say anything about a command LinuxCNC
+        just took with linuxcnc_serial. Caller holds both locks.
+
+        LinuxCNC hands out command serials from one counter for all its
+        clients, and its task echoes them in the order they were written.
+        So on one LinuxCNC the echo serial read before a send is always
+        behind the serial that send gets: a command another client sent in
+        between gets a serial between the two, and the echo serial only
+        moves forward through values the counter had already handed out.
+        If the echo serial read before was already at or past the new serial
+        (a signed 32-bit difference, so a counter that wrapped compares
+        right), the status this server reads is not that of the LinuxCNC
+        that took the command. Measured: a server that kept the status of a
+        LinuxCNC that had been restarted read echo 9 while a new helper got
+        serials 1, 2 and 3 from the new LinuxCNC. Then LinuxCNC is declared
+        gone, and False keeps the serial from a targeted WaitComplete and
+        acknowledged unset. Also False once LinuxCNC is gone (a stop sent
+        then). True when there is nothing to compare.
+        """
+        if self._linuxcnc_gone_reason is not None:
+            return False
+        if linuxcnc_serial is None or echo_serial_before_dispatch is None:
+            return True
+        if _signed_serial_difference(echo_serial_before_dispatch, linuxcnc_serial) < 0:
+            return True
+        logger.error(
+            f"LinuxCNC took {command_type} with serial {linuxcnc_serial}, but the status "
+            f"this server reads had already echoed serial {echo_serial_before_dispatch} "
+            "before the send. On one LinuxCNC that cannot happen: the status belongs to "
+            "another LinuxCNC than the one that took the command"
+        )
+        self._declare_linuxcnc_gone(
+            f"the status had echoed serial {echo_serial_before_dispatch} before a send "
+            f"that LinuxCNC gave serial {linuxcnc_serial}"
+        )
+        return False
 
     def _begin_outstanding_dispatch(self) -> None:
         """Mark the command about to be sent as outstanding (see __init__)."""
@@ -1482,9 +2118,9 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
 
         True only on evidence: the handler never reached the command
         channel (it failed validating the request), nothing was handed to
-        the helper, or LinuxCNC's command serial is known and did not move
-        (it moves with every write LinuxCNC takes). False means "not
-        known", not "something was written". Caller holds the command lock.
+        the helper, or it is known that LinuxCNC took none of the command's
+        messages (_linuxcnc_took_a_message). False means "not known", not
+        "something was written". Caller holds the command lock.
         """
         if not self._handler_reached_command_channel:
             return True
@@ -1495,7 +2131,35 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 return False
             if command_channel.requests_handed_over == 0:
                 return True
-        return linuxcnc_serial_before is not None and linuxcnc_serial_after == linuxcnc_serial_before
+        return self._linuxcnc_took_a_message(
+            command_channel, linuxcnc_serial_before, linuxcnc_serial_after
+        ) is False
+
+    @staticmethod
+    def _linuxcnc_took_a_message(
+        command_channel,
+        linuxcnc_serial_before: int | None,
+        linuxcnc_serial_after: int | None,
+    ) -> bool | None:
+        """
+        Whether LinuxCNC took at least one message of the current command.
+
+        None when that cannot be known (bindings without a serial). Through
+        the helper the messages are counted (messages_taken), because the
+        serial before and after need not differ: a helper started during
+        the command, after a restart of LinuxCNC, can be given the very
+        serial the channel had before (LinuxCNC counts from the start
+        again). In this process there is one command object, whose serial
+        moves exactly when LinuxCNC takes a write, so before and after are
+        compared. Caller holds the command lock.
+        """
+        if isinstance(command_channel, HelperCommandChannel):
+            if linuxcnc_serial_after is None:
+                return None
+            return command_channel.messages_taken > 0
+        if linuxcnc_serial_before is None or linuxcnc_serial_after is None:
+            return None
+        return linuxcnc_serial_after != linuxcnc_serial_before
 
     def _task_has_echoed(self, linuxcnc_serial: int) -> bool | None:
         """
@@ -1509,7 +2173,13 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         """
         try:
             with self._lock:
-                self._stat.poll()
+                # In the same lock hold as the read: once LinuxCNC is gone
+                # the status says nothing about the command.
+                if self._linuxcnc_gone_reason is not None:
+                    return None
+                self._poll_status()
+                if self._linuxcnc_gone_reason is not None:
+                    return None
                 echo_serial_number = _as_plain_int(self._stat.echo_serial_number)
         except Exception as poll_error:
             logger.warning(
@@ -1910,8 +2580,12 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             return timed_out_response
         try:
             connected = self._connected
+            linuxcnc_is_gone = self._linuxcnc_gone_reason is not None
         finally:
             self._lock.release()
+        if linuxcnc_is_gone:
+            self._abort_linuxcnc_gone(context)
+            return
         if not connected:
             self._abort_not_connected(context)
             return
@@ -1960,6 +2634,19 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 if not self._acquire_lock_until(deadline, context):
                     break
                 try:
+                    if self._linuxcnc_gone_reason is not None:
+                        # Found during the wait. The status says nothing
+                        # about any command any more (an echo serial that
+                        # belongs to another LinuxCNC can be past the
+                        # awaited serial), so no answer is made from it.
+                        return linuxcnc_pb2.CommandResponse(
+                            serial=request.serial,
+                            status=linuxcnc_pb2.RCS_ERROR,
+                            error_message=(
+                                f"{LINUXCNC_GONE_MESSAGE}; the outcome of the awaited "
+                                "command is unknown"
+                            ),
+                        )
                     if self._connection_generation != resolved_connection_generation:
                         if waits_on_requested_serial:
                             # The caller named a serial from the old
@@ -1999,7 +2686,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                                 dispatch_record = self._latest_dispatch_record
                             awaited_outstanding_dispatch = None
                     if not command_still_being_sent:
-                        self._stat.poll()
+                        self._poll_status()
                         echo_serial_number = self._stat.echo_serial_number
                         task_rcs_state = self._stat.state
                 finally:
@@ -2091,6 +2778,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             self._stream_wake_events.add(stream_wake_event)
         logger.info(f"StreamStatus started - interval={interval_ms}ms")
         unexpected_failure_details = None
+        linuxcnc_found_gone = False
 
         try:
             # Checked after registering: close() sets the flag first and the
@@ -2104,6 +2792,10 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 status = None
                 try:
                     with self._lock:
+                        # In the lock hold of the poll (see GetStatus).
+                        if self._linuxcnc_gone_reason is not None:
+                            linuxcnc_found_gone = True
+                            break
                         connection_polled = self._connection_snapshot()
                         status = self._poll_and_map_status()
                 except linuxcnc.error as e:
@@ -2118,9 +2810,19 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                         "StreamStatus", e
                     )
                     break
+                if status is not None and self._linuxcnc_gone_reason is not None:
+                    # Not published if LinuxCNC was found gone after the read.
+                    linuxcnc_found_gone = True
+                    break
                 if status is not None:
                     yield status
                 if stream_wake_event.wait(interval_sec):
+                    # Woken: the call ended, the server is stopping, or
+                    # LinuxCNC was found gone (_declare_linuxcnc_gone wakes
+                    # every stream).
+                    if self._linuxcnc_gone_reason is not None:
+                        linuxcnc_found_gone = True
+                        break
                     return
         except grpc.RpcError:
             pass  # Client disconnected; normal shutdown
@@ -2131,6 +2833,10 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             with self._stream_wake_events_lock:
                 self._stream_wake_events.discard(stream_wake_event)
             logger.info("StreamStatus ended")
+
+        if linuxcnc_found_gone:
+            self._abort_linuxcnc_gone(context)
+            return
 
         # Outside the try: abort raises, and nothing may catch that and
         # replace the status with another one.
@@ -2467,11 +3173,14 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 return
             try:
                 with self._lock:
-                    self._stat.poll()
-                    loaded_program_as_reported = self._stat.file
-                    interpreter_state = LinuxCNCMapper(
-                        self._stat, version=self._version
-                    )._map_interp_state(self._stat.interp_state)
+                    # In the lock hold of the poll (see GetStatus).
+                    linuxcnc_found_gone = self._linuxcnc_gone_reason is not None
+                    if not linuxcnc_found_gone:
+                        self._poll_status()
+                        loaded_program_as_reported = self._stat.file
+                        interpreter_state = LinuxCNCMapper(
+                            self._stat, version=self._version
+                        )._map_interp_state(self._stat.interp_state)
             except linuxcnc.error as e:
                 logger.error(f"LinuxCNC error in ResolveFile: {e}")
                 context.abort(grpc.StatusCode.UNAVAILABLE, f"LinuxCNC unavailable: {e}")
@@ -2484,6 +3193,11 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 context.abort(
                     grpc.StatusCode.INTERNAL, self._unexpected_failure_details("ResolveFile", e)
                 )
+                return
+            if linuxcnc_found_gone:
+                # The outer try catches only ValueError and OSError, so the
+                # abort passes through it.
+                self._abort_linuxcnc_gone(context)
                 return
 
             loaded_program = ""
@@ -2550,9 +3264,14 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         logger.debug("GetMachineConfig called")
         if self._abort_if_disconnected(context):
             return
+        linuxcnc_found_gone = False
         try:
             with self._lock:
-                self._stat.poll()
+                # In the lock hold of the poll (see GetStatus).
+                if self._linuxcnc_gone_reason is not None:
+                    linuxcnc_found_gone = True
+                    raise _LinuxCNCFoundGone()
+                self._poll_status()
                 # LinuxCNC 2.8's status has no ini_filename.
                 ini_filename = getattr(self._stat, "ini_filename", "")
                 try:
@@ -2572,6 +3291,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                         self._stat, version=self._version
                     )._map_kinematics_type(self._stat.kinematics_type),
                 )
+        except _LinuxCNCFoundGone:
+            pass  # aborted below, outside the try
         except linuxcnc.error as e:
             logger.error(f"LinuxCNC error in GetMachineConfig: {e}")
             context.abort(grpc.StatusCode.UNAVAILABLE, f"LinuxCNC unavailable: {e}")
@@ -2585,6 +3306,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 grpc.StatusCode.INTERNAL,
                 self._unexpected_failure_details("GetMachineConfig", e),
             )
+        if linuxcnc_found_gone:
+            self._abort_linuxcnc_gone(context)
 
     # =========================================================================
     # GetServerInfo RPC
@@ -2605,9 +3328,10 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         client asking which server it is talking to must not wait behind that.
         """
         logger.debug("GetServerInfo called")
-        # Read without the lock: it is a single attribute read, and an answer
-        # that is out of date for a moment harms nobody.
-        linuxcnc_connected = self._connected
+        # Read without the lock: two attribute reads, and an answer that is
+        # out of date for a moment harms nobody. A LinuxCNC found gone
+        # counts as not connected.
+        linuxcnc_connected = self._connected and self._linuxcnc_gone_reason is None
         # The version is a constant of the linuxcnc module, cached when the
         # servicer was built, so it is known before LinuxCNC is connected.
         # Anything that is not a real version string is reported as empty.
@@ -2669,6 +3393,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
 
         logger.info(f"StreamErrors started - replay_buffered={request.replay_buffered}")
 
+        linuxcnc_found_gone = False
         try:
             with self._error_broker.subscribe(
                 replay_buffered=request.replay_buffered
@@ -2679,11 +3404,18 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 # Also ends when the broker is stopped (server shutdown):
                 # wait_for_messages() then returns at once, and looping on
                 # would spin until the client went away.
+                # Once LinuxCNC is found gone the broker stops too (see
+                # _declare_linuxcnc_gone), which wakes this wait.
                 while context.is_active() and not self._error_broker.is_stopped:
                     for buffered_error in subscription.wait_for_messages(
                         timeout=STREAM_ERRORS_WAIT_INTERVAL
                     ):
+                        if self._linuxcnc_gone_reason is not None:
+                            # Messages read before the transition are not
+                            # sent after it.
+                            break
                         yield self._error_to_proto(buffered_error)
+                linuxcnc_found_gone = self._linuxcnc_gone_reason is not None
         except grpc.RpcError:
             pass  # Client disconnected; normal shutdown
         except OSError as e:
@@ -2691,3 +3423,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             context.abort(grpc.StatusCode.INTERNAL, f"Stream failed: {e}")
         finally:
             logger.info("StreamErrors ended")
+
+        # Outside the try (and after the subscription is closed), so nothing
+        # catches the abort.
+        if linuxcnc_found_gone:
+            self._abort_linuxcnc_gone(context)

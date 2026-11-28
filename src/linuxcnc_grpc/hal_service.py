@@ -5,6 +5,7 @@ Provides HAL introspection via gRPC. This is READ-ONLY introspection -
 no component creation or modification is supported.
 """
 
+import functools
 import time
 import logging
 import fnmatch
@@ -62,6 +63,41 @@ DEDICATED_RPC_FOR_COMMAND = {
 }
 
 
+# The UNAVAILABLE the HAL RPCs answer once the LinuxCNC servicer has found
+# that the LinuxCNC this process is attached to is gone. HAL belongs to that
+# LinuxCNC (a server that attached the HAL of a LinuxCNC that was shutting
+# down was one of the measured survivors). The same text and metadata as
+# linuxcnc_service's LINUXCNC_GONE_MESSAGE and REASON_LINUXCNC_GONE, which
+# this module cannot import (that one needs the linuxcnc module); a test
+# keeps them equal.
+REASON_METADATA_KEY = "linuxcnc-grpc-reason"
+REASON_LINUXCNC_GONE = "linuxcnc-gone"
+LINUXCNC_GONE_MESSAGE = (
+    "The LinuxCNC this server was attached to has shut down or been "
+    "restarted; the server is stopping so that a new server process can "
+    "connect"
+)
+
+
+def _not_answered_once_linuxcnc_is_gone(rpc_method):
+    """
+    A unary HAL RPC answers UNAVAILABLE (linuxcnc-gone) once LinuxCNC is
+    gone: checked before it reads HAL and again before it returns what it
+    read, since LinuxCNC can be found gone in between. Both checks are
+    outside the method's own try blocks, so nothing there catches the abort.
+    """
+    @functools.wraps(rpc_method)
+    def checked_rpc(self, request, context):
+        if self._abort_if_linuxcnc_gone(context):
+            return None
+        result = rpc_method(self, request, context)
+        if self._abort_if_linuxcnc_gone(context):
+            return None
+        return result
+
+    return checked_rpc
+
+
 def stream_interval_seconds(interval_ms: int) -> float:
     """
     Turn a requested poll interval into seconds.
@@ -115,6 +151,12 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
         self._command_serial = 0
         self._serial_lock = threading.Lock()
         self._component = None
+        # Set by declare_linuxcnc_gone(); never cleared.
+        self._linuxcnc_gone = threading.Event()
+        # The cancellation events of the open streams, set when LinuxCNC is
+        # found gone so they end at once.
+        self._stream_wake_events: set[threading.Event] = set()
+        self._stream_wake_events_lock = threading.Lock()
 
         # Create a HAL component for introspection access
         # HAL requires a component to be created before calling get_info_* functions
@@ -129,6 +171,39 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
         # Module constants, fixed for the life of the process.
         self._type_constants = read_hal_type_constants(hal)
         self._system_info = read_hal_system_info(hal)
+
+    def declare_linuxcnc_gone(self) -> None:
+        """
+        From now on every HAL RPC answers UNAVAILABLE with the linuxcnc-gone
+        reason, and open streams end that way. Never blocks (create_server
+        calls it from the LinuxCNC servicer's listener, with that servicer's
+        lock held).
+        """
+        self._linuxcnc_gone.set()
+        with self._stream_wake_events_lock:
+            stream_wake_events = list(self._stream_wake_events)
+        for stream_wake_event in stream_wake_events:
+            stream_wake_event.set()
+
+    def _abort_if_linuxcnc_gone(self, context: grpc.ServicerContext) -> bool:
+        """Abort with UNAVAILABLE and the reason if LinuxCNC is gone."""
+        if not self._linuxcnc_gone.is_set():
+            return False
+        context.set_trailing_metadata(((REASON_METADATA_KEY, REASON_LINUXCNC_GONE),))
+        context.abort(grpc.StatusCode.UNAVAILABLE, LINUXCNC_GONE_MESSAGE)
+        return True
+
+    def _register_stream(self, stream_wake_event: threading.Event) -> None:
+        with self._stream_wake_events_lock:
+            self._stream_wake_events.add(stream_wake_event)
+        # After registering: declare_linuxcnc_gone() sets the flag first and
+        # the registered events second, so one of the two is seen.
+        if self._linuxcnc_gone.is_set():
+            stream_wake_event.set()
+
+    def _unregister_stream(self, stream_wake_event: threading.Event) -> None:
+        with self._stream_wake_events_lock:
+            self._stream_wake_events.discard(stream_wake_event)
 
     def _next_serial(self) -> int:
         """Get next command serial number, within 1..MAX_RESPONSE_SERIAL."""
@@ -234,6 +309,7 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
     # GetSystemStatus RPC
     # =========================================================================
 
+    @_not_answered_once_linuxcnc_is_gone
     def GetSystemStatus(
         self,
         request: hal_pb2.GetSystemStatusRequest,
@@ -252,6 +328,7 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
     # SendCommand RPC (Introspection-only)
     # =========================================================================
 
+    @_not_answered_once_linuxcnc_is_gone
     def SendCommand(
         self,
         request: hal_pb2.HalCommand,
@@ -339,6 +416,7 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
     # GetValue RPC
     # =========================================================================
 
+    @_not_answered_once_linuxcnc_is_gone
     def GetValue(
         self,
         request: hal_pb2.GetValueCommand,
@@ -377,6 +455,7 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
     # QueryPins RPC
     # =========================================================================
 
+    @_not_answered_once_linuxcnc_is_gone
     def QueryPins(
         self,
         request: hal_pb2.QueryPinsCommand,
@@ -418,6 +497,7 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
     # QuerySignals RPC
     # =========================================================================
 
+    @_not_answered_once_linuxcnc_is_gone
     def QuerySignals(
         self,
         request: hal_pb2.QuerySignalsCommand,
@@ -458,6 +538,7 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
     # QueryParams RPC
     # =========================================================================
 
+    @_not_answered_once_linuxcnc_is_gone
     def QueryParams(
         self,
         request: hal_pb2.QueryParamsCommand,
@@ -497,6 +578,7 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
     # QueryComponents RPC
     # =========================================================================
 
+    @_not_answered_once_linuxcnc_is_gone
     def QueryComponents(
         self,
         request: hal_pb2.QueryComponentsCommand,
@@ -559,7 +641,10 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
         disconnects. has_writer is refreshed every 2 s, not on every poll.
         """
         interval = stream_interval_seconds(request.interval_ms)
+        if self._abort_if_linuxcnc_gone(context):
+            return
         cancelled = watch_for_cancellation(context)
+        self._register_stream(cancelled)
         logger.info(f"StreamStatus started - interval={interval}s")
 
         consecutive_errors = 0
@@ -588,13 +673,20 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
                         break
                 else:
                     consecutive_errors = 0
+                    # Not published if LinuxCNC was found gone while it was
+                    # being read.
+                    if self._linuxcnc_gone.is_set():
+                        break
                     yield status
                 cancelled.wait(interval)
         finally:
+            self._unregister_stream(cancelled)
             logger.info("StreamStatus ended")
 
         # Outside the try: abort raises, and nothing may catch that and
         # replace the status with another one.
+        if self._abort_if_linuxcnc_gone(context):
+            return
         if abort_details is not None:
             context.abort(grpc.StatusCode.INTERNAL, abort_details)
             return
@@ -636,7 +728,26 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
             )
             return
 
+        if self._abort_if_linuxcnc_gone(context):
+            return
         cancelled = watch_for_cancellation(context)
+        self._register_stream(cancelled)
+        try:
+            yield from self._watch_values(names, interval, cancelled, context)
+        finally:
+            self._unregister_stream(cancelled)
+        # Also when LinuxCNC was found gone while the stream was still
+        # reading its first values (it then returns without a status).
+        self._abort_if_linuxcnc_gone(context)
+
+    def _watch_values(
+        self,
+        names: List[str],
+        interval: float,
+        cancelled: threading.Event,
+        context: grpc.ServicerContext,
+    ) -> Iterator[hal_pb2.ValueChangeBatch]:
+        """WatchValues once its stream is registered (see WatchValues)."""
         logger.info(f"WatchValues started - {len(names)} names, interval={interval}s")
 
         # One read of the HAL lists gives the type of every watched name.
@@ -690,6 +801,10 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
                         if poll_error is None:
                             poll_error = f"cannot read '{name}': {e}"
 
+                if self._linuxcnc_gone.is_set():
+                    # Not published if LinuxCNC was found gone while it was
+                    # being read.
+                    break
                 if changes:
                     yield hal_pb2.ValueChangeBatch(
                         timestamp=int(time.time() * 1e9),
@@ -710,6 +825,8 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
 
         # Outside the try: abort raises, and nothing may catch that and
         # replace the status with another one.
+        if self._abort_if_linuxcnc_gone(context):
+            return
         if abort_details is not None:
             context.abort(grpc.StatusCode.INTERNAL, abort_details)
             return

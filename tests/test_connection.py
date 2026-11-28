@@ -25,6 +25,13 @@ def wait_until(predicate, timeout=5.0):
     pytest.fail("condition not reached in time")
 
 
+def removed_linuxcnc_segment(description):
+    """What the segment check reports for a removed segment with a certain key."""
+    from linuxcnc_grpc.linuxcnc_instance import RemovedSegment
+
+    return RemovedSegment(description, key_is_certain=True)
+
+
 class LinuxCNCSwitch:
     """
     Makes the mocked linuxcnc module behave as if LinuxCNC were running or not.
@@ -1215,7 +1222,9 @@ class TestServerHealthAndOptions:
     def _servicer_threads():
         return {
             thread for thread in threading.enumerate()
-            if thread.name in ("linuxcnc-error-reader", "linuxcnc-connection-waiter")
+            if thread.name in (
+                "linuxcnc-error-reader", "linuxcnc-connection-waiter", "linuxcnc-instance-watch"
+            )
             and thread.is_alive()
         }
 
@@ -1248,6 +1257,61 @@ class TestServerHealthAndOptions:
                 assert len(status.joints) == 3
         finally:
             server.stop(grace=0)
+
+    def test_linuxcnc_found_gone_turns_health_off_and_is_reported(
+        self, make_server, linuxcnc_switch, server_module
+    ):
+        """
+        create_server starts the instance watch: removed shared memory, found
+        with no RPC arriving, turns health NOT_SERVING, makes the LinuxCNC
+        RPCs answer UNAVAILABLE with the linuxcnc-gone reason, and reaches
+        on_unrecoverable once.
+        """
+        from grpc_health.v1 import health_pb2
+        from linuxcnc_pb import linuxcnc_pb2, linuxcnc_pb2_grpc
+
+        linuxcnc_service = sys.modules["linuxcnc_grpc.linuxcnc_service"]
+        linuxcnc_switch.is_running = True
+        unrecoverable_texts = []
+        segments_removed = threading.Event()
+
+        def segment_check(linuxcnc_keys):
+            return [removed_linuxcnc_segment("key 0x000003ea, shmid 27: removed")] if segments_removed.is_set() else []
+
+        with patch.object(linuxcnc_service, "LINUXCNC_INSTANCE_CHECK_INTERVAL", 0.01), \
+                patch.object(
+                    linuxcnc_service.linuxcnc_instance, "gone_linuxcnc_segments",
+                    side_effect=segment_check,
+                ):
+            server = make_server(on_unrecoverable=unrecoverable_texts.append)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            try:
+                with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+                    serving = health_pb2.HealthCheckResponse.SERVING
+                    not_serving = health_pb2.HealthCheckResponse.NOT_SERVING
+                    wait_until(lambda: self._health_status(channel, "") == serving)
+
+                    segments_removed.set()
+                    wait_until(lambda: len(unrecoverable_texts) == 1)
+
+                    assert self._health_status(channel, "") == not_serving
+                    assert self._health_status(channel, "linuxcnc.LinuxCNCService") == not_serving
+                    stub = linuxcnc_pb2_grpc.LinuxCNCServiceStub(channel)
+                    with pytest.raises(grpc.RpcError) as error_info:
+                        stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=5.0)
+                    assert error_info.value.code() == grpc.StatusCode.UNAVAILABLE
+                    assert ("linuxcnc-grpc-reason", "linuxcnc-gone") in (
+                        error_info.value.trailing_metadata()
+                    )
+                    assert stub.GetServerInfo(
+                        linuxcnc_pb2.GetServerInfoRequest(), timeout=5.0
+                    ).linuxcnc_connected is False
+                    assert "shmid 27: removed" in unrecoverable_texts[0]
+            finally:
+                server.stop(grace=0)
+        wait_until(lambda: not self._servicer_threads())
+        assert len(unrecoverable_texts) == 1
 
     def test_health_watcher_follows_the_linuxcnc_connection(self, make_server, linuxcnc_switch):
         """A Watch on "" gets NOT_SERVING, then SERVING once the server has connected."""
@@ -1327,7 +1391,8 @@ class TestServerHealthAndOptions:
         server = make_server(error_channel_mode="always")
         server.start()
         servicer_threads = self._servicer_threads() - threads_before
-        assert len(servicer_threads) == 2
+        # The error reader, the wait for LinuxCNC and the instance watch.
+        assert len(servicer_threads) == 3
 
         server.stop(grace=0)
 
@@ -2144,9 +2209,33 @@ class TestReachabilityProbe:
         child_command = run_child.call_args[0][0]
         assert child_command[0] == sys.executable
         assert child_command[1] == "-c"
-        assert "linuxcnc.stat().poll()" in child_command[2]
+        # Two polls: only the second shows a process whose first poll came
+        # before LinuxCNC's tool table memory existed.
+        assert "s = linuxcnc.stat(); s.poll(); s.poll()" in child_command[2]
         # The check must not touch the linuxcnc module in this process.
         mock_linuxcnc_module.stat.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "stat_poll_behaviour, expected_reachable",
+        [("", True), ("fails_after_the_first_poll", False), ("raise_linuxcnc_error", False)],
+    )
+    def test_real_probe_needs_a_second_poll_to_succeed(
+        self, unpatched_service_module, helper_stand_in, stat_poll_behaviour, expected_reachable
+    ):
+        """
+        Measured on the 2.9 simulator: a process whose first poll came while
+        LinuxCNC was starting (status up, tool table memory not yet) had that
+        poll succeed and every later one fail with SystemError. The probe, a
+        real child process with the stand-in linuxcnc module, polls twice.
+        """
+        helper_stand_in.set_behaviour("stat.poll", stat_poll_behaviour)
+        servicer_class = unpatched_service_module.LinuxCNCServiceServicer
+
+        assert servicer_class._linuxcnc_is_reachable() is expected_reachable
+        # The probe ends with os._exit: its stat object is never destroyed,
+        # also when a poll failed (a destroyed status channel of a LinuxCNC
+        # that is being restarted can remove the new one's semaphore).
+        assert not (helper_stand_in.control_directory / "destroyed.log").exists()
 
     def test_a_probe_that_cannot_run_or_hangs_counts_as_unreachable(
         self, unpatched_service_module

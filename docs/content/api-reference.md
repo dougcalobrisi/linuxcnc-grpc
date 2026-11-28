@@ -50,6 +50,16 @@ network down), which has no such entry, without parsing the message. A 1.0
 server sends the same code and message without the entry. See
 [Starting before LinuxCNC](server.md#starting-before-linuxcnc).
 
+**Once the server has found that the LinuxCNC it was attached to has shut
+down or been restarted**, the same RPCs and every HAL RPC fail with
+`UNAVAILABLE` (open streams end that way too), the message
+"The LinuxCNC this server was attached to has shut down or been restarted;
+the server is stopping so that a new server process can connect", and the
+entry `linuxcnc-grpc-reason: linuxcnc-gone`. The server is about to exit; a
+supervisor starts a new one. Treat it like `not-connected`: try again later.
+Only a command that only stops something is still sent then (see
+[When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)).
+
 ```python
 try:
     status = stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=5)
@@ -57,6 +67,8 @@ except grpc.RpcError as error:
     reason = dict(error.trailing_metadata() or ()).get("linuxcnc-grpc-reason")
     if error.code() == grpc.StatusCode.UNAVAILABLE and reason == "not-connected":
         ...  # the server is up and waiting for LinuxCNC
+    elif error.code() == grpc.StatusCode.UNAVAILABLE and reason == "linuxcnc-gone":
+        ...  # the server is stopping; a new one will take over
 ```
 
 ### GetStatus
@@ -154,7 +166,7 @@ rpc SendCommand(LinuxCNCCommand) returns (CommandResponse)
 | `status` | RcsStatus | `RCS_DONE` if the command was dispatched. `RCS_ERROR` if the server rejected it, a LinuxCNC call failed, LinuxCNC did not take the command or the server's command helper process was lost with it; a command made of several LinuxCNC messages may then be partly sent (see [`RCS_ERROR` from `SendCommand`](server.md#rcs_error-from-sendcommand)) |
 | `error_message` | string | Error details if status is RCS_ERROR |
 | `linuxcnc_serial` | optional int32 | LinuxCNC's own serial for the command. Set when the command was dispatched. It identifies the command LinuxCNC was given; it is not proof that the task received it or finished it. Pass it to [WaitComplete](#waitcomplete), or compare it with `task.echo_serial_number` in the status, to follow the command and confirm it (see [Command and Error Semantics](server.md#linuxcnc_serial-identifies-the-command-to-linuxcnc)). For a command sent as several LinuxCNC messages it is the serial of the last one LinuxCNC took. Unset whenever `status` is `RCS_ERROR` (also when part of the command was sent), or if the LinuxCNC bindings on the server don't expose the serial (they do in 2.8, 2.9 and master) |
-| `acknowledged` | optional bool | Whether LinuxCNC's task had taken the command when the send returned. `true`: the task had echoed `linuxcnc_serial`. `false`: the command was written to LinuxCNC's command queue, but the task had not echoed it after LinuxCNC's own wait of about 5 seconds, so the task is not answering; the command is not withdrawn and runs when the task runs again. Unset when nothing was dispatched, when the bindings on the server don't expose the serial, when the server's status poll right after the send failed, and from a 1.0 server. It does not change `status`. For a command sent as several LinuxCNC messages it describes the last one. See [A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond) |
+| `acknowledged` | optional bool | Whether LinuxCNC's task had taken the command when the send returned. `true`: the task had echoed `linuxcnc_serial`. `false`: the command was written to LinuxCNC's command queue, but the task had not echoed it after LinuxCNC's own wait of about 5 seconds, so the task is not answering; the command is not withdrawn and runs when the task runs again, unless that LinuxCNC is shut down or restarted meanwhile. Unset when nothing was dispatched, when the bindings on the server don't expose the serial, when the server's status poll right after the send failed, when the server's status turned out to belong to another LinuxCNC than the one that took the command (the server then stops, see [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)), and from a 1.0 server. It does not change `status`. For a command sent as several LinuxCNC messages it describes the last one. See [A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond) |
 | `not_sent` | bool | With `RCS_ERROR`: `true` when the server is certain nothing was written to LinuxCNC for this request (it rejected the request, dropped it while it waited its turn, could not start its command helper, or LinuxCNC took none of its messages), so sending it again cannot run it twice. `false` means the server cannot rule out that something was written (a failure during a send, a command of several messages that failed part-way, the command helper lost with the command), and is what a 1.0 server always sends |
 
 **Example (Python):**

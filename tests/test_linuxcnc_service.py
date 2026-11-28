@@ -50,7 +50,9 @@ class TestLinuxCNCServiceInit:
 
             service = LinuxCNCServiceServicer()
             assert service._stat is not None
-            mock_linuxcnc_stat.poll.assert_called_once()
+            # Twice: only a second poll shows a process whose first poll came
+            # before LinuxCNC's tool table memory existed.
+            assert mock_linuxcnc_stat.poll.call_count == 2
 
     def test_init_stat_failure(self, mock_linuxcnc_module):
         """Service propagates exception when stat() fails."""
@@ -1108,6 +1110,10 @@ class FakeLinuxCNCCommand:
         self.calls_whose_write_fails = set()
         if exposes_serial:
             self.serial = 0
+        # A LinuxCNC that has not taken this object's first command yet has
+        # echoed nothing at or past it: the server checks that the echo
+        # serial read before a send is behind the serial the send gets.
+        stat.echo_serial_number = first_serial - 1
 
     def _send(self, name, *args):
         if name in self.calls_whose_write_fails:
@@ -2105,7 +2111,9 @@ class TestWaitComplete:
             sleep_calls.append(duration)
             if len(sleep_calls) == 1:
                 service._connect()
+                # A restarted LinuxCNC: its counter and its status start again.
                 command._next_linuxcnc_serial = 7
+                mock_linuxcnc_stat.echo_serial_number = 6
                 service.SendCommand(self._mdi_request("G0 X2"), mock_grpc_context)
                 mock_linuxcnc_stat.state = mock_linuxcnc_module.RCS_EXEC
             elif len(sleep_calls) == 3:

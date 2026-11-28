@@ -28,6 +28,18 @@ sees when the server closes the pipe or dies. It ignores SIGTERM and
 SIGINT: a signal sent to the server's whole process group or control group
 must not end it in the middle of a write to LinuxCNC, and the server ends
 it through the pipe anyway.
+
+It always ends with os._exit, never through Python's normal exit. A normal
+exit destroys the linuxcnc.command() object, and LinuxCNC's NML library
+then removes the semaphore of the command buffer if this process is the
+last one attached to that buffer's shared memory. After a LinuxCNC restart
+that is exactly the case for a process still attached to the old,
+removed buffer, while the restarted LinuxCNC uses the same semaphore (it
+has the same key, and LinuxCNC's clean-up removes the shared memory but
+not the semaphores). Measured on the 2.9.4 simulator: a process holding
+the old command channel that ended normally left the restarted LinuxCNC
+without semaphore 0x3e9, and no client could send it a command any more;
+ended with SIGKILL, it left everything working.
 """
 
 import json
@@ -43,7 +55,7 @@ def _plain_int_or_none(value):
     return None
 
 
-def main() -> int:
+def main() -> None:
     for ignored_signal in (signal.SIGTERM, signal.SIGINT):
         signal.signal(ignored_signal, signal.SIG_IGN)
 
@@ -68,14 +80,18 @@ def main() -> int:
         import linuxcnc
 
         # The poll is the connection check. A process in which it failed
-        # can never connect later, so this one ends and is replaced.
-        linuxcnc.stat().poll()
+        # can never connect later, so this one ends and is replaced. The
+        # stat object is kept for the life of the process, which ends with
+        # os._exit: destroying it could remove a semaphore LinuxCNC needs
+        # (see the module docstring).
+        connection_check_status = linuxcnc.stat()
+        connection_check_status.poll()
         command = linuxcnc.command()
     except BaseException as connect_error:
         send_reply(
             {"ready": False, "error": f"{type(connect_error).__name__}: {connect_error}"}
         )
-        return 1
+        _exit_without_destroying_channels(1)
 
     send_reply({"ready": True, "pid": os.getpid(), "serial": command_serial()})
 
@@ -85,7 +101,7 @@ def main() -> int:
         if not request_line.endswith(b"\n"):
             # End of file. A line without its newline is a request the
             # server did not finish writing, and is not acted on.
-            return 0
+            _exit_without_destroying_channels(0)
         request = json.loads(request_line)
         method_name = request["method"]
         try:
@@ -105,5 +121,26 @@ def main() -> int:
         send_reply(reply)
 
 
+def _exit_without_destroying_channels(exit_status: int) -> None:
+    """
+    End the process at once, without running the destructors of the
+    linuxcnc channels (see the module docstring). Replies are already
+    flushed; standard error is flushed here.
+    """
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(exit_status)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except BaseException:
+        # Whatever went wrong, the channels must not be destroyed on the
+        # way out either. The traceback goes to standard error first.
+        import traceback
+
+        traceback.print_exc()
+        _exit_without_destroying_channels(1)

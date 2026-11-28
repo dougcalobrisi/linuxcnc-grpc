@@ -131,6 +131,23 @@ has to start it again for the next LinuxCNC session (see
 [Starting before LinuxCNC](#starting-before-linuxcnc)). Run it as the same
 user that runs LinuxCNC.
 
+**Keep `RestartSec=2`; do not go below about half a second.** When LinuxCNC
+shuts down or is restarted it stops the server, and systemd starts the next
+one after `RestartSec` (100 ms if the unit does not set it). A server started
+that soon comes up while the old LinuxCNC is still shutting down, and can
+attach to its HAL or its status instead of the next LinuxCNC's. Measured on
+the LinuxCNC 2.9 simulator with earlier versions of the server: with a delay
+of 0, 0.05 or 0.1 seconds, 15 of 19 restarts left a server that answered
+wrongly (most of them with a status that never worked, see
+[Starting before LinuxCNC](#starting-before-linuxcnc)). Such a server now
+notices and exits with status 1 (see
+[When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone)),
+and systemd starts another: with this version, 24 of 24 restarts at 0 to 0.1
+seconds ended with a server that works, 6 of them after one such extra
+round. At 2 seconds 10 of 10 were clean the first time. Each extra round is a
+restart, and systemd stops restarting a unit that fails 5 times within 10
+seconds (its default `StartLimitBurst` and `StartLimitIntervalSec`).
+
 The server runs one child process, its command helper (see
 [A LinuxCNC task that does not respond](#a-linuxcnc-task-that-does-not-respond)).
 The unit needs nothing for it. When systemd stops the service it sends
@@ -159,6 +176,10 @@ is not there, the server starts anyway and waits:
 
 The server looks for LinuxCNC after 1, 2 and 4 seconds and then every
 5 seconds, connects as soon as it is there, and health turns to `SERVING`.
+"There" means that LinuxCNC's status can be read twice in a row from a new
+process: during a LinuxCNC start the first read can succeed while LinuxCNC's
+tool table memory does not exist yet, and a process in that state can never
+read the status again (measured on the 2.9 simulator).
 On the LinuxCNC 2.9 simulator the server connected within a few seconds of
 LinuxCNC starting, and the full end-to-end test suite passed against a server
 that had been started first.
@@ -167,7 +188,9 @@ Pass `--require-linuxcnc` to get the old behaviour: the server exits with
 status 1 if LinuxCNC is not running. Use it where something else is watching
 for that exit.
 
-**The server exits with an error if it finds it can no longer connect.** If
+**The server exits with an error if it finds it can no longer connect,** and
+also when it finds that the LinuxCNC it was attached to has shut down or been
+restarted (see [When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone)). If
 LinuxCNC goes away in the moment between the server's check and its
 connection attempt, the attempt fails, and after that LinuxCNC's Python
 module cannot connect again from the same process, even once LinuxCNC is
@@ -190,7 +213,8 @@ caveat: it can cross with a shutdown.
 A program that builds the server with `create_server()` instead of running
 `linuxcnc-grpc` gets the error in the log, and can pass
 `on_unrecoverable=callback` to be told: the callback is called once, from a
-background thread, with a description. The server stays up and `NOT_SERVING`
+background thread, with a description, for whichever of these conditions
+comes first. The server stays up and `NOT_SERVING`
 until the program stops it; only a new process can connect. The callback is
 not called once the server is being stopped, but the two can cross: a call
 can arrive at the moment the program stops the server, or just after. Ignore
@@ -220,15 +244,98 @@ send timeout does not raise an error; see
 a `WaitComplete` on it never completes and returns `RCS_EXEC` at its timeout. LinuxCNC's Python interface exposes no heartbeat,
 so the server has no cheap way to tell a dead task from an idle one. Clients
 that need to know should watch for a `WaitComplete` that times out on a
-command that should be quick. The next start of LinuxCNC after a crash cleans
-up HAL, which stops the server just as a normal shutdown does.
+command that should be quick. A task that is frozen (stopped in a debugger,
+say) is not mistaken for a LinuxCNC that is gone either: measured, 30 seconds
+of a task stopped with `SIGSTOP`, and 30 seconds after a `kill -9` of the
+task, left the server running. The next start of LinuxCNC after a crash
+cleans up HAL, which normally stops the server just as a normal shutdown
+does.
 
-**Once connected, the server does not watch LinuxCNC.** It keeps the
-connection it made. On the simulator there was nothing for a watcher to do:
-a normal shutdown stops the server, a crash cannot be told from an idle
-machine, and the LinuxCNC start after a crash stops the server before it
-could reconnect. If a status poll does raise an error, the RPC that hit it
-reconnects, as in 1.0.
+### When the server finds its LinuxCNC gone
+
+The server never reconnects to a LinuxCNC that was restarted: LinuxCNC's
+Python module, once connected in a process, cannot be trusted with a new
+LinuxCNC there. A server that lives on across a LinuxCNC shutdown or restart
+(because a supervisor started it too soon, see
+[Method 3: systemd Service](#method-3-systemd-service), or because a program
+that embeds it does not end on `SIGTERM`) used to give wrong answers. It now
+looks for that and stops. It counts the LinuxCNC as gone when any of these
+holds:
+
+- **The shared memory it is attached to was removed.** LinuxCNC keeps its
+  status, command and error channels and HAL in System V shared memory and
+  removes them when it shuts down. The server knows LinuxCNC's segments by
+  the keys in the NML file and HAL's fixed keys; if it cannot read the NML
+  file it logs a warning, and a removed segment that matches only LinuxCNC's
+  usual keys is then logged but does not stop it. On Linux the server compares the segments
+  it has attached (`/proc/self/maps`) with the ones that exist
+  (`/proc/sysvipc/shm`). It looks once after connecting, before every command,
+  and every 2 seconds in the background, also when no client is connected.
+  Where `/proc` cannot be read the check is skipped.
+- **The status channel fails for good.** Five status reads in a row, over at
+  least 2 seconds, fail with an error other than LinuxCNC's own
+  `linuxcnc.error`. Measured, a server that connected while LinuxCNC was
+  starting got `SystemError` from every status read and never recovered.
+  The server now waits for a status that can be read twice before it
+  connects (see [Starting before LinuxCNC](#starting-before-linuxcnc)), so
+  this is a backstop. The background check reads the status every 2 seconds
+  too, so an idle server notices within about 10 seconds.
+- **The status does not belong to the LinuxCNC that took a command.** On one
+  LinuxCNC the echo serial read before a send is always behind the serial
+  the send gets (LinuxCNC hands out command serials from one counter for all
+  clients). If it is already at or past it, the status is another
+  LinuxCNC's.
+
+A crashed or frozen task is none of these: its shared memory stays in place.
+
+**The server leaves the restarted LinuxCNC intact.** LinuxCNC removes its
+shared memory when it shuts down, but not the semaphores of its channels, and
+the next LinuxCNC uses the same ones. A process still attached to the old
+channels removes those semaphores when its channel objects are destroyed, and
+then no program can send the new LinuxCNC a command, read its status or its
+errors until LinuxCNC is restarted again (measured on the simulator with
+separate Python clients; it applies to any program that uses those
+channels). The server therefore never destroys a LinuxCNC channel it has
+created, also when it stops without having noticed anything, and its command
+helper and its check for a running LinuxCNC end without destroying theirs, so
+stopping the server is safe (measured: a server holding the old channels that
+stopped normally, with and without having found its LinuxCNC gone, left the
+restarted LinuxCNC working for every client). Each kept channel costs a few
+tens of kilobytes until the process ends. HAL is not affected in this way. A
+program of your own that uses LinuxCNC's Python module and lives on across a
+LinuxCNC restart has the same problem.
+
+Then the server logs an error, turns every health service to `NOT_SERVING`,
+and stops. `linuxcnc-grpc` exits with status 1, so a supervisor starts a
+fresh process, which connects to the LinuxCNC that is running. Until it has
+stopped:
+
+- The RPCs that need LinuxCNC, and every HAL RPC, fail with `UNAVAILABLE`
+  and the trailing metadata entry `linuxcnc-grpc-reason: linuxcnc-gone`. Open
+  `StreamStatus`, `StreamErrors` and HAL streams end the same way at once, and
+  `StreamErrors` sends no message read before that. A `WaitComplete` already
+  waiting answers `RCS_ERROR`, because the status says nothing about the
+  command any more.
+- A command whose messages were being sent sends no further message (a
+  coolant command whose first message was in flight does not send its
+  second); it answers `RCS_ERROR` with `not_sent` false, because part of it
+  went out.
+- A command that only stops something (E-stop, machine off, program abort and
+  pause, jog stop, spindle off) is still sent, through a command helper
+  started for it, which attaches to the LinuxCNC that is running now; it gets
+  `RCS_ERROR` with `not_sent` true if there is none. Its `acknowledged` is
+  unset. A jog stop or spindle off is checked only against the largest
+  joint and spindle numbers LinuxCNC has at all (0 to 15, 0 to 7), since the
+  status may not be readable any more and a restarted LinuxCNC may have more
+  joints or spindles than the old one. With
+  `--in-process-commands` it is refused like every other command,
+  because the server's own command channel belongs to the LinuxCNC that is
+  gone.
+- `GetServerInfo` reports `linuxcnc_connected = false`. The file RPCs keep
+  working.
+
+A program that uses `create_server()` gets the `on_unrecoverable` call
+described above and should stop the server and start a new process.
 
 While waiting for LinuxCNC, each check starts a short-lived Python process
 (the LinuxCNC Python module cannot be asked safely from inside the server
@@ -253,7 +360,8 @@ two LinuxCNC messages such as `coolant` (10.02 s), with `RCS_DONE`, a
 `linuxcnc_serial` and `acknowledged` false.
 
 **The command is not withdrawn.** It stays in LinuxCNC's queue and runs when
-the task runs again: a mode change sent to the frozen task took effect within
+the task runs again, as long as that LinuxCNC is not shut down or restarted
+meanwhile: a mode change sent to the frozen task took effect within
 about 35 ms of the task being continued, and so did two commands queued behind
 each other, in order. A client deadline does not withdraw a command either. A
 `SendCommand` that has reached its turn is carried out even if its client has
@@ -299,11 +407,14 @@ command that was dispatched with LinuxCNC bindings that report serials (2.8,
   has taken the command; it may still be executing it.
 - `false`: the command was written to LinuxCNC's queue, but the task had not
   taken it after LinuxCNC's 5-second wait. The task is not answering. The
-  command runs whenever the task does; read the status
+  command runs whenever the task does, as long as that LinuxCNC is not shut
+  down or restarted first; read the status
   (`task.echo_serial_number` reaching `linuxcnc_serial`, then the state you
   expect) before you rely on it or send it again. The server logs a warning.
 - unset: the server cannot tell (nothing was dispatched, the bindings have
-  no serial, or the status poll right after the send failed).
+  no serial, the status poll right after the send failed, or the server's
+  status belongs to another LinuxCNC than the one that took the command; see
+  [When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone)).
 
 `RCS_DONE` keeps its meaning, "dispatched". For a command sent as several
 LinuxCNC messages, `acknowledged` describes the last one.
@@ -587,6 +698,11 @@ command. It is set whenever the command was dispatched:
   LinuxCNC 2.8, 2.9 and master do.
 - Serials are only meaningful for one run of LinuxCNC. Don't keep them across
   a restart of LinuxCNC.
+- **It can be set while `acknowledged` is unset**, when the server's status
+  turned out to belong to another LinuxCNC than the one that took the command
+  (see [When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone)).
+  The command was sent, to whatever LinuxCNC took it; the server stops, and a
+  `WaitComplete` on the value is not answered from that status.
 
 ### `WaitComplete`
 
@@ -790,9 +906,12 @@ The server automatically handles LinuxCNC connection issues:
 - Starts without LinuxCNC and connects when it comes up
 - Stops with LinuxCNC on a normal shutdown (run it under a supervisor to come back)
 - Does not detect a crashed LinuxCNC (see "What happens when LinuxCNC stops")
+- Stops, with exit status 1, if it finds that the LinuxCNC it is attached to
+  has shut down or been restarted (see
+  [When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone))
 - Returns `UNAVAILABLE` to clients and `NOT_SERVING` from the health service
   while disconnected
-- Reconnects if a status poll raises an error (rare: see below)
+- Reconnects if a status poll raises LinuxCNC's own error (rare: see below)
 
 See [Starting before LinuxCNC](#starting-before-linuxcnc) for the details and
 for what a LinuxCNC shutdown does to the server.
@@ -805,7 +924,9 @@ for `""` (the server as a whole), `linuxcnc.LinuxCNCService` and
 
 - `""` and `linuxcnc.LinuxCNCService` are `NOT_SERVING` while the server is
   waiting for LinuxCNC and `SERVING` once it has connected. `hal.HalService`
-  is always `SERVING`.
+  is `SERVING` from the start.
+- If the server finds that the LinuxCNC it is attached to is gone, all three
+  turn `NOT_SERVING` (HAL belongs to that LinuxCNC too) and the server stops.
 - When the server stops, every service turns `NOT_SERVING` before the gRPC
   shutdown begins, and stays so. Each open `Watch` then sends `NOT_SERVING`
   and ends with status `OK`, so watchers do not hold up the stop.
@@ -879,6 +1000,13 @@ If LinuxCNC is running and the server still does not connect, check that both
 run as the same user and that the server's Python can import the `linuxcnc`
 module (a venv needs `--system-site-packages`). With `--require-linuxcnc` the
 server exits at startup instead of waiting.
+
+The message "The LinuxCNC this server was attached to has shut down or been
+restarted…" (reason `linuxcnc-gone`) means the server found its LinuxCNC gone
+and is stopping; the log says how it found out. A supervisor starts a new
+server. If it keeps happening after every LinuxCNC restart, raise the
+supervisor's restart delay (`RestartSec=2`, see
+[Method 3: systemd Service](#method-3-systemd-service)).
 
 ### "Address already in use"
 
