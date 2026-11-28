@@ -23,8 +23,8 @@
   "scripts": {
     "build": "tsc",
     "clean": "rm -rf dist",
-    "test": "vitest run",
-    "test:watch": "vitest",
+    "test": "vitest run --dir src",
+    "test:watch": "vitest --dir src",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
