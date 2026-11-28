@@ -63,7 +63,7 @@ import {
   ValueChangeBatch,
   WatchRequest,
 } from './hal';
-import { ClientFrame, ServerFrame } from './websocket';
+import { ClientFrame } from './websocket';
 
 /** The WebSocket subprotocol the bridge speaks. */
 export const WEBSOCKET_SUBPROTOCOL = 'linuxcnc-grpc.v1';
@@ -105,6 +105,8 @@ export const DEFAULT_MAX_BUFFERED_STREAM_MESSAGES = 1024;
 
 /** Close code the client uses for a frame it cannot read (4000-4999 are free for applications). */
 const PROTOCOL_ERROR_CLOSE_CODE = 4000;
+/** Close code the client uses when the socket's send() threw. */
+const SEND_FAILED_CLOSE_CODE = 4001;
 const NORMAL_CLOSE_CODE = 1000;
 
 // WebSocket.readyState values.
@@ -273,6 +275,235 @@ function binaryMessageBytes(data: unknown): Uint8Array | undefined {
   return undefined;
 }
 
+/** A ServerFrame's CallEnd. */
+interface ReceivedCallEnd {
+  statusCode: number;
+  statusMessage: string;
+}
+
+/** What a ServerFrame says, with its `kind` oneof as protobuf parsers read it. */
+type ReceivedServerFrame =
+  | { callId: number; kind: 'headers' }
+  | { callId: number; kind: 'message'; messageBytes: Uint8Array }
+  | { callId: number; kind: 'end'; end: ReceivedCallEnd }
+  | { callId: number; kind: undefined };
+
+/** The fields of ServerFrame and CallEnd (proto/websocket.proto). */
+const SERVER_FRAME_CALL_ID_FIELD = 1;
+const SERVER_FRAME_KIND_FIELDS: Record<number, 'headers' | 'message' | 'end'> = {
+  2: 'headers',
+  3: 'message',
+  4: 'end',
+};
+const CALL_END_STATUS_CODE_FIELD = 1;
+const CALL_END_STATUS_MESSAGE_FIELD = 2;
+
+const WIRE_TYPE_VARINT = 0;
+const WIRE_TYPE_FIXED64 = 1;
+const WIRE_TYPE_LENGTH_DELIMITED = 2;
+const WIRE_TYPE_START_GROUP = 3;
+const WIRE_TYPE_END_GROUP = 4;
+const WIRE_TYPE_FIXED32 = 5;
+const MAX_VARINT_BYTES = 10;
+const MAX_LENGTH = 0x7fffffff;
+const MAX_GROUP_DEPTH = 100;
+
+/**
+ * A strict reader of the protobuf wire format, for the frames the server
+ * sends. It throws on what protobuf parsers refuse: a truncated or overlong
+ * varint, a tag above 32 bits, field number 0, wire type 6 or 7, an end-group
+ * tag outside its group or with another field number, a length beyond the
+ * data or above 2^31-1, and (in parseCallEndOccurrence) invalid UTF-8.
+ */
+class StrictWireReader {
+  private position = 0;
+
+  constructor(private readonly bytes: Uint8Array) {}
+
+  get atEnd(): boolean {
+    return this.position >= this.bytes.length;
+  }
+
+  /** The low 32 bits of a varint, and whether any bit above them was set. */
+  varint(): { low32: number; fitsIn32Bits: boolean } {
+    let low32 = 0;
+    let fitsIn32Bits = true;
+    for (let byteIndex = 0; byteIndex < MAX_VARINT_BYTES; byteIndex++) {
+      if (this.position >= this.bytes.length) {
+        throw new Error('truncated varint');
+      }
+      const byte = this.bytes[this.position++];
+      const payload = byte & 0x7f;
+      if (byteIndex < 4) {
+        low32 |= payload << (7 * byteIndex);
+      } else if (byteIndex === 4) {
+        low32 |= (payload & 0x0f) << 28;
+        fitsIn32Bits = fitsIn32Bits && payload <= 0x0f;
+      } else if (payload !== 0) {
+        fitsIn32Bits = false;
+      }
+      if ((byte & 0x80) === 0) {
+        return { low32: low32 >>> 0, fitsIn32Bits };
+      }
+    }
+    throw new Error('varint longer than 10 bytes');
+  }
+
+  tag(): { fieldNumber: number; wireType: number } {
+    const { low32, fitsIn32Bits } = this.varint();
+    const fieldNumber = low32 >>> 3;
+    const wireType = low32 & 7;
+    if (!fitsIn32Bits || fieldNumber === 0 || wireType > WIRE_TYPE_FIXED32) {
+      throw new Error(`invalid tag ${fitsIn32Bits ? low32 : '(above 32 bits)'}`);
+    }
+    return { fieldNumber, wireType };
+  }
+
+  lengthDelimited(): Uint8Array {
+    const { low32: length, fitsIn32Bits } = this.varint();
+    if (!fitsIn32Bits || length > MAX_LENGTH || length > this.bytes.length - this.position) {
+      throw new Error('length beyond the end of the data');
+    }
+    const fieldBytes = this.bytes.subarray(this.position, this.position + length);
+    this.position += length;
+    return fieldBytes;
+  }
+
+  /** Skips a field whose tag was just read. An end-group tag is never valid here. */
+  skipField(fieldNumber: number, wireType: number, groupDepth = 0): void {
+    switch (wireType) {
+      case WIRE_TYPE_VARINT:
+        this.varint();
+        return;
+      case WIRE_TYPE_FIXED64:
+        this.skipBytes(8);
+        return;
+      case WIRE_TYPE_FIXED32:
+        this.skipBytes(4);
+        return;
+      case WIRE_TYPE_LENGTH_DELIMITED:
+        this.lengthDelimited();
+        return;
+      case WIRE_TYPE_START_GROUP:
+        if (groupDepth >= MAX_GROUP_DEPTH) {
+          throw new Error('groups nested too deeply');
+        }
+        for (;;) {
+          const innerTag = this.tag();
+          if (innerTag.wireType === WIRE_TYPE_END_GROUP) {
+            if (innerTag.fieldNumber !== fieldNumber) {
+              throw new Error(
+                `end-group tag of field ${innerTag.fieldNumber} closes the group of field ${fieldNumber}`
+              );
+            }
+            return;
+          }
+          this.skipField(innerTag.fieldNumber, innerTag.wireType, groupDepth + 1);
+        }
+      default:
+        throw new Error(`end-group tag of field ${fieldNumber} outside a group`);
+    }
+  }
+
+  private skipBytes(count: number): void {
+    if (count > this.bytes.length - this.position) {
+      throw new Error('truncated fixed-size field');
+    }
+    this.position += count;
+  }
+}
+
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
+/** Parses one occurrence of an embedded CallEnd, giving only the fields it holds. */
+function parseCallEndOccurrence(occurrenceBytes: Uint8Array): Partial<ReceivedCallEnd> {
+  const reader = new StrictWireReader(occurrenceBytes);
+  const fieldsFound: Partial<ReceivedCallEnd> = {};
+  while (!reader.atEnd) {
+    const { fieldNumber, wireType } = reader.tag();
+    if (fieldNumber === CALL_END_STATUS_CODE_FIELD && wireType === WIRE_TYPE_VARINT) {
+      fieldsFound.statusCode = reader.varint().low32 | 0;
+    } else if (fieldNumber === CALL_END_STATUS_MESSAGE_FIELD && wireType === WIRE_TYPE_LENGTH_DELIMITED) {
+      fieldsFound.statusMessage = strictUtf8Decoder.decode(reader.lengthDelimited());
+    } else {
+      reader.skipField(fieldNumber, wireType);
+    }
+  }
+  return fieldsFound;
+}
+
+/** Checks one occurrence of an embedded CallHeaders, which has no fields. */
+function parseCallHeadersOccurrence(occurrenceBytes: Uint8Array): void {
+  const reader = new StrictWireReader(occurrenceBytes);
+  while (!reader.atEnd) {
+    const { fieldNumber, wireType } = reader.tag();
+    reader.skipField(fieldNumber, wireType);
+  }
+}
+
+/**
+ * Decodes a ServerFrame the way protobuf parsers do (Python's included), not
+ * the way the generated ServerFrame.decode does: of the `kind` oneof, the
+ * member that comes last on the wire is the one set, and several occurrences
+ * of the same message member merge (each field takes its last value). The
+ * generated decoder keeps every member it sees and replaces an embedded
+ * message instead of merging it. Each embedded occurrence is parsed on its
+ * own, so an invalid one is refused even where joining it to another would
+ * read as valid. Unknown fields are skipped; anything protobuf parsers refuse
+ * throws (see StrictWireReader). The stock bridge sends one member per frame.
+ */
+function decodeServerFrame(frameBytes: Uint8Array): ReceivedServerFrame {
+  const reader = new StrictWireReader(frameBytes);
+  let callId = 0;
+  let kind: 'headers' | 'message' | 'end' | undefined;
+  let messageBytes: Uint8Array = new Uint8Array(0);
+  let mergedEnd: ReceivedCallEnd = { statusCode: 0, statusMessage: '' };
+  while (!reader.atEnd) {
+    const { fieldNumber, wireType } = reader.tag();
+    if (fieldNumber === SERVER_FRAME_CALL_ID_FIELD && wireType === WIRE_TYPE_VARINT) {
+      callId = reader.varint().low32;
+      continue;
+    }
+    const kindOfField = SERVER_FRAME_KIND_FIELDS[fieldNumber];
+    if (kindOfField === undefined || wireType !== WIRE_TYPE_LENGTH_DELIMITED) {
+      reader.skipField(fieldNumber, wireType);
+      continue;
+    }
+    const fieldBytes = reader.lengthDelimited();
+    if (kindOfField !== kind) {
+      // Another member of the oneof: it replaces the one before.
+      kind = kindOfField;
+      mergedEnd = { statusCode: 0, statusMessage: '' };
+    }
+    if (kindOfField === 'message') {
+      messageBytes = fieldBytes;
+    } else if (kindOfField === 'end') {
+      mergedEnd = { ...mergedEnd, ...parseCallEndOccurrence(fieldBytes) };
+    } else {
+      parseCallHeadersOccurrence(fieldBytes);
+    }
+  }
+  switch (kind) {
+    case 'headers':
+      return { callId, kind };
+    case 'message':
+      return { callId, kind, messageBytes };
+    case 'end':
+      return { callId, kind, end: mergedEnd };
+    default:
+      return { callId, kind: undefined };
+  }
+}
+
+/** String(value), or a fixed text for a value that cannot be turned into one. */
+function describeThrownValue(thrownValue: unknown): string {
+  try {
+    return String(thrownValue);
+  } catch {
+    return 'a value that cannot be shown as text';
+  }
+}
+
 /**
  * A server-streaming call. Iterate it with `for await`; leaving the loop
  * early (break, return, an exception) cancels the call. If the call fails,
@@ -426,7 +657,7 @@ export class ServerStream<T> implements AsyncIterable<T> {
       this.finish(
         new WebSocketRpcError(
           GrpcStatusCode.INTERNAL,
-          `Could not decode a response message: ${String(decodeError)}`
+          `Could not decode a response message: ${describeThrownValue(decodeError)}`
         )
       );
       return;
@@ -696,7 +927,7 @@ export class LinuxCNCWebSocketClient {
       try {
         requestBytes = requestCodec.encode(requestCodec.fromPartial(request)).finish();
       } catch (encodeError) {
-        const failure = encodeError instanceof Error ? encodeError : new Error(String(encodeError));
+        const failure = encodeError instanceof Error ? encodeError : new Error(describeThrownValue(encodeError));
         return new ServerStream<Response>(
           (listener) => {
             queueMicrotask(() => listener.onEnd(failure));
@@ -772,13 +1003,17 @@ export class LinuxCNCWebSocketClient {
               reject(
                 new WebSocketRpcError(
                   GrpcStatusCode.INTERNAL,
-                  `Could not decode the response message: ${String(decodeError)}`
+                  `Could not decode the response message: ${describeThrownValue(decodeError)}`
                 )
               );
             }
           }),
       });
 
+      if (settled) {
+        // The call ended inside startCall (its send threw): nothing to abort.
+        return;
+      }
       stopListeningForAbort = listenForAbort(options.signal, () =>
         settle(() => {
           callHandle.cancel();
@@ -823,7 +1058,14 @@ export class LinuxCNCWebSocketClient {
     if (this.socket.readyState === SOCKET_CONNECTING) {
       this.startFramesWaitingForOpen.set(callId, startFrameBytes);
     } else {
-      this.sendFrame(startFrameBytes);
+      const sendFailure = this.sendFrame(startFrameBytes);
+      if (sendFailure !== undefined) {
+        // This call fails with the rest, before control returns to the
+        // caller, so a cancel right after cannot replace its outcome. Both
+        // callers (runUnary, ServerStream) cope with onEnd during startCall.
+        this.failSend(sendFailure);
+        return { cancel: () => {} };
+      }
     }
 
     let cancelHandled = false;
@@ -838,7 +1080,13 @@ export class LinuxCNCWebSocketClient {
           this.activeCalls.delete(callId);
           return;
         }
-        this.sendFrame(ClientFrame.encode({ callId, cancel: {} }).finish());
+        const sendFailure = this.sendFrame(ClientFrame.encode({ callId, cancel: {} }).finish());
+        if (sendFailure !== undefined) {
+          // The caller reports the cancellation itself; the listener is not
+          // called. The connection is ending, so the id rule holds.
+          this.activeCalls.delete(callId);
+          this.failSend(sendFailure);
+        }
       },
     };
   }
@@ -859,11 +1107,28 @@ export class LinuxCNCWebSocketClient {
    * the open (see startCall), so a frame here is dropped unless the socket
    * is open: closing or closed, the close event fails the call; connecting,
    * the frame is a cancel or start of a call that startCall handles itself.
+   *
+   * Returns the UNAVAILABLE error to end the connection with if the socket's
+   * send() threw, otherwise undefined. The caller passes it to failSend.
    */
-  private sendFrame(frameBytes: Uint8Array): void {
-    if (this.socket.readyState === SOCKET_OPEN) {
-      this.socket.send(frameBytes);
+  private sendFrame(frameBytes: Uint8Array): WebSocketRpcError | undefined {
+    if (this.socket.readyState !== SOCKET_OPEN) {
+      return undefined;
     }
+    try {
+      this.socket.send(frameBytes);
+      return undefined;
+    } catch (sendError) {
+      return new WebSocketRpcError(
+        GrpcStatusCode.UNAVAILABLE,
+        `Sending on the WebSocket connection failed: ${describeThrownValue(sendError)}`
+      );
+    }
+  }
+
+  /** Ends the connection after a send() that threw: closes the socket and fails every call. */
+  private failSend(error: WebSocketRpcError): void {
+    this.shutDown(SEND_FAILED_CLOSE_CODE, 'send failed', error);
   }
 
   private handleOpen(): void {
@@ -873,7 +1138,12 @@ export class LinuxCNCWebSocketClient {
     const heldStartFrames = [...this.startFramesWaitingForOpen.values()];
     this.startFramesWaitingForOpen.clear();
     for (const startFrameBytes of heldStartFrames) {
-      this.socket.send(startFrameBytes);
+      const sendFailure = this.sendFrame(startFrameBytes);
+      if (sendFailure !== undefined) {
+        // Nothing after it is sent; opened() and every call fail with it.
+        this.failSend(sendFailure);
+        return;
+      }
     }
     this.resolveOpened();
   }
@@ -887,11 +1157,11 @@ export class LinuxCNCWebSocketClient {
       this.failProtocol('The server sent a frame that is not binary');
       return;
     }
-    let serverFrame: ServerFrame;
+    let serverFrame: ReceivedServerFrame;
     try {
-      serverFrame = ServerFrame.decode(frameBytes);
+      serverFrame = decodeServerFrame(frameBytes);
     } catch (decodeError) {
-      this.failProtocol(`The server sent a frame that could not be decoded: ${String(decodeError)}`);
+      this.failProtocol(`The server sent a frame that could not be decoded: ${describeThrownValue(decodeError)}`);
       return;
     }
 
@@ -899,7 +1169,7 @@ export class LinuxCNCWebSocketClient {
     if (listener === undefined) {
       return;
     }
-    if (serverFrame.end !== undefined) {
+    if (serverFrame.kind === 'end') {
       this.activeCalls.delete(serverFrame.callId);
       const statusCode = serverFrame.end.statusCode;
       listener.onEnd(
@@ -907,9 +1177,9 @@ export class LinuxCNCWebSocketClient {
           ? undefined
           : new WebSocketRpcError(statusCode, serverFrame.end.statusMessage)
       );
-    } else if (serverFrame.message !== undefined) {
-      listener.onMessage(serverFrame.message);
-    } else if (serverFrame.headers !== undefined) {
+    } else if (serverFrame.kind === 'message') {
+      listener.onMessage(serverFrame.messageBytes);
+    } else if (serverFrame.kind === 'headers') {
       listener.onHeaders();
     }
   }

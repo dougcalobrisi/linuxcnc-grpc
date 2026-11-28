@@ -321,7 +321,8 @@ A client that stops reading is disconnected without a closing handshake
 reports that as code 1006.
 
 The browser client closes the connection with code 4000 (`protocol error`)
-when it receives a frame it cannot read.
+when it receives a frame it cannot read, and with code 4001 (`send failed`)
+when the WebSocket's `send()` throws.
 
 ### A worked call
 
@@ -768,6 +769,20 @@ not exported.
   `client.linuxcnc.sendCommand` it has received, and other unary calls if
   it gets to them within 5 seconds (see
   [When the connection ends](#when-the-connection-ends)).
+- If the WebSocket's `send()` throws (for a call's `start`, for a `cancel`,
+  or for the calls held until the open), the client ends the connection:
+  it sends nothing more, closes the socket with code 4001, and fails
+  `opened()` (if it had not resolved) and every call with `UNAVAILABLE`
+  ("Sending on the WebSocket connection failed: ..."). A call being
+  cancelled when that happens still fails with `CANCELLED` (or
+  `RESOURCE_EXHAUSTED` for a stream whose reader fell behind).
+- The client reads a `ServerFrame` as protobuf parsers do, the Python
+  client's included: if a frame carries more than one member of `kind`,
+  the last one is the one that counts, and two `end` members merge. A frame
+  that protobuf parsers would refuse (a bad tag, a length beyond the frame,
+  a malformed `end` or `headers`, a `status_message` that is not UTF-8)
+  closes the connection with code 4000. The bridge sends one member per
+  frame.
 - `client.callUnary(method, requestBytes, options?)` and
   `client.callStream(method, requestBytes, options?)` take a full method name
   and an encoded request and return encoded responses. Use them for a method

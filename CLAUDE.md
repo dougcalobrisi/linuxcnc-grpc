@@ -2946,6 +2946,29 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   or the call option `maxBufferedMessages`. One more cancels the call and fails the stream
   with `RESOURCE_EXHAUSTED` after the kept messages. No reconnect: after a close every call
   fails with `UNAVAILABLE`. A frame it cannot read closes the socket with 4000.
+  A `send()` that throws (the flush at open, a start, a cancel) ends the connection
+  (`sendFrame` returns the error, `failSend` calls `shutDown`): nothing more is sent, the
+  socket is closed with 4001, `opened()` and every call fail `UNAVAILABLE` (the detail uses
+  `describeThrownValue`, which never throws, even for a thrown `Object.create(null)`). The
+  call whose start failed fails with the others inside `startCall`, before the method
+  returns, so a cancel or abort right after cannot turn it into `CANCELLED`; `runUnary`
+  registers no abort listener for a call already settled there, and no method throws. The
+  call whose cancel failed is taken out of `activeCalls` first and not told (its caller
+  reports `CANCELLED` or `RESOURCE_EXHAUSTED`).
+  `ServerFrame`s are read by `decodeServerFrame` in `client.ts`, not the generated
+  `ServerFrame.decode`: the last `kind` member on the wire wins and repeated `end` members
+  merge field by field, as in Python; the generated decoder keeps every member and replaces
+  an embedded message. It uses its own `StrictWireReader`, not bufbuild's `BinaryReader`
+  (which truncates a length above 32 bits, skips a group without checking its closing field
+  number, and lets generated code stop silently at a stray end-group tag). It refuses
+  what protobuf parsers refuse: truncated or overlong varints, a tag above 32 bits, field 0,
+  wire types 6 and 7, an end-group tag outside its group or for another field, a length
+  beyond the data, invalid UTF-8 in `status_message`. Each embedded `end`/`headers`
+  occurrence is parsed on its own before it is merged. A refused frame takes the
+  unreadable-frame path (close 4000). `oneof=unions` was not used: it would change the
+  frame types and still not merge. Tests:
+  `src/__tests__/websocket-send-and-decode.test.ts` (hand-built bytes, checked against
+  Python's `WhichOneof`).
   `package.json` `exports` has `./browser`, and the `.` entry is unchanged. No released
   version has `./browser` yet.
 - **Browser codegen** (`packages/node/src/browser/`): see "Generating Protos".
