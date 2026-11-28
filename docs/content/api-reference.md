@@ -97,7 +97,7 @@ rpc GetStatus(GetStatusRequest) returns (LinuxCNCStatus)
 | `io` | IOStatus | Digital/analog I/O state |
 | `gcode` | GCodeStatus | Active G-codes and M-codes |
 | `limits` | LimitStatus | Limit switch states. `limit_flags` and `homed` have one entry for each joint the machine has. `misc_error` carries LinuxCNC's misc error inputs; its length is that of LinuxCNC's own array, not the joint count, and it is empty on LinuxCNC 2.8 |
-| `errors` | ErrorMessage[] | The most recent messages the server has read from LinuxCNC's error channel (at most 20, oldest first). Empty unless the server reads the channel: see [StreamErrors](#streamerrors) |
+| `errors` | ErrorMessage[] | The most recent messages the server has read from LinuxCNC's error channel (at most 20, oldest first). Filled all the time when the server reads in `always` mode (the default's choice on a machine without a listed GUI); with `on-demand` only with what was read while a `StreamErrors` client was connected; empty with `off`. See [StreamErrors](#streamerrors) and `GetServerInfo.error_channel_mode` |
 
 LinuxCNC's own status always has 16 joint entries and 8 spindle entries,
 whatever the machine has. The server reports only the real ones, so `joints`,
@@ -200,6 +200,29 @@ a helper process, so its other RPCs keep answering meanwhile; started with
 `--in-process-commands` (the behaviour of versions up to 1.0) it does not
 answer anything until the send returns. See
 [A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond).
+
+#### What LinuxCNC's serial tells you
+
+Measured on the LinuxCNC 2.9.3 and 2.9.4 simulators:
+
+- **LinuxCNC's serial advances by the number of messages a command is sent
+  as**: by 1 for most commands, by 2 for `coolant`, `set_limit`,
+  `program_options` and opening a program, by 4 for `override_config`. The
+  `linuxcnc_serial` in the response is that of the last message. Do not
+  predict a serial from the previous one; use the value returned.
+- **"The echo has reached the serial" means the task has read the command,
+  not that its effect is visible yet.** A status read right after can still
+  show the state from before the command. Read the status field you care
+  about until it changes.
+- **An error is not always attributed to the command that caused it.** When
+  two clients write commands within 1 to 2 ms of each other, a refused move
+  beyond a soft limit (an error of the motion planner) can show up against
+  the neighbouring command's serial. A [WaitComplete](#waitcomplete) on one
+  `linuxcnc_serial` can then answer `RCS_ERROR` for a good command, or
+  `RCS_DONE` for the refused one. Errors of the interpreter (a bad G-code
+  line, an unknown M code) were never attributed to another command (0 of
+  220). Read the error messages ([StreamErrors](#streamerrors) or
+  `status.errors`) and the status to know what went wrong.
 
 #### Values the server rejects
 
@@ -405,6 +428,10 @@ know a motion has finished should also read the status (`task.interp_state`,
 interpreter state alone is not enough). See
 [Command and Error Semantics](server.md#waitcomplete) for the rules in full.
 
+With several clients writing at once, an error can also be counted against
+a neighbouring command's serial; see
+[What LinuxCNC's serial tells you](#what-linuxcncs-serial-tells-you).
+
 **Example (Python):**
 
 ```python
@@ -513,9 +540,14 @@ rpc StreamErrors(StreamErrorsRequest) returns (stream ErrorMessage)
 > **Reading the error channel takes messages away from the machine's GUI.**
 > LinuxCNC's error channel is a single queue with no way to look without
 > taking: a message the server reads does not appear in AXIS, gmoccapy or any
-> other reader, and the reverse. By default the server reads the channel only
-> while at least one `StreamErrors` client is connected. The server's
-> `--error-channel` option changes that; see
+> other reader, and the reverse. By default (`--error-channel auto`) the
+> server decides from the INI file's `[DISPLAY]DISPLAY` when it connects:
+> with a display known to read LinuxCNC's errors itself (AXIS, gmoccapy,
+> gscreen, Touchy, QtVCP, tklinuxcnc, QtPyVCP screens such as Probe Basic,
+> Flex GUI) it reads only while at least one `StreamErrors`
+> client is connected; on any other machine it reads all the time, because
+> LinuxCNC stalls without a reader once 25 messages are queued.
+> `GetServerInfo` reports the mode in use (`error_channel_mode`); see
 > [Error messages and the GUI](server.md#error-messages-and-the-gui).
 
 **Error codes:**
@@ -1012,6 +1044,7 @@ rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfo)
 | `server_version` | string | Version of the linuxcnc-grpc package the server runs, for example `1.1.0`. The package version is the API version |
 | `linuxcnc_connected` | bool | True once the server has connected to LinuxCNC; false while it is waiting for LinuxCNC to start |
 | `linuxcnc_version` | string | LinuxCNC's version as its Python module on the server's machine reports it, for example `2.9.4`; empty if the module does not say |
+| `error_channel_mode` | string | When the server reads LinuxCNC's error channel now: `on-demand` (only while a `StreamErrors` client is connected, so without one `status.errors` holds only what earlier streams read), `always` or `off`. A server started with `auto`, the default, reports `auto` until it has connected to LinuxCNC and then the mode it chose. See [Error messages and the GUI](server.md#error-messages-and-the-gui) |
 
 **Behavior:**
 

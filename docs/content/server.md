@@ -63,7 +63,7 @@ python -m linuxcnc_grpc.server --host 0.0.0.0 --port 50051
 | `--host` | `0.0.0.0` | Address to bind to. Use `127.0.0.1` for local-only access |
 | `--port` | `50051` | Port number to listen on |
 | `--nc-files` | `/home/linuxcnc/linuxcnc/nc_files` | Directory for G-code file operations |
-| `--error-channel` | `on-demand` | When to read LinuxCNC's error channel: `on-demand`, `always` or `off`. See [Error messages and the GUI](#error-messages-and-the-gui) |
+| `--error-channel` | `auto` | When to read LinuxCNC's error channel: `auto`, `on-demand`, `always` or `off`. `auto` reads as `on-demand` when the INI file's `[DISPLAY]DISPLAY` is a GUI that reads LinuxCNC's errors itself, and as `always` otherwise. See [Error messages and the GUI](#error-messages-and-the-gui) |
 | `--require-linuxcnc` | off | Exit with an error if LinuxCNC is not running at startup, as versions up to 1.0 did. See [Starting before LinuxCNC](#starting-before-linuxcnc) |
 | `--in-process-commands` | off | Send commands to LinuxCNC from the server's own process, as versions up to 1.0 did, instead of from its command helper process. See [A LinuxCNC task that does not respond](#a-linuxcnc-task-that-does-not-respond) |
 | `--debug` | off | Enable debug logging |
@@ -821,36 +821,128 @@ reader standing in for the GUI:
   queue, where the server would read it again.
 
 The server therefore cannot make its reading invisible to the GUI. What it
-can do is read in one place, share what it read with every client, and let
-you choose whether it reads at all. That is the `--error-channel` option:
+can do is read in one place, share what it read with every client, and
+choose whether it reads at all.
+
+#### Somebody has to read the queue
+
+The queue must not go unread either. Measured on the LinuxCNC 2.9.4
+simulator:
+
+- **The queue holds 25 messages.** Once it is full, LinuxCNC's task waits
+  5.0 seconds for every further message and then drops it. It waits once per
+  message: a refused move beyond a soft limit posts three messages and took
+  15 seconds.
+- **During that wait the task reads no command from anyone**, stops included.
+  A jog stop sent 0.7 seconds into a jog stopped the axis 4.61 inches later
+  instead of 0.11; an abort sent 1.5 seconds into an MDI move stopped it
+  4.65 inches later instead of 0.13. Motion already queued goes on, a program
+  of short segments stood still for 5 seconds, and the status (position, echo
+  serial) does not change until the wait ends. `CommandResponse.acknowledged`
+  showed such a stalled send as `false` only sometimes (2 of 13).
+- **One reader taking one message ends a stall at once.**
+- The GUIs listed below read the queue all the time. Those that ship with
+  LinuxCNC (AXIS, gmoccapy, gscreen, Touchy, QtVCP screens, tklinuxcnc) poll
+  it every 50 to 200 ms. `halui` never reads it, `linuxcncrsh` only when its
+  client asks, and `mdro`, the DRO that ships with LinuxCNC, does not read it.
+
+So on a machine with one of those GUIs the GUI is the reader, and on a
+machine without one (a `dummy` or headless display, `halui`, `linuxcncrsh` or
+`mdro` only, a program of your own) only the server can be. Without a reader such a
+machine stalls from the 26th error message on: a few dozen refused MDI lines
+are enough.
+
+#### The modes
+
+The `--error-channel` option chooses when the server reads:
 
 | Mode | The server reads the channel | GUI sees messages | `StreamErrors` | `status.errors` |
 |------|------------------------------|-------------------|----------------|-----------------|
-| `on-demand` (default) | Only while at least one `StreamErrors` client is connected | Yes; while a client is streaming, only the ones it polls before the server does | Works | Messages read during streams |
-| `always` | From startup | Only the ones it polls before the server does | Works, and `replay_buffered` returns messages from before the client connected | Always the most recent messages |
+| `auto` (default) | As `on-demand` if `[DISPLAY]DISPLAY` is one of the GUIs below, as `always` otherwise; decided when the server connects to LinuxCNC | As in the mode chosen | Works | As in the mode chosen |
+| `on-demand` | Only while at least one `StreamErrors` client is connected | Yes; while a client is streaming, only the ones it polls before the server does | Works | Messages read during streams |
+| `always` | From the connect to LinuxCNC on | Only the ones it polls before the server does | Works, and `replay_buffered` returns messages from before the client connected | Always the most recent messages |
 | `off` | Never | Yes, always | Refused with `FAILED_PRECONDITION` | Always empty |
 
-Measured on the simulator: in `on-demand` with no stream open, and in `off`,
-the stand-in GUI reader received every message and `status.errors` stayed
-empty. In `on-demand` with a stream open, and in `always`, the stream
-received every message and the stand-in GUI reader received none. That is
-what was observed, not a guarantee: nothing reserves a message for the server,
-so a GUI that polls the queue first gets that message and the server never
-sees it.
+How `auto` decides:
 
-Which to use:
+- When the server connects to LinuxCNC, and again on every reconnect, it
+  reads `[DISPLAY]DISPLAY` from the INI file LinuxCNC's status names. It
+  takes the first word of the value (the program LinuxCNC's launcher starts;
+  the rest are its arguments), without its directory, in lower case.
+- The displays known to read LinuxCNC's error messages mean `on-demand`:
 
-- **A machine with an operator at a GUI:** keep `on-demand` and don't call
+  | `[DISPLAY]DISPLAY` starts with | GUI |
+  |---|---|
+  | `axis`, `profile_axis` | AXIS (ships with LinuxCNC) |
+  | `gmoccapy` | gmoccapy (ships with LinuxCNC) |
+  | `gscreen` | gscreen (ships with LinuxCNC) |
+  | `touchy` | Touchy (ships with LinuxCNC) |
+  | `qtvcp` | every QtVCP screen, for example `qtvcp qtdragon` and `qtvcp qtplasmac` (ships with LinuxCNC) |
+  | `tklinuxcnc`, `tkemc` | tklinuxcnc (ships with LinuxCNC) |
+  | `qtpyvcp` | QtPyVCP screens started through QtPyVCP's launcher |
+  | `probe_basic`, `probe_basic_lathe` | Probe Basic (QtPyVCP) |
+  | `tnc` | TurBoNC (QtPyVCP) |
+  | `monokrom_mill`, `monokrom_plasma` | Monokrom (QtPyVCP) |
+  | `flexgui` | Flex GUI |
+
+  The third-party ones were checked in their published sources: QtPyVCP's
+  default configuration loads its notifications plugin, which polls the
+  error channel every 200 ms, and Flex GUI polls it in its status update.
+  The list holds displays known to read the errors, not every display that
+  does. A display reads them if it shows LinuxCNC's error popups (try an MDI
+  line such as `M999`, which LinuxCNC refuses with an error message).
+- Anything else means `always`: `dummy`, `linuxcncrsh`, `halui`, a headless
+  stand-in, a program of your own, an empty value, a missing `[DISPLAY]`
+  section, an INI file the server cannot read, and LinuxCNC 2.8, whose
+  status does not name the INI file.
+- Before the first connect nothing is read (there is nothing to read).
+- The decision is logged at INFO level in one line, for example
+  `Error channel auto: [DISPLAY]DISPLAY = 'headless', not a display known to
+  read LinuxCNC's error messages; reading them as always (pass
+  --error-channel on-demand if this display reads LinuxCNC's error messages
+  itself)`.
+- `GetServerInfo` reports the mode in use in `error_channel_mode`
+  (`on-demand`, `always` or `off`; `auto` until the server has connected).
+
+Measured on the simulator, with the server in its default mode:
+
+| Machine | Without a `StreamErrors` client | Result |
+|---------|---------------------------------|--------|
+| `DISPLAY = headless` | 60 refused MDI lines at 1 per second, then 60 back to back | `auto` chose `always`; no stall, every line answered within 0.16 s |
+| `DISPLAY = axis`, nothing reading | 30 refused MDI lines back to back | `auto` chose `on-demand`; lines 26 to 30 each stalled 5 seconds, as with `on-demand` |
+| `DISPLAY = axis`, a reader that polls like AXIS | 60 at 1 per second, then 60 back to back | No stall; the stand-in GUI received all 120 messages |
+
+With an `always` reader on a machine with a GUI, by contrast, the GUI
+received 19 of 100 messages. Also measured: with a `StreamErrors` client
+open, `on-demand` had no stall in 100 errors, and `always` had none under a
+flood of about 300 messages per second (sends waited at most 75 ms).
+
+#### Which to use
+
+- **A machine with one of the listed GUIs:** keep the default. Don't call
   `StreamErrors` unless your client is meant to take over error display, or
   use `off` to make sure no client can. Detect trouble from the status
   instead: `task.exec_state`, `task.task_state` (estop),
   `task.interpreter_errcode`, limit status and joint faults.
-- **A headless machine, or one driven entirely over gRPC:** use `always`.
-  Every client then sees every message the server read, and
-  `replay_buffered` returns the newest 256 from before the client connected.
+- **A machine with a GUI that is not in the list** (a GUI of your own, a
+  vendor's screen, another QtPyVCP screen started under its own name, or a
+  listed GUI started through a wrapper script under another name): if it
+  shows LinuxCNC's error popups, it reads the messages; start the server with
+  `--error-channel on-demand`. Otherwise `auto` reads as `always` and the GUI
+  loses most of its error popups to the server. The same applies when the
+  server cannot read the INI file, or with LinuxCNC 2.8.
+- **A headless machine, or one driven entirely over gRPC:** keep the default
+  (it reads as `always`) or say `always`. Every client then sees every
+  message the server read, `status.errors` is filled, and `replay_buffered`
+  returns the newest 256 from before the client connected. Do not use `off`
+  or `on-demand` on such a machine unless something else reads the queue: it
+  stalls from the 26th message.
 
 Details:
 
+- What is observed is not a guarantee: nothing reserves a message for the
+  server, so a GUI that polls the queue first gets that message and the
+  server never sees it.
 - While the server reads the channel and a GUI is running too, both are
   polling the same queue and each message goes to whichever polls first. The
   server polls about every 50 ms.

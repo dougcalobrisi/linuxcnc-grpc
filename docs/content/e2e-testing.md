@@ -18,6 +18,7 @@ The suite has about 70 tests organized into these areas:
 - **G-code execution** — upload/open/run, pause/resume, abort, single-step
 - **Jogging** — incremental and continuous jog with stop, what `inpos` and velocity show during a jog, a joint jog refused in teleop
 - **Errors** — fan-out of one message to two streams, `status.errors`, replay of buffered messages, a real MDI rejection
+- **Errors on a machine without a GUI** — 30 refused MDI lines (`M999`) with no `StreamErrors` client, each of which must complete well within the 5 seconds LinuxCNC stalls for when nobody reads its full error queue, and must show up in `status.errors`. It needs the server in its default mode on a configuration without a listed GUI (CI's `DISPLAY = headless`), and is skipped when `GetServerInfo` reports any error-channel mode but `always`
 - **Machine configuration** — `GetMachineConfig` against the simulator's INI file and status
 - **Server information** — `GetServerInfo` reports the package version, the connection and LinuxCNC's version
 - **Coolant** — mist and flood on/off

@@ -863,4 +863,7 @@ func TestClientGetServerInfo(t *testing.T) {
 	if serverInfo.LinuxcncVersion != "2.9.0-mock" {
 		t.Errorf("expected LinuxCNC version 2.9.0-mock, got %q", serverInfo.LinuxcncVersion)
 	}
+	if serverInfo.ErrorChannelMode != "always" {
+		t.Errorf("expected error channel mode always, got %q", serverInfo.ErrorChannelMode)
+	}
 }

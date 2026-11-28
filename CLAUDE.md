@@ -339,6 +339,14 @@ which of the two happened (`CommandResponse.acknowledged`, see "Command helper p
 completion is confirmed with WaitComplete or the status. Multi-message handlers (coolant,
 set_limit, override_config, program_options, and program open, which the binding sends as a
 close followed by the open) report the serial of the last message LinuxCNC took.
+Measured on the 2.9.3/2.9.4 sims (documented in `api-reference.md`, "What LinuxCNC's serial
+tells you"): the serial advances by 1 for most commands, 2 for coolant, set_limit,
+program_options and program open, 4 for override_config; an echo that reached the serial
+means the task read the command, not that its effect is visible yet; with two clients
+writing within 1-2 ms a soft-limit refusal (a motion-planner error) can be attributed to the
+neighbouring command's serial, so a targeted WaitComplete can answer `RCS_ERROR` for a good
+command or `RCS_DONE` for the refused one, while interpreter errors were never misattributed
+(0 of 220).
 
 **A command LinuxCNC did not take**: when the write to the command channel fails,
 `emcSendCommand` returns before it updates the channel's serial, and the Python wrappers
@@ -986,7 +994,7 @@ of this without re-measuring):
     has done its work (see the bounds above). The HAL servicer has no `close()`, so a HAL
     component already created stays until the process exits.
   - A bad address or a port in use is now found after the servicers exist. In `always` mode
-    with LinuxCNC running, the error reader runs from the servicer's construction until that
+    (and `auto` when it chose `always`) with LinuxCNC running, the error reader runs from the servicer's construction until that
     `close()` (HAL construction and the registrations, milliseconds) and can take a message
     from LinuxCNC's queue in that time; that message is lost to the GUI. The same was already
     true of a HAL failure. In `on-demand` and `off` mode nothing is read. No address check
@@ -1128,11 +1136,72 @@ the server cannot hide its reading from the GUI; never claim it can.
   (`linuxcnc-error-reader`) reads, stamps each message with a sequence (from 1) and a
   read-time timestamp, keeps the newest `DEFAULT_ERROR_BUFFER_SIZE` (256) in a deque, and wakes
   subscribers through one `threading.Condition`.
-- Modes (`--error-channel`, `error_channel_mode`): `on-demand` (default; reads only while
-  `subscriber_count > 0`, which is 1.0's effect on the GUI), `always` (reads from startup),
-  `off` (never reads; `StreamErrors` aborts `FAILED_PRECONDITION`). The default must stay
-  `on-demand`: `always` by default would silently have the server race the GUI for every message (whichever
-  reads first takes it).
+- Modes (`--error-channel`, `error_channel_mode`): `on-demand` (reads only while
+  `subscriber_count > 0`, which is 1.0's effect on the GUI), `always` (reads from the
+  connect on), `off` (never reads; `StreamErrors` aborts `FAILED_PRECONDITION`), and `auto`
+  (the default of `create_server`, `serve` and the CLI), which reads like `on-demand` or
+  `always` as decided below. The explicit three behave exactly as before and never open
+  the INI file.
+- **Why the default reads on a machine without a GUI** (all measured on the 2.9.4 sim):
+  LinuxCNC's error queue holds exactly 25 messages. With it full, the task waits 5.0 s for
+  each further message (once per message: a soft-limit refusal is three messages, 15 s) and
+  then drops it. During the wait the task reads no command from anyone: a jog stop sent
+  0.7 s into a jog stopped the axis 4.61 in later instead of 0.11; an abort 1.5 s into an
+  MDI move 4.65 in later instead of 0.13. Motion already queued continues, a program of
+  short segments stood still for 5 s, and the status (position, echo) is frozen. A stalled
+  send showed `acknowledged` false only sometimes (2 of 13). One reader taking one message
+  ends a stall at once. Every GUI shipped with LinuxCNC reads the queue every 50-200 ms
+  (axis, gmoccapy, gscreen, touchy, qtvcp, tklinuxcnc, read in their sources); `halui`
+  never reads it, `linuxcncrsh` only when its client asks. Server modes on a headless
+  machine: `on-demand` without a subscriber and `off` stall from the 26th error;
+  `on-demand` with a subscriber and `always` had 0 stalls in 100 errors and under a flood
+  of about 300 messages/s (sends waited up to 75 ms). With `always` on a machine *with* a
+  GUI, the GUI received 19 of 100 messages. So neither old choice fits both machines:
+  `on-demand` by default stalled every headless machine, `always` by default takes most
+  popups from every GUI. Hence `auto`. Do not change the default back to `on-demand`
+  without re-measuring a headless machine.
+- **How `auto` decides** (`_decide_auto_error_mode`, called from `_connect` in the lock hold
+  that publishes the channels, so on the first connect and on every reconnect; the reader
+  polls under that lock, so it never reads a new channel under the old decision): read
+  `[DISPLAY]DISPLAY` with `linuxcnc.ini(stat.ini_filename).find("DISPLAY", "DISPLAY")`
+  (`ini_filename` via `getattr`, as GetMachineConfig does), take the first whitespace-
+  separated word (LinuxCNC's launcher runs `$1` of the value and passes the rest as
+  arguments, so `qtvcp qtdragon`, `gmoccapy -c x`), its basename, lower-cased
+  (`display_program_name`). If it is in `DISPLAYS_THAT_READ_ERRORS` (`error_broker.py`:
+  axis, profile_axis, gmoccapy, gscreen, touchy, qtvcp, tklinuxcnc, tkemc; profile_axis is
+  a sample config's AXIS-under-profiler, tkemc is the launcher's alias of tklinuxcnc; and
+  the third-party qtpyvcp, probe_basic, probe_basic_lathe, tnc, monokrom_mill,
+  monokrom_plasma, flexgui, read in their public sources: QtPyVCP's default config loads
+  its notifications plugin, which polls `error_channel()` every 200 ms, and Flex GUI polls
+  it in its status update; `mdro` does not read it and is left out) the
+  broker reads like `on-demand`, otherwise like `always` (`auto_mode_for_display`):
+  `dummy`, `linuxcncrsh`, `halui`-only setups, custom programs, `headless`, an empty value,
+  a missing section, an unreadable INI, a `find` that returns no string, no `ini_filename`
+  (LinuxCNC 2.8). Nothing in it raises: a connect must not fail over the INI. The decision
+  is logged at INFO in one line naming the value and the mode, plus "pass --error-channel
+  on-demand if this display reads LinuxCNC's error messages itself" when it chose
+  `always`. Before the first connect the broker's `effective_mode` is `None` and it reads
+  nothing, even with a subscriber (there is no channel). `ErrorBroker.decide_auto_mode`
+  sets the effective mode under the broker's condition and notifies (the reader waits
+  without a timeout); lock order servicer lock, then condition, as elsewhere.
+- **The mode is checked again under the servicer lock right before every poll**
+  (`_poll_error_channel` asks `ErrorBroker.may_read_now()`). The reader's own check is
+  made without that lock, so a reader that passed it and then waited for the lock while a
+  connect switched `auto` from always to on-demand would otherwise take one message with
+  no subscriber (reproduced; `test_reader_waiting_for_the_lock_during_a_switch_to_on_demand_takes_nothing`).
+- The servicer constructor and `ErrorBroker` keep `on-demand` as their default, so a
+  directly constructed servicer (every unit test) never starts reading on its own; a test
+  of `auto` passes it explicitly and sets `linuxcnc.ini(...).find` on the mocked module (a
+  bare `MagicMock` answer is not a string and counts as "not recognised", i.e. `always`).
+- `GetServerInfo.error_channel_mode` is `broker.effective_mode or broker.mode`: the mode
+  the reader follows, `auto` while undecided. One attribute read, no lock. The mock reports
+  `always` connected and `auto` disconnected.
+- The e2e test `TestE2EErrorChannelWithoutAGui` (CI's sim runs `DISPLAY = headless` and the
+  server in its default mode) sends 30 `M999` lines with no subscriber and requires each
+  SendCommand + targeted WaitComplete under 2 s and `status.errors` filled; it skips (which
+  CI counts as a failure, it is not in `TOLERATED_SKIP_REASONS`) if the server reports
+  anything but `always`. It ends with a mode change so the task's `RCS_ERROR` from the last
+  bad line does not reach later tests.
 - `StreamErrors` only subscribes (`ErrorSubscription`, a context manager, so a closed generator
   unsubscribes). It sends the response headers right after subscribing, so clients can tell the
   subscription is live. `StreamErrorsRequest.replay_buffered` starts at the oldest buffered
@@ -1141,7 +1210,8 @@ the server cannot hide its reading from the GUI; never claim it can.
   in `sequence`.
 - `LinuxCNCStatus.errors` is filled by `_poll_and_map_status` from `ErrorBroker.recent(
   STATUS_ERRORS_LIMIT)` (newest 20), in `GetStatus` and `StreamStatus`. It is empty when nothing
-  has been read (`off`, or `on-demand` with no stream so far).
+  has been read (`off`, `on-demand` with no stream so far, `auto` before its decision or
+  when it chose `on-demand` and no stream was open).
 - `read_available()` drains synchronously and is what unit tests drive; the thread loop only
   adds the mode gate, the 50 ms idle sleep and a 1 s backoff after a failed poll.
 - `LinuxCNCServiceServicer.close()` stops the reader thread.
@@ -1267,7 +1337,8 @@ as `ini_readable = false` like any file that cannot be opened.
   (which may be `inch`, `mm`, `metric` or a number).
 
 **GetServerInfo**: returns `ServerInfo` (`server_version`, `linuxcnc_connected`,
-`linuxcnc_version`) and always answers, also while the server is waiting for LinuxCNC.
+`linuxcnc_version`, `error_channel_mode`, see "Errors") and always answers, also while the
+server is waiting for LinuxCNC.
 - It takes **no lock** and makes **no LinuxCNC call** (no `_abort_if_disconnected`, no
   `stat.poll()`). With `--in-process-commands` a send that waits for a task that does not
   answer stalls the whole process anyway, but no lock of the servicer may ever make a client

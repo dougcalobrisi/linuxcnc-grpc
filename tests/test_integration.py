@@ -574,6 +574,7 @@ class TestLinuxCNCServiceIntegration:
         assert server_info.server_version == "0.0.0-mock"
         assert server_info.linuxcnc_connected
         assert server_info.linuxcnc_version == status.version == "2.9.0-mock"
+        assert server_info.error_channel_mode == "always"
 
     def test_stream_errors_replays_buffered_messages(self, linuxcnc_client):
         """StreamErrors with replay_buffered starts with the server's buffered messages."""
@@ -943,6 +944,7 @@ class TestMockWithoutLinuxCNC:
         )
 
         assert not server_info.linuxcnc_connected
+        assert server_info.error_channel_mode == "auto"
         assert read_response.content == b"G21\nG0 X1 Y1\nM2\n"
 
     def test_a_refused_name_is_refused_before_the_connection_is_looked_at(
