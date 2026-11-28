@@ -3,7 +3,10 @@ End-to-end tests against a real LinuxCNC simulator instance.
 
 These tests require:
 - A running LinuxCNC simulator (e.g. sim/axis/axis.ini)
-- The real gRPC server connected to it on localhost:50051
+- The real gRPC server connected to it on localhost:50051 (E2E_GRPC_TARGET)
+- For TestE2EWebSocketBridge, the server's WebSocket bridge
+  (`--websocket-port 8080`) at ws://localhost:8080 (E2E_WEBSOCKET_URL) and
+  the `websockets` package
 
 Run with: pytest tests/test_e2e.py -v -m e2e
 """
@@ -29,7 +32,10 @@ from linuxcnc_pb import (
 )
 
 E2E_PORT = 50051
-E2E_TARGET = f"localhost:{E2E_PORT}"
+E2E_TARGET = os.environ.get("E2E_GRPC_TARGET", f"localhost:{E2E_PORT}")
+
+# The server's WebSocket bridge, started with --websocket-port.
+E2E_WEBSOCKET_URL = os.environ.get("E2E_WEBSOCKET_URL", "ws://localhost:8080")
 
 # Timeout for waiting on state changes (seconds)
 STATE_TIMEOUT = 10.0
@@ -180,6 +186,36 @@ def linuxcnc_stub(grpc_channel):
 def hal_stub(grpc_channel):
     """HAL service stub."""
     return hal_pb2_grpc.HalServiceStub(grpc_channel)
+
+
+@pytest.fixture
+def websocket_client(linuxcnc_stub):
+    """
+    A WebSocketClient connected to the server's WebSocket bridge.
+
+    Depends on linuxcnc_stub so that, without a server, the test skips for
+    the same reason as every other e2e test. With the gRPC server up, a
+    missing bridge or a missing `websockets` package fails the test instead:
+    the e2e workflow starts the server with the bridge, and a skip there
+    would hide that it is not running.
+    """
+    try:
+        from linuxcnc_grpc.websocket_client import WebSocketClient
+    except ImportError as import_error:
+        pytest.fail(
+            f"The WebSocket tests need the 'websockets' package "
+            f"(pip install 'linuxcnc-grpc[websocket]'): {import_error}"
+        )
+    try:
+        client = WebSocketClient(E2E_WEBSOCKET_URL, open_timeout=10)
+    except Exception as connect_error:
+        pytest.fail(
+            f"The gRPC server is up but its WebSocket bridge is not reachable at "
+            f"{E2E_WEBSOCKET_URL} (start the server with --websocket-port, or set "
+            f"E2E_WEBSOCKET_URL): {type(connect_error).__name__}: {connect_error}"
+        )
+    yield client
+    client.close()
 
 
 @pytest.fixture(autouse=True)
@@ -2838,3 +2874,297 @@ class TestE2EStopsFirst:
             lambda s: serial_reached(s.task.echo_serial_number, highest_accepted),
             description="every accepted command taken",
         )
+# WebSocket Bridge Tests
+# ---------------------------------------------------------------------------
+
+# Deadline for every unary call through the bridge. The Python WebSocket
+# client has no timeout of its own while it waits for a frame, so every call
+# carries a deadline and every stream is read in a thread with a bounded join.
+WEBSOCKET_CALL_TIMEOUT = 10.0
+
+# How quickly an E-stop sent through the bridge must be answered while a
+# stream and a long WaitComplete run on the same connection. On the simulator
+# a state command is answered in milliseconds; LinuxCNC gives up on a task
+# that does not echo after about 5 s, so this bound also stays below that.
+WEBSOCKET_ESTOP_RESPONSE_BOUND_SECONDS = 3.0
+
+
+def start_websocket_stream_reader(websocket_stream):
+    """
+    Iterate a WebSocketStream in a daemon thread.
+
+    Returns (reader_thread, received_messages, stream_outcome). received_messages
+    grows as messages arrive; stream_outcome["error"] is set to the
+    WebSocketRpcError the stream ended with, if any.
+    """
+    from linuxcnc_grpc.websocket_client import WebSocketRpcError
+
+    received_messages = []
+    stream_outcome = {}
+
+    def read_stream():
+        try:
+            for message in websocket_stream:
+                received_messages.append(message)
+        except WebSocketRpcError as stream_error:
+            stream_outcome["error"] = stream_error
+
+    reader_thread = threading.Thread(
+        target=read_stream, name="e2e-websocket-stream-reader", daemon=True
+    )
+    reader_thread.start()
+    return reader_thread, received_messages, stream_outcome
+
+
+def wait_until(predicate, timeout, description):
+    """Poll predicate() until it is true or fail after timeout seconds."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.05)
+    pytest.fail(f"Timed out after {timeout}s waiting for {description}")
+
+
+@pytest.mark.e2e
+class TestE2EWebSocketBridge:
+    """The API through the server's WebSocket bridge (--websocket-port)."""
+
+    def test_get_status_matches_grpc(self, linuxcnc_stub, websocket_client):
+        """GetStatus over WebSocket reports the same machine as GetStatus over gRPC."""
+        from linuxcnc_grpc.websocket_client import LinuxCNCWebSocketStub
+
+        websocket_stub = LinuxCNCWebSocketStub(websocket_client)
+        grpc_status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=5.0)
+        websocket_status = websocket_stub.GetStatus(
+            linuxcnc_pb2.GetStatusRequest(), timeout=WEBSOCKET_CALL_TIMEOUT
+        )
+
+        def machine_facts(status):
+            # Fields that do not change between two calls on an idle machine.
+            return {
+                "version": status.version,
+                "ini_filename": status.task.ini_filename,
+                "task_state": status.task.task_state,
+                "task_mode": status.task.task_mode,
+                "joint_count": status.trajectory.joints,
+                "spindle_count": status.trajectory.spindles,
+                "axis_mask": status.trajectory.axis_mask,
+                "linear_units": status.trajectory.linear_units,
+                "angular_units": status.trajectory.angular_units,
+                "kinematics_type": status.trajectory.kinematics_type,
+                "joint_numbers": [joint.joint_number for joint in status.joints],
+                "listed_spindle_count": len(status.spindles),
+            }
+
+        assert machine_facts(websocket_status) == machine_facts(grpc_status)
+        assert websocket_status.task.task_state == linuxcnc_pb2.STATE_ON
+        assert len(websocket_status.joints) >= 3
+
+    def test_stream_status_yields_updates_and_stops_on_cancel(self, websocket_client):
+        """StreamStatus delivers several updates and ends CANCELLED after cancel()."""
+        from linuxcnc_grpc.websocket_client import LinuxCNCWebSocketStub
+
+        websocket_stub = LinuxCNCWebSocketStub(websocket_client)
+        # The deadline is only a backstop: it ends the stream with
+        # DEADLINE_EXCEEDED, which the assertion below tells apart.
+        status_stream = websocket_stub.StreamStatus(
+            linuxcnc_pb2.StreamStatusRequest(interval_ms=100), timeout=30.0
+        )
+        reader_thread, received_statuses, stream_outcome = start_websocket_stream_reader(
+            status_stream
+        )
+        try:
+            wait_until(
+                lambda: len(received_statuses) >= 3,
+                timeout=10.0,
+                description="three StreamStatus updates over WebSocket",
+            )
+            cancel_started = time.monotonic()
+            status_stream.cancel()
+            reader_thread.join(timeout=10.0)
+            seconds_to_end = time.monotonic() - cancel_started
+        finally:
+            status_stream.cancel()
+            reader_thread.join(timeout=10.0)
+
+        assert not reader_thread.is_alive(), "the stream did not end after cancel()"
+        assert "error" in stream_outcome, "the stream ended OK instead of CANCELLED"
+        assert stream_outcome["error"].code == grpc.StatusCode.CANCELLED, (
+            stream_outcome["error"]
+        )
+        assert seconds_to_end < 5.0
+        assert all(
+            status.task.task_state == linuxcnc_pb2.STATE_ON for status in received_statuses
+        )
+
+    def test_hal_query_pins_matches_grpc(self, hal_stub, websocket_client):
+        """A HalService call through the bridge returns the pins gRPC returns."""
+        from linuxcnc_grpc.websocket_client import HalWebSocketStub
+
+        hal_websocket_stub = HalWebSocketStub(websocket_client)
+        pin_query = hal_pb2.QueryPinsCommand(pattern="motion.*")
+        websocket_response = hal_websocket_stub.QueryPins(
+            pin_query, timeout=WEBSOCKET_CALL_TIMEOUT
+        )
+        grpc_response = hal_stub.QueryPins(pin_query, timeout=5.0)
+
+        websocket_pin_names = sorted(pin.name for pin in websocket_response.pins)
+        assert websocket_pin_names, "no motion.* pins over WebSocket"
+        assert websocket_pin_names == sorted(pin.name for pin in grpc_response.pins)
+
+    def test_unary_error_status_passes_through(self, linuxcnc_stub, websocket_client):
+        """ReadFile of a missing file is NOT_FOUND over WebSocket, as over gRPC."""
+        from linuxcnc_grpc.websocket_client import LinuxCNCWebSocketStub, WebSocketRpcError
+
+        websocket_stub = LinuxCNCWebSocketStub(websocket_client)
+        missing_file_request = linuxcnc_pb2.ReadFileRequest(
+            filename=f"e2e_websocket_missing_{time.time_ns()}.ngc"
+        )
+        with pytest.raises(WebSocketRpcError) as websocket_error_info:
+            websocket_stub.ReadFile(missing_file_request, timeout=WEBSOCKET_CALL_TIMEOUT)
+        with pytest.raises(grpc.RpcError) as grpc_error_info:
+            linuxcnc_stub.ReadFile(missing_file_request, timeout=5.0)
+
+        assert websocket_error_info.value.code == grpc.StatusCode.NOT_FOUND
+        assert grpc_error_info.value.code() == grpc.StatusCode.NOT_FOUND
+        assert websocket_error_info.value.details == grpc_error_info.value.details()
+
+    def test_stream_error_status_passes_through(self, websocket_client):
+        """HAL WatchValues with no names ends INVALID_ARGUMENT over WebSocket."""
+        from linuxcnc_grpc.websocket_client import HalWebSocketStub
+
+        hal_websocket_stub = HalWebSocketStub(websocket_client)
+        watch_stream = hal_websocket_stub.WatchValues(
+            hal_pb2.WatchRequest(names=[], interval_ms=100), timeout=WEBSOCKET_CALL_TIMEOUT
+        )
+        reader_thread, received_batches, stream_outcome = start_websocket_stream_reader(
+            watch_stream
+        )
+        reader_thread.join(timeout=WEBSOCKET_CALL_TIMEOUT + 5.0)
+        if reader_thread.is_alive():
+            watch_stream.cancel()
+            reader_thread.join(timeout=5.0)
+            pytest.fail("WatchValues with no names did not end")
+
+        assert received_batches == []
+        assert "error" in stream_outcome, "WatchValues with no names ended OK"
+        assert stream_outcome["error"].code == grpc.StatusCode.INVALID_ARGUMENT, (
+            stream_outcome["error"]
+        )
+
+    def test_estop_is_answered_while_a_stream_and_a_wait_run_on_the_connection(
+        self, linuxcnc_stub, websocket_client
+    ):
+        """
+        The safety property of the bridge: one call never waits behind another.
+
+        With a StreamStatus and a WaitComplete (on a 20 s dwell, with a 60 s
+        timeout) open on one WebSocket connection, an E-stop SendCommand on
+        that same connection is answered promptly and the status shows E-stop.
+        """
+        from linuxcnc_grpc.websocket_client import LinuxCNCWebSocketStub
+
+        websocket_stub = LinuxCNCWebSocketStub(websocket_client)
+
+        home_all(linuxcnc_stub)
+        send_mode_command(linuxcnc_stub, linuxcnc_pb2.MODE_MDI)
+        wait_for_condition(
+            linuxcnc_stub,
+            lambda s: s.task.task_mode == linuxcnc_pb2.MODE_MDI,
+            description="MDI mode for the WebSocket E-stop test",
+        )
+
+        status_stream = websocket_stub.StreamStatus(
+            linuxcnc_pb2.StreamStatusRequest(interval_ms=100), timeout=120.0
+        )
+        stream_reader_thread, streamed_statuses, _stream_outcome = (
+            start_websocket_stream_reader(status_stream)
+        )
+        wait_outcome = {}
+
+        def wait_for_the_dwell(dwell_serial):
+            try:
+                wait_outcome["response"] = websocket_stub.WaitComplete(
+                    linuxcnc_pb2.WaitCompleteRequest(
+                        linuxcnc_serial=dwell_serial, timeout=60.0
+                    ),
+                    timeout=90.0,
+                )
+            except Exception as wait_error:
+                wait_outcome["error"] = wait_error
+
+        wait_thread = None
+        try:
+            wait_until(
+                lambda: len(streamed_statuses) >= 1,
+                timeout=10.0,
+                description="a StreamStatus update over WebSocket",
+            )
+
+            # Longer than every bound below, so the wait is still open when
+            # the E-stop goes out.
+            dwell_response = websocket_stub.SendCommand(
+                linuxcnc_pb2.LinuxCNCCommand(mdi=linuxcnc_pb2.MdiCommand(command="G4 P20")),
+                timeout=WEBSOCKET_CALL_TIMEOUT,
+            )
+            assert dwell_response.status != linuxcnc_pb2.RCS_ERROR, dwell_response.error_message
+            assert dwell_response.HasField("linuxcnc_serial")
+
+            wait_thread = threading.Thread(
+                target=wait_for_the_dwell,
+                args=(dwell_response.linuxcnc_serial,),
+                name="e2e-websocket-wait-complete",
+                daemon=True,
+            )
+            wait_thread.start()
+            time.sleep(1.0)
+            assert wait_thread.is_alive(), (
+                f"WaitComplete on the dwell ended early: {wait_outcome}"
+            )
+            assert stream_reader_thread.is_alive(), "StreamStatus ended early"
+
+            estop_started = time.monotonic()
+            estop_response = websocket_stub.SendCommand(
+                linuxcnc_pb2.LinuxCNCCommand(
+                    state=linuxcnc_pb2.StateCommand(state=linuxcnc_pb2.STATE_ESTOP)
+                ),
+                timeout=WEBSOCKET_CALL_TIMEOUT,
+            )
+            estop_response_seconds = time.monotonic() - estop_started
+
+            assert estop_response.status != linuxcnc_pb2.RCS_ERROR, estop_response.error_message
+            assert estop_response_seconds < WEBSOCKET_ESTOP_RESPONSE_BOUND_SECONDS, (
+                f"E-stop took {estop_response_seconds:.2f}s to be answered"
+            )
+
+            wait_for_condition(
+                websocket_stub,
+                lambda s: s.task.task_state == linuxcnc_pb2.STATE_ESTOP,
+                description="E-stop in GetStatus over WebSocket",
+            )
+            wait_until(
+                lambda: any(
+                    status.task.task_state == linuxcnc_pb2.STATE_ESTOP
+                    for status in streamed_statuses
+                ),
+                timeout=5.0,
+                description="E-stop in the StreamStatus updates",
+            )
+        finally:
+            status_stream.cancel()
+            stream_reader_thread.join(timeout=10.0)
+            if wait_thread is not None:
+                # E-stop ends the dwell, so the wait ends soon after. How it
+                # ends (RCS_DONE or RCS_ERROR) is not asserted.
+                wait_thread.join(timeout=10.0)
+            # Recovery goes over gRPC, so it does not depend on the bridge.
+            # E-stop again in case the test failed before its own: that ends
+            # the dwell, and ensure_machine_on resets it as for every test.
+            send_state_command(linuxcnc_stub, linuxcnc_pb2.STATE_ESTOP)
+            wait_for_condition(
+                linuxcnc_stub,
+                lambda s: s.task.interp_state == linuxcnc_pb2.INTERP_IDLE,
+                description="interpreter idle after the WebSocket E-stop test",
+            )
+            ensure_machine_on(linuxcnc_stub)

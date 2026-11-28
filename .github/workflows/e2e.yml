@@ -18,6 +18,10 @@ env:
   # cache) is checked against it on every run, so a moved tag fails the job.
   # Change both together.
   LINUXCNC_COMMIT: "f24ea9b19ea794ceb8ff614f3f184f5af0d25144"
+  # The server's WebSocket bridge (--websocket-port). The tests read the
+  # address from E2E_WEBSOCKET_URL; keep the two in step.
+  E2E_WEBSOCKET_PORT: "8080"
+  E2E_WEBSOCKET_URL: "ws://localhost:8080"
 
 jobs:
   e2e-linuxcnc:
@@ -95,7 +99,9 @@ jobs:
       - name: Install project dependencies
         run: |
           uv venv --system-site-packages
-          uv sync --extra dev
+          # The websocket extra (also part of dev) is what --websocket-port needs.
+          uv sync --extra dev --extra websocket
+          uv run python -c "import websockets, websockets.sync.server; print('websockets', websockets.__version__)"
 
       - name: Create NC files directory
         run: mkdir -p /tmp/e2e-nc-files
@@ -161,20 +167,23 @@ jobs:
         run: |
           source ~/linuxcnc/scripts/rip-environment
           uv run python -m linuxcnc_grpc.server \
-            --nc-files /tmp/e2e-nc-files &
+            --nc-files /tmp/e2e-nc-files \
+            --websocket-port "$E2E_WEBSOCKET_PORT" &
           echo "GRPC_PID=$!" >> "$GITHUB_ENV"
 
+          # The server binds the gRPC port first and the WebSocket bridge
+          # after it, so both are waited for.
           READY=false
           for i in $(seq 1 60); do
-            if nc -z localhost 50051 2>/dev/null; then
-              echo "gRPC server is ready"
+            if nc -z localhost 50051 2>/dev/null && nc -z localhost "$E2E_WEBSOCKET_PORT" 2>/dev/null; then
+              echo "gRPC server and WebSocket bridge are ready"
               READY=true
               break
             fi
             sleep 1
           done
           if [ "$READY" != "true" ]; then
-            echo "::error::gRPC server failed to start within 60 seconds"
+            echo "::error::gRPC server or its WebSocket bridge (port $E2E_WEBSOCKET_PORT) failed to start within 60 seconds"
             exit 1
           fi
 

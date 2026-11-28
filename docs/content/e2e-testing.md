@@ -31,6 +31,7 @@ The suite has about 70 tests organized into these areas:
 - **File management** — upload/list/delete cycle, reading a file back whole and in chunks, resolving the loaded program
 - **A task that does not respond** — the test freezes LinuxCNC's task process (`milltask`) with `SIGSTOP` for about 5 seconds and always continues it afterwards. It checks that a command sent meanwhile returns with `acknowledged` false after about 5 seconds, that `GetServerInfo`, `GetStatus` and the health check, made at the same time while the command waits, all answer before it returns (each has a 3-second deadline), and that the command takes effect once the task runs again. It needs the tests to run on the same host and as the same user as LinuxCNC (as in CI), and is skipped otherwise. Against a server started with `--in-process-commands` it fails, as it should
 - **Stops first** — with the task frozen (at a moment it holds none of LinuxCNC's buffers), an E-stop is sent behind a blocked mode command, with a feed override sent behind that command. The E-stop is written next (its serial is the mode command's plus one); the feed override is refused with `not_sent` (overtaken or held by the stop) and never reaches LinuxCNC; the E-stop's RPC answers after LinuxCNC's waits (more than 5 s) with `acknowledged` false; while the task stays frozen `GetServerInfo` counts the stop as not taken and a command is refused. After the task runs again the server is read until the count is 0, the blocked command has taken effect before the E-stop, and a command is accepted. The order inside the server is read from its answers, not inferred from the pauses between the sends: a round in which the E-stop arrived before the mode command had its turn (the mode command is then refused as overtaken) is run again, up to three rounds. Every round continues the task on every way out, reads the server until the E-stop has been taken, then puts the machine back on and fails if that fails. A second test has one client stream feed overrides while another sends 30 jog start and jog stop pairs: every command is either sent or refused with `not_sent`, every accepted command is taken (the final echo reaches the highest accepted serial), most jogs are seen moving, the axis stops after every jog stop and after the final one, and an error in the streaming client fails the test. The first needs the same host and user as LinuxCNC, like the test above.
+- **WebSocket bridge** — GetStatus over WebSocket against GetStatus over gRPC, StreamStatus and its cancel, a HAL call, error statuses passing through (`NOT_FOUND`, `INVALID_ARGUMENT`), and an E-stop answered promptly while a StreamStatus and a long WaitComplete run on the same WebSocket connection
 
 These tests catch issues that mock-based tests cannot:
 
@@ -54,8 +55,24 @@ The workflow:
 4. Patches `sim/axis/axis.ini` to use `DISPLAY = headless` instead of `axis`
 5. Starts LinuxCNC with the patched simulator config
 6. Waits for LinuxCNC readiness via `scripts/wait-for-linuxcnc.py`
-7. Starts the real gRPC server connected to the simulator
+7. Starts the real gRPC server connected to the simulator, with the
+   [WebSocket bridge](websocket.md) on port 8080 (`--websocket-port`), and
+   waits until both ports accept connections
 8. Runs `pytest tests/test_e2e.py -m e2e`
+
+The tests reach the server at these addresses, which can be changed with
+environment variables:
+
+| Variable | Default | Used for |
+|----------|---------|----------|
+| `E2E_GRPC_TARGET` | `localhost:50051` | Every test (gRPC) |
+| `E2E_WEBSOCKET_URL` | `ws://localhost:8080` | `TestE2EWebSocketBridge` |
+
+Without a reachable gRPC server every test skips ("gRPC server not
+available"). With the gRPC server up but no bridge at `E2E_WEBSOCKET_URL`,
+or without the `websockets` package, the WebSocket tests **fail** rather
+than skip, so CI cannot pass with the bridge missing. Start the server with
+`--websocket-port 8080`, or deselect them with `-k "not WebSocket"`.
 
 ## Running Locally
 
@@ -68,8 +85,10 @@ linuxcnc /usr/share/linuxcnc/configs/sim/axis/axis.ini &
 # 2. Wait for it to initialize
 python3 scripts/wait-for-linuxcnc.py
 
-# 3. Start the gRPC server
-uv run python -m linuxcnc_grpc.server --nc-files /tmp/e2e-nc-files &
+# 3. Start the gRPC server, with the WebSocket bridge (needs the websocket
+#    extra, which `make setup` installs as part of dev)
+uv run python -m linuxcnc_grpc.server --nc-files /tmp/e2e-nc-files \
+  --websocket-port 8080 &
 
 # 4. Run e2e tests
 uv run pytest tests/test_e2e.py -v -m e2e
@@ -101,7 +120,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN useradd -m cnc && echo 'cnc ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/cnc
 USER cnc
 RUN python3 -m venv --system-site-packages /home/cnc/venv \
-    && /home/cnc/venv/bin/pip install grpcio grpcio-health-checking protobuf pytest
+    && /home/cnc/venv/bin/pip install grpcio grpcio-health-checking protobuf pytest websockets
 ```
 
 ```bash
