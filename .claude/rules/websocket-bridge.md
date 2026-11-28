@@ -1,0 +1,534 @@
+---
+paths:
+  - "src/linuxcnc_grpc/websocket_*.py"
+  - "src/linuxcnc_grpc/stop_commands.py"
+  - "src/linuxcnc_grpc/server.py"
+  - "proto/websocket.proto"
+  - "tests/test_websocket_*.py"
+  - "tests/test_server_options.py"
+  - "tests/mock_server.py"
+  - "docs/content/websocket.md"
+  - "docs/content/server.md"
+  - "packages/node/src/browser/**"
+  - "pyproject.toml"
+---
+
+**WebSocket bridge (`websocket_bridge.py`, `websocket_client.py`)**: an optional WebSocket
+endpoint carrying the gRPC API for clients that cannot speak gRPC (web pages). Off unless
+`--websocket-port` is given. User docs: `docs/content/websocket.md`. The wire contract is
+the header of `proto/websocket.proto`; keep it, the docs and the code saying the same thing.
+- **A proxy to the gRPC port, not a second front end to the servicers (by decision).** The
+  bridge opens one gRPC channel to the server's own port and forwards raw bytes
+  (`channel.unary_unary(method).future(...)` / `unary_stream(method)` with no serializers).
+  It never calls a servicer. The servicers depend on real gRPC context behaviour: `abort`
+  raises, the return value of `add_callback`, `send_initial_metadata` in StreamErrors,
+  `set_code` in WatchValues. A proxy keeps all of it, needs no fake context, carries the
+  health service, and works in front of `tests/mock_server.py` unchanged. The cost is one
+  loopback hop per call. Do not add direct servicer dispatch. The channel sets
+  `grpc.enable_http_proxy` 0: the target is this machine.
+- `websocket_bridge.py` imports without `linuxcnc` or `hal`, so it does not import `server.py`
+  or the services. `test_bridge_and_client_import_without_linuxcnc_or_the_server` checks it.
+- **Envelope**: `proto/websocket.proto`, package `linuxcnc.websocket`. `ClientFrame{call_id,
+  start | cancel}`, `ServerFrame{call_id, headers | message | end}`. `end` (`CallEnd`, a gRPC
+  status code and message, and `reason`) is always the last frame of a call. `CallStart.timeout_ms` becomes
+  the gRPC deadline, counted from the frame's arrival; 0 ends the call at once with
+  `DEADLINE_EXCEEDED`. `websocket.proto` is generated for Python and Node only: it is not in
+  the Go or Rust generation and not in `packages/rust/proto`.
+- **`CallEnd.reason` (by decision a narrow field, not a metadata map)**: the value of the
+  server's `linuxcnc-grpc-reason` trailing metadata (`not-connected`, `linuxcnc-gone`; see
+  "Trailing metadata on not-connected"), so WebSocket clients can tell LinuxCNC's state from
+  a transport failure as gRPC clients can. `_reason_of_finished_call` reads
+  `grpc_call.trailing_metadata()` of a finished call that ended `UNAVAILABLE` (unary in
+  `_unary_call_done`, streams at the end of `_forward_stream_messages`), takes only
+  `REASON_METADATA_KEY` with a `str` value, and gives `""` on any failure, so reading it
+  never changes how a call ends. Only `UNAVAILABLE` is read: a call the bridge cancels just as
+  the server's `UNAVAILABLE` completes can end `CANCELLED` with the server's trailers recorded
+  (reproduced with grpcio's completion handler). Everything the bridge ends itself (refusals, a waiting call
+  cancelled or past its deadline, a connection that ended, a bridge failure) has `""`.
+  `REASON_METADATA_KEY` is repeated in `websocket_bridge.py` (it imports no service);
+  `TestReasonMetadata::test_metadata_key_matches_the_services` keeps it equal. A general
+  metadata map was not added: no other metadata the server sets is meant for clients, and
+  forwarding all of it would pass on whatever gRPC or a proxy adds.
+  `TestReasonMetadata` (mock with `_linuxcnc_connected = False`) and the Node suite's
+  "mock server waiting for LinuxCNC" (`tests/mock_server.py --disconnected`) check it.
+- Methods are looked up in `build_method_table()`, built from the pb2 service descriptors
+  (LinuxCNCService, HalService, `grpc.health.v1.Health`), which says unary or
+  server-streaming: 23 methods (12 + 9 + Check and Watch). Client-streaming methods are left
+  out. A new RPC is carried without a change in the bridge; the browser client needs a typed
+  method added by hand (`browser/client.ts`). An unknown method ends the call with
+  `UNIMPLEMENTED`. `test_method_table_lists_every_rpc_with_its_kind`.
+- **Handshake**: subprotocol `WEBSOCKET_SUBPROTOCOL` (`linuxcnc-grpc.v1`), so the format can
+  change under a new name. A missing or different subprotocol is refused by `websockets`
+  with HTTP 400, a refused origin with HTTP 403 (both measured on websockets 15.0.1, 16.1.1
+  and 17.4). `compression=None`. `open_timeout` is `OPEN_TIMEOUT_SECONDS` (5.0).
+  `process_request` (`_refuse_handshake_when_full`) answers 503 over the connection limit.
+- **Close codes** (`_read_frames`, `_start_call`, `_handle_connection`): text frame 1003
+  (`binary frames only`), a frame that does not parse 1007 (`not a ClientFrame`), a
+  `ClientFrame` with neither `start` nor `cancel` (an empty frame included) 1007, a `start`
+  whose `call_id` is in use 1008, a message in more than `MAX_MESSAGE_FRAGMENTS` (64) plus one
+  per `_MIN_AVERAGE_FRAGMENT_BYTES` (1024) fragments 1008 (`message in too many fragments`;
+  `websockets` before 17.4 keeps every fragment of an unfinished message, empty ones
+  included, so `_receive_message` reads with `recv_streaming` and counts), a message over
+  `max_size` 1009 (from `websockets`), a connection not built on `QueuedWriteSocket` 1011
+  (`unsupported websockets version`), server shutdown 1001 (`server shutting down`). A
+  stalled client gets no close frame: its socket is shut down.
+- **`headers` is sent for streams only**, after `grpc_call.initial_metadata()` returns, unless
+  the call has already failed (then only `end`), or fails while the frame waits to be queued
+  (the frame is dropped; see "Sending"). StreamErrors sends its metadata explicitly
+  once subscribed. The other streams send it with their first message, so `headers` arrives
+  just before that message (for WatchValues, with the first change). Unary calls send
+  `message` and `end` only.
+- **A `start` whose `call_id` is in flight closes the connection (1008) (by decision).**
+  Answering on that id, as an `end` with `INVALID_ARGUMENT`, would give the client two `end`
+  frames for one id and no way to tell which call each belongs to. A call id belongs to its
+  call from the `start` until the call's `end` is in the send queue; both happen under
+  `_BridgeConnection._state`, so a later call with the same id has all its frames after that
+  `end` (`test_call_id_stays_taken_until_the_end_of_its_call_is_queued`). Both clients keep
+  an id until its `end` arrives once the `start` may have reached the server, also after a
+  local cancel, abort, timeout or stream overflow; a `start` that certainly did not (the
+  browser client's held for the open, the Python client's not yet begun by its writer) is
+  dropped and frees its id at once (see "Python client" below); `test_call_id_of_a_running_call_closes_the_connection` and the Node test "never
+  start a call on the id of a call given up locally" pin the two sides.
+- **One rule for the end of a connection, whoever ends it (by decision).** The client leaves
+  (close frame or dropped TCP), the server shuts down, the client breaks the protocol, or the
+  client takes no data: `_BridgeConnection.end()` sets `_ended` and `_ended_at` and cancels
+  the streams; `serve()` then runs `_let_unary_calls_finish`, which waits until
+  `_ended_at + peer_end_unary_grace_seconds` (`PEER_END_UNARY_GRACE_SECONDS`, 5.0) for the
+  connection's unary calls: those handed to gRPC finish, and those waiting for a place are
+  still handed on by the dispatcher if their turn comes in that time. `hand_on_waiting_call`
+  checks the same bound under `_state` (`_unary_grace_is_over_locked`): a call it takes after
+  that time is dropped (`CANCELLED` "WebSocket connection closed", unforwarded, place given
+  back), even if the connection's thread has not dropped the others yet
+  (`test_call_handed_on_after_the_time_after_the_end_is_not_forwarded`). Then it cancels the
+  handed-on calls still running and drops (`_end_waiting_call`, never forwarded) the ones
+  still waiting. `_read_frames` checks `_ended` after every message, so nothing read after
+  that point starts a call. Reason: a `SendCommand` is handed to gRPC as it is read (it
+  never waits), so a stop the client sent is already on its way when the connection ends,
+  and cancelling it because the bridge (not the client) ended the connection would turn
+  "stop, then a bad frame" into no stop. The bound keeps an endless WaitComplete from
+  holding a worker for a client that is gone, and keeps a connection's backlog of waiting
+  calls from running long after it left. A `cancel` read earlier still wins. Tests: `test_stop_followed_at_once_by_a_bad_frame_is_carried_out`,
+  `test_start_before_a_bad_frame_runs_and_start_after_it_does_not`,
+  `test_bad_frame_ends_the_streams_and_lets_unary_calls_finish`,
+  `test_command_sent_just_before_leaving_is_forwarded` (40 departures, close frame and TCP
+  drop), `test_frames_sent_after_the_bridge_began_closing_start_nothing`,
+  `test_unary_call_of_a_client_that_left_is_cancelled_after_the_grace_time`,
+  `test_cancel_frame_wins_over_the_grace_time`. A `cancel` can arrive after the call was
+  carried out; `websocket.proto` and the docs say so.
+- **Admission** (`_start_call`, under `_state`, in this order): `call_id` in flight (above),
+  `timeout_ms` 0 (`DEADLINE_EXCEEDED` "timeout_ms is 0: the deadline passed when the call
+  arrived, and it was not carried out"; handed to gRPC, a timeout of 0 would mean no
+  deadline), unknown method (`UNIMPLEMENTED` "Unknown method: ..."), request size (`max_request_bytes(method)`: `MAX_COMMAND_REQUEST_BYTES`
+  64 KiB for `SEND_COMMAND_METHOD`, the whole `max_message_bytes` for `UPLOAD_FILE_METHOD`,
+  `MAX_REQUEST_BYTES` 256 KiB for the rest; the bounds come from the 10000-character MDI line
+  and a 1000-name WatchValues of 127-character HAL names,
+  `test_request_limits_fit_what_the_methods_carry`), then `MAX_COMMANDS_PER_CONNECTION` (256)
+  for `SEND_COMMAND_METHOD` (`/linuxcnc.LinuxCNCService/SendCommand` only; HAL's
+  `SendCommand` is an ordinary short call). A command at the cap is still forwarded when
+  `_request_only_stops_things` (the request decoded with `linuxcnc_pb2`, then
+  `stop_commands.only_stops_things`; a request that does not decode is not a stop) says it
+  only stops something; it is counted like any command
+  (`test_commands_have_a_limit_of_their_own_which_never_refuses_a_stop`). Then `MAX_STREAMS_PER_CONNECTION` (4) for a stream,
+  then the bridge-wide counts in `WebSocketBridge.take_call_slot` (True: a place was taken),
+  and last, for a short call that found no place, the two waiting limits
+  (`_reason_not_to_wait_locked`). Every refusal after the unknown method is
+  `RESOURCE_EXHAUSTED` with the limit in the message, and no refused request is forwarded.
+  A cancel for an unknown id is ignored. The gRPC call is created inside the `_state` hold
+  (neither line waits for the server), so whoever ends the connection finds it in
+  `_calls_by_id`; a waiting call is entered there too.
+  - The per-connection counts (`_stream_count`, `_command_count`) and the bridge-wide ones go
+    down in `_finish_call`, when gRPC has finished the call, whether or not the client has
+    read the answer: answers a client has not read never make the bridge refuse a stop
+    (`test_stop_is_not_refused_because_earlier_answers_were_not_read`).
+  - **`SendCommand` is outside both bridge-wide counts** (`take_call_slot` returns True at
+    once for it), so no number of other calls, on this connection or others, can hold up or
+    refuse a stop. Only its 256 per connection applies.
+  - **Long-running calls** (every server stream, and WaitComplete): at most
+    `max_long_running_calls` over all connections (`DEFAULT_MAX_LONG_RUNNING_CALLS` 6), and
+    one more is refused with `long_running_limit_message()` ("Too many streams and
+    WaitComplete calls through the WebSocket bridge (the limit is 6)"); it never waits,
+    WaitComplete included. Each holds one of the gRPC server's workers for as long as it runs.
+    One that ends `CANCELLED` or `DEADLINE_EXCEEDED` keeps its place for
+    `LONG_RUNNING_SLOT_LINGER_SECONDS` (0.3) in `_lingering_slot_free_times`: the handler on
+    the server holds its worker until it notices (the real server looks every 0.25 s at most,
+    `STREAM_ERRORS_WAIT_INTERVAL`), and the channel does not say when that has happened.
+    `test_long_running_slot_is_free_again_soon_after_its_call_was_cancelled`,
+    `test_cancelled_streams_started_over_and_over_do_not_take_every_worker`.
+  - **Deadlines count from the frame's arrival, once.** `_read_frames` takes `received_at`
+    as soon as the whole message has been received, before it is decoded, and `_start_call`
+    sets `_BridgedCall.deadline` (`received_at + timeout_ms`) for every call. Both hand-overs
+    (the immediate one in `_start_call` and the dispatcher's) go through
+    `_hand_call_to_grpc_locked`, which reads the clock, checks the grace cutoff
+    (`_unary_grace_is_over_locked`) and the deadline, and creates the gRPC call with what is
+    left, all in one `_state` hold. It never gives the place back; its caller does on a
+    refusal. A call whose deadline passed before the immediate hand-over is refused `DEADLINE_EXCEEDED` ("The deadline passed before the
+    WebSocket bridge could hand the call on; it was not carried out"), unforwarded, its
+    place given back; a SendCommand too (it is the client's deadline, not a bridge count).
+    No field means no deadline. `TestDeadlineCountsFromArrival` moves the bridge module's
+    clock (`ClockAheadOfTime`) inside `take_call_slot` and in the frame decode, with the
+    clock frozen, and checks the exact timeout handed to gRPC.
+  - **Short calls** (everything else): at most `max_short_calls` in flight over all
+    connections (`DEFAULT_MAX_SHORT_CALLS` 3, what `server.py` passes too). Each can hold a
+    gRPC worker as long as a stream (a ReadFile or UploadFile on storage that does not
+    answer), so with the 6 long-running calls they leave one of the 10 workers free for a
+    SendCommand. Over the cap a short call waits (`add_waiting_call`) and is forwarded when a place
+    frees. A new short call never takes a place while others wait (`take_call_slot` returns
+    False whenever `_waiting_calls_by_connection` is not empty).
+  - **Waiting calls** live in `WebSocketBridge._waiting_calls_by_connection`, an
+    `OrderedDict` of one deque per connection: arrival order within a connection, and the
+    connections take turns (`_next_waiting_call_locked` moves the served connection to the
+    end). Thread `websocket-bridge-dispatcher` (`_dispatch_waiting_calls`) is the only place
+    a waiting call is handed on (`hand_on_waiting_call`, with the time its deadline leaves);
+    it also ends calls whose deadline passes while they wait, from a heap
+    (`_waiting_call_deadlines`, pruned by `_drop_stale_deadlines_locked`), with
+    `DEADLINE_EXCEEDED` "The deadline passed while the call waited in the WebSocket bridge;
+    it was not carried out". A `cancel` ends a waiting call `CANCELLED` ("Cancelled while
+    the call waited in the WebSocket bridge") without forwarding. `_BridgedCall.is_waiting`,
+    read and written under the connection's `_state`, decides who deals with a call: the
+    one that finds it True and sets it False (dispatcher, cancel, deadline, end of
+    connection). `test_connections_take_turns_and_each_keeps_its_order`,
+    `test_call_that_arrives_while_others_wait_does_not_go_ahead_of_them`,
+    `test_deadline_that_passes_while_waiting_ends_the_call_unforwarded`,
+    `test_cancel_frame_ends_a_waiting_call_unforwarded`,
+    `test_calls_waiting_when_the_connection_ends_are_still_handed_on`,
+    `test_calls_still_waiting_when_the_time_after_the_end_is_over_are_dropped`.
+  - **Waiting limits, per connection**: `MAX_WAITING_CALLS_PER_CONNECTION` (64; "Too many
+    calls of this connection are waiting in the WebSocket bridge (the limit is 64)") and
+    `max_waiting_request_bytes`, the bytes of the waiting requests together, equal to
+    `max_message_bytes` (11,535,360 as `server.py` wires it; "The requests of this
+    connection that are waiting in the WebSocket bridge would take more than N bytes"). One
+    request may always wait whatever its size, so an upload can wait. **Not bounded
+    bridge-wide (by decision)**: measured 639 MB server RSS under an 18-connection upload flood,
+    and 64 connections could hold about 740 MB waiting. A bridge-wide limit
+    would be one more refusal a page has to handle, and the server has no authentication
+    anyway, so anyone who can reach the port can do worse.
+    `test_one_more_than_the_waiting_calls_a_connection_may_have_is_refused`,
+    `test_waiting_requests_of_a_connection_are_bounded_in_bytes`.
+  - The refusals that remain for these limits are sent `REFUSAL_DELAY_SECONDS` (0.05) late
+    (the frame's `not_before`): the long-running cap and the two waiting limits, nothing
+    else. A client that answers every refusal with a new call then cannot keep the process
+    busy with refusals. The per-connection stream and command caps, the size checks, an
+    unknown method and `timeout_ms` 0 are answered at once.
+- **Reserved gRPC workers** (`server.py`): `GRPC_WORKER_THREADS` (10, also `create_server`'s
+  `max_workers` default) minus `WORKERS_KEPT_FOR_SHORT_CALLS` (4) gives
+  `WEBSOCKET_LONG_RUNNING_CALLS` (6); `WORKERS_KEPT_FOR_SHORT_CALLS` minus
+  `WORKERS_KEPT_FREE_OF_BRIDGE_CALLS` (1) gives `WEBSOCKET_SHORT_CALLS` (3), so the calls the
+  bridge counts (long-running and short, in flight) take at most 9 workers. That is not a
+  guarantee for a stop: SendCommands and short calls given up on are not counted (see the
+  known limits below). With 6 long and 6 short the counted calls alone could fill all 10:
+  six streams and four ReadFiles blocked on storage made a stop time out unhandled. The bridge's defaults are the same numbers.
+  `test_bridge_leaves_grpc_workers_free_for_short_calls` pins the numbers,
+  `test_ten_waits_do_not_keep_a_stop_from_being_answered`,
+  `test_send_command_is_answered_while_streams_and_waits_fill_the_bridge` and
+  `test_stop_finds_a_worker_while_waits_and_slow_short_calls_fill_the_bridge` the effect. The
+  mock uses the same numbers (`MOCK_WEBSOCKET_LONG_RUNNING_CALLS`, `MOCK_WEBSOCKET_SHORT_CALLS`).
+- **No linger for short calls (by decision).** A cancelled or timed-out short call frees its
+  place at once. `LONG_RUNNING_SLOT_LINGER_SECONDS` matches the 0.25 s a stream handler takes
+  to notice a cancel; a unary handler never notices one, and either finishes in milliseconds
+  or is stuck in I/O past any fixed time, so a linger would only delay the next call.
+- **Known limit, measured:** the caps count only the bridge's own calls. Streams opened
+  directly on the gRPC port take workers from the 4 kept free: 4 native StreamErrors plus 6
+  WebSocket streams made a stop time out after 5 s on both transports. Documented in
+  `websocket.md`, `server.md` and the changelog's Known issues; not fixed, because the bridge
+  cannot see the server's other clients.
+- **Known limits, from the code, not measured:** (1) SendCommand calls waiting for the
+  command lock each hold a worker; while LinuxCNC takes long over one command (5 s for a task
+  that does not answer), commands sent after it, through the bridge or natively, can take all
+  10 workers and a later stop waits in gRPC's queue. A bridge-wide cap on non-stop commands
+  could still hold up a stop sent among them (its request reaches gRPC behind them), so there
+  is none: a stop must never be refused or held up by a bridge count. Native RPCs draw on the
+  same pool too: with 6 long and 3 short bridge calls running, one native ReadFile stuck on
+  storage takes the tenth worker. (2) A short call given up
+  on (above) whose handler is stuck keeps its worker uncounted, so short calls started and
+  given up again and again can take more than 3 workers. Both need accounting on the
+  server's execution side. Documented in `websocket.md`, `server.md` and Known issues.
+- **Health `Watch` through the bridge** is an ordinary stream for the bridge: it takes one of
+  the bridge's long-running places, and on the server one of the health service's watcher
+  places (see "Health service": at most 4, `UNIMPLEMENTED` beyond). The bridge's test
+  backend (`running_grpc_backend` in `tests/test_websocket_bridge.py`) uses
+  grpcio-health-checking's servicer in its blocking variant, because that library's default
+  `Watch` can deadlock gRPC's event thread when watches are started and cancelled at once,
+  which the random start/cancel test does.
+- **Measured stop latency** (macOS, mock server, 20 stops sent during the flood; median /
+  max), with 3 short calls: 18 connections each keeping 32 GetStatus going: 1 / 2 ms through
+  the bridge, and 1 / 1 ms on the native gRPC port at the same time; 60 connections: 2 / 2 ms
+  and 1 / 1 ms; 18 connections x 32 uploads of 300,000 characters: 2 / 3 ms and 1 / 3 ms
+  (the mock has no UploadFile and answers UNIMPLEMENTED after receiving each). Throughput
+  3,000 to 3,500 GetStatus/s and 1,850 uploads/s, none refused. The same script with 6
+  short calls gave 3,600 GetStatus/s and 1,860 uploads/s (stops 4 / 5 ms and 2 / 3 ms), so
+  the lower cap costs little. 32 uploads of 1,000,000 characters per connection exceed the
+  waiting-bytes limit and are mostly refused; an earlier run at 6 with an upload size not
+  recorded measured 18 / 20 ms and 9 / 13 ms.
+  The same GetStatus floods made by native gRPC clients instead: 64 / 68 ms (18
+  connections) and 212 / 218 ms (60). Why: only `max_short_calls` short calls reach the
+  server at once, so a stop does not queue behind them; a native flood fills the server's
+  queue ahead of it. Linux was not measured with
+  calls waiting in the bridge.
+- **Connections**: at most `max_connections` (`DEFAULT_MAX_CONNECTIONS`, 64). Over it, up to
+  `REFUSED_HANDSHAKES_AT_ONCE` (8) are answered with HTTP 503 at once and any more are closed
+  without an answer. Measured before a connection's first call: four file descriptors with
+  websockets 17 (one with 16), so 64 connections stay far below the usual 1024
+  (`test_bridge_limits_are_well_below_a_file_descriptor_limit`).
+- **Accept loop**: the bridge uses `websockets`' `serve()` only to bind and to build the
+  per-connection handler, and runs its own loop in thread `websocket-bridge`
+  (`_accept_connections`): `serve_forever()` returns for good when `accept()` fails, and in
+  websockets 16 keeps no record of the threads it starts. The listening socket is
+  non-blocking (a client that connected and left before `accept()` must not block it) and a
+  socket pair wakes the loop for `close()`. A failed accept (typically no descriptor left) is
+  logged at most every `ACCEPT_FAILURE_LOG_INTERVAL_SECONDS` (30) and retried after
+  `ACCEPT_RETRY_PAUSE_SECONDS` (0.5); `test_accepting_resumes_after_accept_fails`. The
+  loop's selector is used only once both the listening socket and the wake socket are
+  registered; a failed registration closes it and the next try builds a new one, so the loop
+  always sees `close()` (`test_accepting_watches_both_sockets_after_a_registration_failed`).
+  Accepted sockets are set blocking: on BSD and macOS they inherit the listening socket's mode.
+- **`start()`** keeps what it acquires (channel, listening socket, wake pair, callable table,
+  thread objects) in locals and closes all of it on any failure; the bridge owns it only once
+  all of it exists (`test_start_that_fails_after_binding_closes_every_descriptor`). A failure
+  while starting the two threads is undone by `_undo_partial_start`, which joins only threads
+  that are alive. `Thread.start()` can be interrupted after it launched the thread, which then
+  runs later; it is not waited for (its `ident` says nothing then). Instead the accept loop
+  and the dispatcher end as soon as they are no longer `_accept_thread` /
+  `_dispatcher_thread`, which the rollback clears in the same lock hold as the stop flags
+  (`test_thread_launched_by_an_interrupted_start_ends_by_itself`). **start() and close() never
+  run at the same time** (both hold `_close_lock` throughout), so whichever runs is the only
+  one that closes the descriptors, a failed start's rollback included
+  (`test_close_during_a_failed_start_waits_for_its_rollback`). The accepting thread rechecks
+  `_accepting_stopped` and that it is still `_accept_thread` under `_lock` before it admits a
+  connection, and closes the socket otherwise: it may have waited for the lock while start()
+  was being undone (`test_connection_accepted_while_start_was_undone_gets_no_handler`). The
+  same applies to
+  `QueuedWriteSocket`: a failed or interrupted start of its writer stops the socket before
+  the exception leaves the constructor, and a writer that runs late finds it stopped and
+  ends without touching the socket.
+- **Threads**: per connection `websocket-bridge-connection` (handshake, then `_read_frames`,
+  which deals with every `start` at once and in order: hands it to gRPC, puts it among the
+  waiting calls, or refuses it; it never sends or waits for the client), `websocket-bridge-sender` (`_send_queued_frames`, the only thread that sends on or
+  closes the WebSocket, since either can wait for the closing handshake) and
+  `websocket-bridge-writer` (`QueuedWriteSocket`), plus the two threads `websockets` runs.
+  Bridge-wide, `websocket-bridge` (the accept loop), `websocket-bridge-dispatcher`
+  (`_dispatch_waiting_calls`: hands on waiting short calls and ends those whose deadline
+  passed; started in `start()`, stopped in `close()` after the connections have ended, since
+  until then their waiting calls may still be handed on) and `websocket-bridge-stream_N`
+  (`stream_threads`, as many as
+  `max_long_running_calls`, so at most 6): a stream keeps its long-running place until its
+  thread is done, so there are never more streams than threads. **No thread per unary
+  call**: gRPC calls `_unary_call_done` from its done-callback, in a channel thread all calls
+  share, so it must not wait. `test_a_connection_has_four_bridge_threads_however_many_calls_it_makes`.
+- **Sending**: everything to send goes through `_frames_to_send`. Unary answers, refusals and
+  the close (`_QueuedClose`) are queued without waiting. A stream's frame waits in
+  `_queue_stream_frame` until the connection's queue is empty and no more than
+  `send_buffer_bytes` (`SEND_BUFFER_BYTES`, 1 MiB) waits in the writer; gRPC flow control
+  then holds the stream's server side back. The wait also ends when the gRPC call ends with
+  a status other than OK (a `cancel`, the deadline, the end of the connection):
+  `_stream_call_done`, the call's done-callback, sets `_BridgedCall.ended_with_an_error` and
+  wakes both waits (`wait_for_room`'s `stop_waiting`, `wake_room_waiters`). The frame is
+  dropped and the stream ends with the call's status, so a client that reads too slowly to
+  keep up cannot keep a stream's id, thread and long-running place after its call is over.
+  The streams of a connection take turns: one stream frame at a time is in transit
+  (`_stream_frame_in_transit`), from the room check until the sender has handed it to the
+  writer (or it is dropped), and the next stream frame waits for that under `_state`.
+  Without it, several streams that found the queue empty passed the same room check, and
+  their large frames together went over `max_unsent_bytes` and ended a client that was
+  reading (`TestStreamFramesTakeTurns`).
+  An OK end does not stop the wait: gRPC reports it only once every message has been read
+  from the call, and those are all forwarded.
+  `test_stream_waiting_for_a_client_that_is_behind_ends_at_a_cancel`,
+  `..._ends_at_its_deadline`. `_finish_call` acts only for the call that is in
+  `_calls_by_id` under its id, so a call is finished once: `ThreadPoolExecutor.submit()`
+  queues the work before it starts a thread, and when that thread does not start, the
+  work stays queued and a later thread runs it; `_forward_stream` then returns at once
+  (`test_stream_whose_thread_did_not_start_is_not_forwarded_by_a_later_thread`).
+  `max_unsent_bytes` = `send_buffer_bytes +
+  max_message_bytes + UNWAITED_WRITE_BUFFER_BYTES` (1 MiB), about 13 MiB, is the writer's
+  `max_pending_bytes`: more waiting ends the connection ("left more than N bytes waiting to
+  be read"). `_end_if_too_much_is_queued` applies the same bound while the sender is held in
+  a closing handshake.
+- **Writes are queued (`QueuedWriteSocket`) so a client that does not read cannot stop the
+  bridge reading it.** `websockets` (15, 16 and 17) holds the connection's protocol lock
+  across `socket.sendall`, and the thread that processes received bytes needs the same lock.
+  `connection_with_queued_writes` builds the `ServerConnection` on a `QueuedWriteSocket`,
+  whose `sendall` only queues. One write path for every platform and for TLS: the real socket
+  is non-blocking, the writer `send`s at most `_WRITE_CHUNK_BYTES` (16 KiB, one TLS record)
+  and waits with poll (`_WRITER_POLL_SECONDS` 0.25) but tries a send every round, since a
+  socket can take bytes before it is reported writable (Linux reports it at a third free).
+  `SO_SNDLOWAT` is set to 1 where the system allows it (BSD, macOS; Linux refuses it).
+  `recv` and `settimeout` are emulated on the non-blocking socket, so `websockets` sees a
+  blocking socket with its timeout; a read waits at most `_READER_POLL_SECONDS` (1.0) at a
+  time, because closing a descriptor does not wake a thread polling it. `_socket_use` is held
+  for each single `recv` and `send`: a non-blocking TLS socket cannot be read and written at
+  the same moment (measured: reads end with "EOF occurred in violation of protocol").
+  `ENOBUFS`/`ENOMEM` (macOS on a busy loopback) are retried; after a peer-gone error later
+  sends are dropped without an error, so `websockets` goes on reading what the peer sent
+  before it left. A queued `SHUT_WR` keeps the half-close behind the close frame. `close()`
+  joins the writer before closing the descriptor. This relies on `websockets` using the
+  socket only through `recv`, `sendall`, `settimeout`, `shutdown`, `close` and its
+  descriptor (true for 15.0.1, 16.1.1 and 17.4); `_handle_connection` refuses a connection
+  not built on the wrapper. `TestQueuedWriteSocket`, `TestClientOverTls`.
+- **Write tickets** (`WriteTicket`, `QueuedWriteSocket.ticketed_writes`, `withdraw`): for
+  taking a frame back after it was handed to `websockets` but before any byte of it left.
+  What a thread `sendall`s inside `ticketed_writes(ticket)` is queued under the ticket;
+  `withdraw(ticket)` removes all of it or nothing, and returns False once the writer has
+  taken the first entry (`transmission_begun`, set in the lock hold that takes it, because a
+  TLS send that took nothing must be repeated with the same bytes) or if nothing was queued
+  under it. A ticket's `expires_at`: the writer drops a frame it has not begun once the
+  ticket has expired, as `withdraw` would. Relies on `websockets` calling `sendall` in the
+  thread that called `send` (true of 15.0.1, 16.1.1 and 17.4). Used by the Python client
+  for its `start` frames (expiry = the call's send deadline); the bridge does not use
+  tickets. `wait_for_room(limit, timeout_seconds, stop_waiting=None)` waits until no more
+  than `limit` bytes wait, for at most `timeout_seconds` (None: no limit), and returns
+  False on a stopped writer, a timeout, or once `stop_waiting()` (asked under the writer's
+  lock before each wait; whoever makes it true calls `wake_room_waiters()`) is true
+  (`is_stopped` tells the first apart).
+- **Slow and stalled clients**: a client that takes no byte for `write_stall_timeout_seconds`
+  (`WRITE_STALL_TIMEOUT_SECONDS`, 30.0) while bytes wait is disconnected: `on_stall`
+  (`_end_after_write_stall`) logs "took no data for 30.0 s" and ends the connection, and the
+  socket is shut down. Slow is not stalled (`test_client_that_reads_slowly_is_not_disconnected`).
+  The time is long because TCP shows a reader's progress only when the receiver announces
+  room again, which it does only once a good part of its buffer is free. Measured on
+  loopback over four minutes: steady readers at 8 kB/s and 30 kB/s kept their connection on
+  Linux and macOS (a 30 kB/s reader showed no progress for up to 8 s at a time); 2 kB/s kept
+  it on macOS and lost it after 30 s on Linux; 500 B/s lost it on both. Loopback segments
+  are 16 to 64 kB, the hard case; real Ethernet and Wi-Fi were not measured. Keepalive pings
+  (`websockets` defaults, 20 s interval, 20 s timeout) wait behind pending data, so a client
+  more than about 20 s behind is probably closed with 1011 (reasoned, not measured). A stop
+  is forwarded at once whatever the backlog
+  (`test_stop_is_forwarded_while_the_client_does_not_read`), but its answer can queue behind
+  it.
+- **`close()`** is bounded and idempotent (`_close_lock`: a second caller returns when the
+  first is done), and must not run on a connection's own thread. Order: set `_closing` (a
+  connection finishing its handshake afterwards is closed with 1001), wake and join the accept
+  thread, close the listening socket, the wake pair and the descriptors `websockets` opened
+  for its unused `serve_forever`/`shutdown` (a pipe in 16, a socket pair in 17); shut down the
+  sockets of threads still in the handshake; `end_and_close(1001)` every connection (streams
+  cancelled at once, frees the gRPC server's workers; the sender sends the close), wait up to
+  `CONNECTION_CLOSE_TIMEOUT_SECONDS` (2.0, also the `websockets` `close_timeout`) + 1 s for
+  each to stop reading and shut down the socket of any that has not; then wait for each
+  connection to finish, which includes the grace time for its unary calls (up to
+  `peer_end_unary_grace_seconds` + `HANDLER_JOIN_TIMEOUT_SECONDS`), join the handler threads
+  (`HANDLER_JOIN_TIMEOUT_SECONDS`, 5.0; an error is logged for one that does not end), stop
+  and join the dispatcher (after the connections, since until each has ended its waiting
+  calls may still be handed on), close the channel and shut the stream pool down. So
+  close() waits up to 5 s for unary calls already handed on
+  (`test_close_waits_for_a_command_that_was_handed_on`). `_close_finished` is set only once
+  every step has run, and every step can run again, so a close() that was interrupted (a
+  `KeyboardInterrupt` while it ends the connections) is taken up again by the next one. The
+  dispatcher is told to stop in a `finally`, whatever was interrupted, and the descriptors
+  are closed then only if the accept loop has ended (a later close() has to be able to wake
+  it) (`test_close_interrupted_while_ending_connections_is_finished_by_the_next_close`).
+  "Ended" is the loop's own `accepting_ended` event, set on its way out, never
+  `is_alive()`: on CPython 3.12 a `join()` that is interrupted can leave `is_alive()` false
+  while the thread still runs; close() waits for the event as well as joining
+  (`test_close_interrupted_while_the_accepting_thread_still_runs_keeps_its_sockets`).
+  `_close_listening_descriptors` clears each socket's field only after closing it, so an
+  interrupted call is finished by the next; `_close_unused_library_descriptors` forgets a
+  plain descriptor number before closing it (closing a number twice can close a file that
+  got the number since), a socket object after
+  (`test_close_interrupted_while_closing_the_descriptors_closes_every_one`).
+- **Shutdown time**: normally up to about 5 s for the bridge (the grace time counts from
+  `end_and_close`, so the closing handshakes run inside it) plus the server's own
+  `SHUTDOWN_GRACE_PERIOD` (5). What the code bounds: 3 s for the closing handshakes
+  (`CONNECTION_CLOSE_TIMEOUT_SECONDS` + 1), then `peer_end_unary_grace_seconds` +
+  `HANDLER_JOIN_TIMEOUT_SECONDS` (10 s) for the connections to finish, then
+  `HANDLER_JOIN_TIMEOUT_SECONDS` (5 s) for the handler threads; after `server.stop`,
+  `SHUTDOWN_WAIT_TIMEOUT` (15 s). The dispatcher join, `channel.close()` and
+  `stream_threads.shutdown(wait=True)` have no timeout (they end once the connections are
+  gone and the channel is closed), so there is no stated total bound.
+- **Sizes**: `max_size` and the loopback channel's send and receive limits are
+  `MAX_RECEIVE_MESSAGE_BYTES` + `WEBSOCKET_ENVELOPE_BYTES` (1024), passed in by `server.py`.
+  `WEBSOCKET_ENVELOPE_BYTES` is defined in both `server.py` and `websocket_bridge.py`, because
+  `server.py` must import without `websockets`. `DEFAULT_MAX_MESSAGE_BYTES` in the bridge is
+  the same sum written out. `test_bridge_sizes_agree_with_the_server`
+  (`tests/test_server_options.py`) pins both. Change them together.
+- **Origins: no list means no check (by decision).** The UI page is hosted elsewhere, so
+  there is no single origin to default to. The bridge logs a warning at `start()` when it
+  runs without a list. With `--websocket-origin` (`action="append"`, one origin per option),
+  `websockets` compares each value with the `Origin` header as an exact string, and `None`
+  is added to the list so a request with no `Origin` header (a non-browser client) is
+  accepted. An empty list means no check. Because of the open default, `websocket.md`,
+  `server.md` and the README state that any page in a browser that can reach the port can
+  command the machine, and that binding to `127.0.0.1` does not stop a browser on the same
+  machine. Keep those statements while the default stands.
+- **Disconnecting does not stop motion.** A connection that ends has its streams cancelled,
+  its received commands handed on (normally carried out; one still waiting for the server's
+  command turn when the grace time ends is cancelled, and the server then refuses it unsent
+  unless it only stops something) and its other received unary calls carried out if the
+  bridge gets to them within the grace time (above); a jog or a running program carries on.
+  No automatic stop on disconnect (see "No mode or teleop switching" for the reasoning). The
+  docs tell UIs to send their own stop.
+- **Listening address** (`_listen_address`): `::` or `[::]` listens on IPv6 with dual stack
+  where available (as gRPC does), a bracketed or colon-containing host is IPv6, anything
+  else is passed through.
+- **Server wiring** (`server.py`): `--websocket-port` (unset = no bridge, 0 = a free port,
+  logged), `--websocket-host` (default: the value of `--host`), `--websocket-origin`
+  (repeatable). `serve()` has the matching keyword arguments `websocket_port`,
+  `websocket_host`, `websocket_origins`.
+  - `validate_websocket_options(port, websocket_port, websocket_host, websocket_origins)` runs
+    first in both `main()` (a `ValueError` becomes `parser.error`, exit status 2) and
+    `serve()` (raises before anything starts, so no servicer thread exists yet). It refuses a
+    port outside 0-65535 (or not an int, or a bool), `--websocket-host` or
+    `--websocket-origin` without `--websocket-port` (they would do nothing), a WebSocket port
+    equal to `--port` unless both are 0, and an origin `_websocket_origin_problem` says can
+    match no browser: not lower-case `scheme://host[:port]`, white space, a path, trailing
+    slash, query or fragment, user info, the scheme's default port, or no host (so `null`
+    and `*` are refused), and any origin not written the way a browser serializes it
+    (the URL standard's host parser, `_canonical_origin_host`): an empty port (trailing
+    colon), a port with leading zeros, a non-ASCII host (special schemes: the punycode form
+    is suggested, from Python's IDNA 2003 codec, except for the four characters where that
+    differs from the UTS #46 processing browsers use, `_IDNA_DEVIATION_CHARACTERS`), a
+    percent-encoded host, an IPv6 address not in the URL standard's compressed form
+    (`_url_standard_ipv6_text`; not Python's `compressed`, which keeps an embedded IPv4
+    dotted), and, for special schemes only, a host that "ends in a number" but is not four
+    decimal numbers (`127.1`, `0x7f.0.0.1`, leading-zero octal parts) or is no valid IPv4
+    at all, and a host with a character the URL standard forbids in a host
+    (`_FORBIDDEN_HOST_CHARACTERS`; for special schemes `_FORBIDDEN_DOMAIN_CHARACTERS`, and a
+    backslash, which they read as `/`). Default ports are refused for http, https, ws, wss
+    and ftp. Where there is one right form the message says `write <origin>`. The cases
+    were checked against Node's `new URL(...).origin`; matching at the handshake stays an
+    exact string compare. Messages name the flag. A missing `websockets`
+    (`_load_websocket_bridge_class`, `RuntimeError` naming the extra, also before anything
+    starts) and a port that cannot be bound exit 1.
+  - `create_server` sets `server.bound_port` (the result of `add_insecure_port`), and
+    `serve()` forwards to it when `port` is 0, so `--port 0` works with a WebSocket port.
+  - `websocket_grpc_target(host, port)` lives in `websocket_bridge.py` (imported lazily by
+    `serve()`, and used by the mock): a `--host` in `ALL_INTERFACES_HOSTS` (`""`, `0.0.0.0`,
+    `::`, `[::]`) means `127.0.0.1:<port>`, an unbracketed IPv6 address is bracketed,
+    anything else is `<host>:<port>`.
+  - **Order in `serve()`**: the bridge is built and started after `server.start()`, inside
+    the same `try` as the main loop, so a bridge that fails to start is closed and the server
+    stopped by the same `finally`
+    (`test_bridge_that_fails_to_start_is_closed_and_the_server_stopped`). In that `finally`
+    the bridge is closed **first**: it cancels the streams it forwarded and waits (up to 5 s)
+    for the unary calls it had handed on, so `server.stop` finds none of its calls left to
+    wait out its grace period for. A failure of `websocket_bridge.close()` (an interrupt
+    included) is kept and not raised until the server has stopped: main's stop sequence runs
+    unchanged, `server.stop(grace=SHUTDOWN_GRACE_PERIOD)` (which `create_server`'s wrapper
+    turns into health `NOT_SERVING` and `servicer.close()`, see "Starting without LinuxCNC")
+    and the wait bounded by `SHUTDOWN_WAIT_TIMEOUT`; then the kept bridge failure is raised;
+    the signal handlers are put back in the outer `finally` after all of that. **On the
+    unrecoverable path** (the loop ended because `on_unrecoverable` reported) a bridge
+    `Exception` is logged with `logger.exception` ("Closing the WebSocket bridge failed") and
+    not kept, so `serve()` raises `UnrecoverableConnectionError`, which a supervisor needs
+    to see; an interrupt (`KeyboardInterrupt`, a `BaseException` that is not an `Exception`)
+    is still raised there
+    (`test_unrecoverable_connection_wins_over_a_bridge_that_fails_to_close`). The signal handler still only records the signal
+    (`test_signal_handler_still_only_records_the_signal`); the bridge is closed in the main
+    thread, never in the handler. `test_bridge_starts_after_the_server_and_closes_before_it_stops`,
+    `test_server_still_stops_when_closing_the_bridge_fails`.
+- **`WebSocketBridge` keyword arguments**: `allowed_origins` (None or empty: no check),
+  `max_message_bytes` (default `DEFAULT_MAX_MESSAGE_BYTES`), and `max_long_running_calls`,
+  `max_short_calls`, `max_connections`, `write_stall_timeout_seconds`,
+  `peer_end_unary_grace_seconds`, `open_timeout_seconds`, `send_buffer_bytes`, for each of
+  which `None` means the module constant, read when the bridge is built (which is what tests
+  monkeypatch). `bound_port` is the port after `start()`.
+- **Optional extra**: `websocket` (`websockets>=15.0`), also in `dev`. 15.0 is the first
+  release whose threaded server has keepalive pings (`ping_interval=20`, the default, is
+  used). `uv.lock` resolves 16.1.1 for Python 3.10 and 17.4 for 3.11 and later (17 needs
+  3.11). `make install` runs `uv sync --no-dev`, so on a LinuxCNC machine the extra needs
+  `uv sync --no-dev --extra websocket`. Tested platforms: the whole Python suite ran on macOS
+  and in Linux containers with Python 3.12 and websockets 17.4 and with Python 3.10 and
+  16.1.1, and on macOS also with 15.0.1.
+- **`uv.lock`** is main's lock with only the `websockets` entries added, plus the
+  `resolution-markers` the two versions need and the extra's metadata. No other package
+  moved and the lock stays at `revision = 2`. Plain `uv lock` adds the same entries but also
+  rewrites `revision` (to 3 with uv 0.11.21, to 5 with 0.13.10, the version CI pins), so the
+  file was edited to the result above. `uv lock --check` passes.

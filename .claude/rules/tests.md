@@ -1,0 +1,50 @@
+---
+paths:
+  - "tests/**"
+---
+
+**Tests and servicer threads**: every `LinuxCNCServiceServicer` whose error-channel mode is
+not `off` starts the `linuxcnc-error-reader` thread in its constructor. The
+`linuxcnc-instance-watch` thread is started only by `create_server` (or a test calling
+`start_watching_linuxcnc_instance`), and `close()` joins it. Tests must stop it
+(`service.close()`), or the thread-counting tests in `tests/test_connection.py` fail when
+they run later in the same session. The fixtures in `test_machine_config.py`,
+`test_file_read_resolve.py`, `test_error_broker.py` and `test_connection.py` close what they
+build; `test_linuxcnc_service.py`, which constructs servicers inline, has an autouse fixture
+that records every `ErrorBroker.start` and stops those brokers after the test. A test that
+patches `threading.Thread.start` to silence the gone reporter must use
+`without_the_gone_reporter` (test_command_helper.py), which silences only that thread.
+
+**Tests for a stopped task holding a buffer** (`tests/test_status_stall.py`): `LinuxCNCModel`
+models the measured binding behaviour (a read with the semaphore held sleeps the fake timeout,
+returns with the old data and leaves the object invalid; a new object holds zeros until a read
+succeeds; the error channel returns the -1 tuple), so every rule has a test: the timed-out read
+not served, two polls before trust, zeros never served, no reconnect and nothing reset, waits
+keeping their command, the stream skipping, the rate limit and the semaphore gate, the gone
+detection untouched, the fake error dropped, the fallback and the child processes' file. The
+service module's timings are patched small there (`FAKE_*`); `test_the_documented_values`
+pins the real ones. The e2e side is described under "A task stopped while it holds a
+buffer".
+
+**Mock server ports**: `tests/mock_server.py` binds with `grpc.so_reuseport` 0 and prints the
+port it bound (`READY:<port>`); `test_integration.py`'s `MockServerFixture` asks for port 0
+and reads it. With fixed ports and gRPC's default `SO_REUSEPORT`, two test runs at once
+shared a port silently, and a test reached the other run's mock while it was stopping
+(measured: `CANCELLED` in 1 of 10 parallel full runs,
+`test_a_refused_name_is_refused_before_the_connection_is_looked_at`). The Go
+(`client_test.go`), Node (`client.test.ts`) and Rust (`integration_test.rs`) client tests
+start the mock with `--port 0` too and dial the port from its `READY:<port>` line; a mock
+that ends without that line is a failure in each (Rust used to treat it as success and dial
+a fixed port). The mock mirrors the server's stop rules for indexes (a stop is checked
+against LinuxCNC's fixed arrays) and answers a refused stop `STOP_NOT_WRITTEN`.
+
+**Tests and helper processes**: an autouse fixture in `tests/conftest.py` (`helper_stand_in`)
+puts `tests/helper_stand_in/` first on `PYTHONPATH` for every test, so any helper a test starts
+imports the stand-in `linuxcnc` module, never a real one. The stand-in is steered through
+files in a temporary directory (`behaviour.json`: `block`, `write_fails`,
+`raise_linuxcnc_error`, `raise_value_error`, `print_to_stdout`, `no_serial`) and logs every
+call, and the `nmlfile` every `stat` and `command` was created with (`nml_files.log`, so tests
+can see that the helper and the probe use the private NML file); `block` waits on a FIFO, which is how tests order threads and processes without sleeps.
+`make_channel`/`make_service` in `test_command_helper.py` close what they start. Requests are
+JSON, so the `service_module` fixture there gives every `linuxcnc` constant a handler passes
+on a real int (the shared mock module has MagicMocks for most of them).

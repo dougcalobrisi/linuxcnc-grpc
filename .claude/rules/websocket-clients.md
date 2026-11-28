@@ -1,0 +1,244 @@
+---
+paths:
+  - "src/linuxcnc_grpc/websocket_*.py"
+  - "proto/websocket.proto"
+  - "tests/test_websocket_*.py"
+  - "tests/test_e2e.py"
+  - ".github/workflows/e2e.yml"
+  - "tests/mock_server.py"
+  - "docs/content/websocket.md"
+  - "docs/content/e2e-testing.md"
+  - "packages/node/src/browser/**"
+  - "packages/node/src/__tests__/**"
+  - "examples/**/websocket_status*"
+---
+
+- **Python client** (`websocket_client.py`): `WebSocketClient(url, origin=None,
+  open_timeout=10, max_message_bytes=DEFAULT_MAX_MESSAGE_BYTES,
+  max_buffered_stream_messages=None, proxy=True)` over `websockets.sync.client` (passes
+  `legacy=True` where the library knows it), a context manager. `wss://` works: the
+  `QueuedWriteSocket` then wraps a TLS socket, and the certificate is checked against the
+  default trust store (`TestClientOverTls` trusts a self-signed one through `SSL_CERT_FILE`).
+  It writes through the same `QueuedWriteSocket` (thread `websocket-client-writer`, same
+  stall timeout and limits), so a server that is slow to read never keeps it from reading;
+  a stall gives `UNAVAILABLE` "the server took no data for 30.0 s". Threads:
+  `websocket-client-reader` routes frames by `call_id` and never waits for a consumer;
+  `websocket-client-sender` sends the `start` frames in order, each once
+  `wait_for_room(SEND_BUFFER_BYTES, time left)` allows (no more than 1 MiB waiting in the
+  writer), waiting at most the time left on that call's timeout (without a timeout, until
+  there is room or the writer stops), so one call cannot hold up the next beyond its own
+  deadline; `websocket-client-canceller` sends the cancels
+  of dropped and overflowed streams, of interrupted calls and of calls given up at their
+  local deadline, because a finalizer may run on any thread, the reader must not wait, and
+  a caller must not wait either (a send can wait for a closing handshake the server holds
+  open); `websocket-client-closer` runs the closing handshake. **The reader, sender and
+  canceller deal with each item in a function of their own** (`_read_next_frame`,
+  `_send_next_queued_start`, `_send_next_queued_cancel`, each doing its own `get()`/`recv()`),
+  so an idle thread holds no reference to the last call, its encoded frame or its unread
+  messages while it waits for the next (`test_dropped_stream_is_freed_once_its_end_arrives`).
+  - Opening raises `websockets` exceptions or `OSError`, not `WebSocketRpcError`.
+  - **A failed constructor leaves nothing behind.** Everything after the connection is built
+    runs in one `try`; on any `BaseException` `_roll_back_construction` sets
+    `_construction_failed`, puts `None` on both queues (made before the connection), closes
+    every connection built (`_close_connection_being_built`), then joins each client thread
+    that may have been launched, and stops the cancel queue. A connection is known from the
+    start of its construction: the factory builds `_client_connection_recorded_in(list)`, a
+    `ClientConnection` subclass that adds itself to the list before `super().__init__()`
+    starts its receiving thread and sets `recv_events_has_begun` when that thread runs, so an
+    interrupt right after the factory returned (or inside it) still finds it
+    (`test_interrupt_right_after_the_connection_was_built_closes_it`). Each client thread is
+    recorded in a `_WorkerStart` before its `start()`: an `Exception` from `start()` means not
+    launched; an interrupt inside it means "may have been launched", so the rollback waits up
+    to `WORKER_LAUNCH_WAIT_SECONDS` (1.0) for the thread's own `has_begun_to_run` event (set
+    first thing in `_run_worker`) and joins it only then (the receiving thread likewise).
+    **Known bound, not resolved:** nothing tells "interrupted before launch" from "launched
+    but not yet running", so a thread that runs only after that wait is left behind when the
+    constructor raises; it returns at once when it runs (`_construction_failed`), having
+    touched nothing (`test_thread_that_runs_only_after_the_wait_does_no_work`; the window
+    within the wait: `test_interrupt_after_launch_waits_for_a_thread_that_has_not_run_yet`,
+    both with a gated worker). Not `thread.ident` or `is_alive()`, which do not tell an
+    interrupted start apart. It cannot use `close()`, which starts a thread of its own.
+    `TestFailedConstruction`, `TestInterruptedOpen`. The window inside the bridge's factory,
+    between `QueuedWriteSocket` construction and its `try`, is the bridge module's.
+  - **The cancel queue (`_CancelQueue`) keeps nothing once the canceller has ended.** The
+    canceller calls `stop()` when it ends (so does the rollback): it sets a flag, then empties
+    the queue; `put()` puts, then checks the flag and empties the queue if it is set, so a
+    call given up after the shutdown sentinel was taken is not kept alive by the queue. No
+    lock, since the stream finalizer puts too (`TestCancelAfterTheCancellerEnded`).
+  - `close()` returns within about `CLOSE_TIMEOUT_SECONDS` (5.0): the closing handshake runs
+    in `websocket-client-closer` with `CLOSE_HANDSHAKE_TIMEOUT_SECONDS` (2.0), and the socket
+    is shut down if it has not returned by then (`TestCloseFallback`).
+  - `WebSocketRpcError(code, details, reason="")` with a `grpc.StatusCode`; `reason` is
+    `CallEnd.reason`, and errors the client makes itself have `""`. The final status of a
+    call is a 3-tuple `(code, details, reason)` (`_PendingCall.finish`). Not a
+    `grpc.RpcError` (no `code()`/`details()` methods; the docs say so), picklable through
+    `__reduce__` (all three). A closed
+    connection gives `UNAVAILABLE` with details from `_describe_close` (who closed it, the
+    code and reason, or the cause of a lost connection), or the write stall.
+  - `timeout_to_milliseconds`: `None` and infinity mean no deadline, NaN and negative raise
+    `ValueError`, a non-number (a bool included) `TypeError`, otherwise rounded up to whole
+    ms and clamped at `MAX_TIMEOUT_MILLISECONDS` (2^32 - 1, 49.7 days); the local deadlines
+    are computed from the number sent, so a huge timeout never makes a wait no thread can
+    do (`TestLargeTimeout`). With a timeout the call is given up locally
+    `LOCAL_DEADLINE_MARGIN_SECONDS` (1.0) after it (`DEADLINE_EXCEEDED`, and the call is
+    handed to the canceller, as `_abandon_call` does; `_give_up_locally` sends nothing in the
+    caller's thread, `TestLocalDeadlineDuringAClosingHandshake`), so the server's own
+    `DEADLINE_EXCEEDED` normally arrives first. The id stays taken
+    until the server's `end`. `wait_for_headers` ends at the same local deadline and gives
+    up the call the same way (`TestWaitForHeadersDeadline`).
+  - **The timeout bounds the send.** `_start_call` queues the start for the sender and waits
+    (`_wait_until_start_sent`) only until the send deadline (the call's start time plus the
+    timeout sent). A start not handed over by then is withdrawn (`_withdraw_start`: its id is
+    freed, the encoded frame dropped, the sender skips it) and the call raises
+    `DEADLINE_EXCEEDED` "... Nothing was sent" from `call_unary` or `call_stream`.
+    `timeout=0` always ends there (`test_zero_timeout_fails_with_nothing_sent`). A start
+    handed over but still in the writer's queue when the timeout passes is taken back too:
+    its `WriteTicket` expires at the send deadline, so the writer drops it, and
+    `_deadline_reached` withdraws it (`_take_back_unsent_start`); the call ends
+    `DEADLINE_EXCEEDED` "... Nothing was sent" and its id is freed. One whose transmission
+    began is sent whole, and the server's own deadline answers it.
+    `TestTimeoutBoundsTheSend`.
+  - **Interrupts** (`_give_up_on_start`, `_hand_over_start`): a start not yet handed over is
+    withdrawn and nothing is sent. One handed over is cancelled through `_send_cancel`,
+    which first tries `_take_back_unsent_start`: if the writer has not begun on it, it is
+    removed from the queue, nothing was sent and the id is freed. Otherwise it may have
+    reached the server, so the call ends `CANCELLED` locally, keeps its id until its `end`
+    or the end of the connection, and gets a cancel frame (by the sender right after the
+    hand-over, `cancel_after_start`, or by the canceller). An interrupt inside
+    `websockets`' `send` may leave the frame with `websockets`, which sends it with the next
+    frame; `withdraw` cannot tell that from "never sent" (nothing was queued under the
+    ticket), so that call keeps its id until the connection ends unless its `end` arrives.
+    A cancel never goes out before its start.
+    While a cancel frame is being handed over its id is not given to a new call
+    (`_call_ids_with_cancel_on_its_way`), so a cancel cannot reach a newer call with the same
+    id. `TestInterruptedSend`, `TestCancelReachesOnlyItsOwnCall`.
+  - A request whose `ClientFrame` exceeds `max_message_bytes` fails locally with
+    `RESOURCE_EXHAUSTED` and nothing is sent (the bridge would close the connection, 1009).
+  - Streams buffer at most `DEFAULT_MAX_BUFFERED_STREAM_MESSAGES` (1024; client
+    `max_buffered_stream_messages`, per call `max_buffered_messages`); one more ends the call
+    locally with `RESOURCE_EXHAUSTED` after the kept messages and cancels it. A
+    `WebSocketStream` that is garbage-collected before it ended cancels itself
+    (`weakref.finalize`, `atexit = False`). Its finalizer, `_abandon_call` and a start given
+    up after it was handed over (`_give_up_on_start`, `_hand_over_start`: no stream object
+    exists then, `test_stream_interrupted_as_its_start_returns_lets_go_of_its_messages`) also let go
+    of the kept messages at once (`let_go_of_unread_messages`: sets `reader_gone`, takes no
+    lock; `deliver_message` checks `reader_gone` after appending, so a message added at the
+    same moment is dropped too), also for a stream that had already ended (an overflowed
+    one). An overflowed stream that is still being read keeps its backlog: overflow sets
+    `abandoned`, not `reader_gone`. `TestDroppedStreamMemory`.
+  - **A unary call must end OK with exactly one message**, as in the browser client.
+    `_PendingCall(is_unary=True)` counts every message in `response_message_count` as it
+    arrives, keeps the first and drops the rest, and never overflows; `call_unary` raises
+    `INTERNAL` "A unary call ended with N response messages instead of one" for any count
+    but one. A non-OK status wins over the count. `TestUnaryResponseCount` (messages
+    buffered before the caller reads, and read one at a time).
+  - `wait_for_headers(timeout)` returns `True` on
+    headers, `False` on timeout or a normal end without headers, and raises the call's error
+    if it failed before any headers.
+  - `proxy=True` lets `websockets` follow the environment's proxy settings, except that a
+    loopback URL (`localhost`, 127/8, `::1`; `_is_loopback_url`) connects directly, as a
+    browser does; `None` never uses a proxy.
+  - `call_unary`, `call_stream`; `LinuxCNCWebSocketStub`, `HalWebSocketStub` and
+    `HealthWebSocketStub` are built from the service descriptors. Call ids count from 1 and
+    wrap at `MAX_CALL_ID` (2^32 - 1), skipping ids in flight.
+- **Browser client** (`packages/node/src/browser/client.ts`, exported through
+  `browser/index.ts` with the browser `linuxcnc.ts` and `hal.ts`, but not the frame types of
+  `websocket.ts`): `LinuxCNCWebSocketClient(url, { WebSocket?, maxBufferedStreamMessages? })`,
+  global `WebSocket` by default, `binaryType = 'arraybuffer'` (a Blob is read asynchronously
+  and could reorder frames). RPCs grouped as `client.linuxcnc.*` (12, `getServerInfo`
+  included) and `client.hal.*` (9), lower camel case, written out by hand in the constructor
+  and the two `*WebSocketMethods` interfaces: a new RPC needs a line in each and a test in
+  `websocket.test.ts`. Requests as `DeepPartial` objects, options `{ timeoutMs, signal,
+  maxBufferedMessages }` (`timeoutMs` a whole number 0..2^32-1, otherwise `RangeError`; only
+  the server enforces it, the client has no timer). Unary calls return a `Promise`. Streams
+  are `ServerStream` (async iterable, `cancel()`, `accepted`, and leaving the loop cancels).
+  `callUnary`/`callStream` take a method name and bytes (for the health service).
+  `opened()`, `close()` (code 1000), `isClosed`, `GrpcStatusCode`, `WebSocketRpcError`
+  (`code` number, `details`, `reason`: `CallEnd.reason`, `''` by default and for errors the
+  client makes itself). A call stays in `activeCalls`, and so keeps its id, until the
+  server's `end` or the connection closes, whatever the caller did (abort, cancel, leaving
+  the loop, buffer overflow, a message it could not decode); only a start still held for the
+  open is dropped and frees its id at once. Start frames of calls made while the socket
+  connects are held by call id and sent on open. Unread stream messages are bounded:
+  `DEFAULT_MAX_BUFFERED_STREAM_MESSAGES` (1024), the client option `maxBufferedStreamMessages`
+  or the call option `maxBufferedMessages`. One more cancels the call and fails the stream
+  with `RESOURCE_EXHAUSTED` after the kept messages. No reconnect: after a close every call
+  fails with `UNAVAILABLE`. A frame it cannot read closes the socket with 4000.
+  A `send()` that throws (the flush at open, a start, a cancel) ends the connection
+  (`sendFrame` returns the error, `failSend` calls `shutDown`): nothing more is sent, the
+  socket is closed with 4001, `opened()` and every call fail `UNAVAILABLE` (the detail uses
+  `describeThrownValue`, which never throws, even for a thrown `Object.create(null)`). The
+  call whose start failed fails with the others inside `startCall`, before the method
+  returns, so a cancel or abort right after cannot turn it into `CANCELLED`; `runUnary`
+  registers no abort listener for a call already settled there, and no method throws. The
+  call whose cancel failed is taken out of `activeCalls` first and not told (its caller
+  reports `CANCELLED` or `RESOURCE_EXHAUSTED`).
+  `ServerFrame`s are read by `decodeServerFrame` in `client.ts`, not the generated
+  `ServerFrame.decode`: the last `kind` member on the wire wins and repeated `end` members
+  merge field by field, as in Python; the generated decoder keeps every member and replaces
+  an embedded message. It uses its own `StrictWireReader`, not bufbuild's `BinaryReader`
+  (which truncates a length above 32 bits, skips a group without checking its closing field
+  number, and lets generated code stop silently at a stray end-group tag). It refuses
+  what protobuf parsers refuse: truncated or overlong varints, a tag above 32 bits, field 0,
+  wire types 6 and 7, an end-group tag outside its group or for another field, a length
+  beyond the data, invalid UTF-8 in `status_message` or `reason`. Each embedded `end`/`headers`
+  occurrence is parsed on its own before it is merged. A refused frame takes the
+  unreadable-frame path (close 4000). `oneof=unions` was not used: it would change the
+  frame types and still not merge. Tests:
+  `src/__tests__/websocket-send-and-decode.test.ts` (hand-built bytes, checked against
+  Python's `WhichOneof`).
+  `package.json` `exports` has `./browser`, and the `.` entry is unchanged. No released
+  version has `./browser` yet.
+- **Browser codegen** (`packages/node/src/browser/`): see "Generating Protos".
+- **Mock server** (`tests/mock_server.py --websocket-port PORT`): starts the same bridge in
+  front of the mock and prints `WEBSOCKET_READY:<port>` after `READY:<port>`, so the Python
+  and Node tests share one fixture. Both lines carry the port actually bound, so `--port 0
+  --websocket-port 0` works; the bridge's target is `websocket_grpc_target(--host, bound
+  port)`, and its limits are `MOCK_WEBSOCKET_LONG_RUNNING_CALLS` and
+  `MOCK_WEBSOCKET_SHORT_CALLS` (6 and 3, derived as in the server).
+  `packages/node/src/__tests__/websocket.test.ts` starts it with `--host 127.0.0.1 --port 0
+  --websocket-port 0`. Its signal handler only appends to a list and the main thread polls
+  it every `SHUTDOWN_POLL_INTERVAL` (0.05 s), then closes the bridge and calls
+  `server.stop(grace=5).wait()` in a `finally`, as `serve()` does. Stopping the server inside
+  the handler can deadlock (see "`serve()`'s signal handler only appends to a list").
+- **e2e**: `TestE2EWebSocketBridge` in `tests/test_e2e.py` (six tests, listed in
+  `docs/content/e2e-testing.md`) runs against the real server started by `e2e.yml` with
+  `--websocket-port "$E2E_WEBSOCKET_PORT"` (8080); the tests read `E2E_WEBSOCKET_URL`, kept in
+  step with the port in the workflow's `env`. Its `websocket_client` fixture depends on the
+  gRPC stub, so without a server the tests skip like the rest, and with the server up but no
+  bridge they fail rather than skip.
+  - **Same LinuxCNC, checked before anything changes**: the session-scoped autouse
+    fixture `e2e_addresses_are_paired` fails the whole run (every test, before any
+    machine change) when a selected test uses `websocket_client` and only one of
+    `E2E_GRPC_TARGET` / `E2E_WEBSOCKET_URL` is set. Then for each WebSocket test the
+    `websocket_client` fixture runs `prove_the_connection_reaches_this_linuxcnc` on the
+    connection the test will use (`machine_on` requests `websocket_client` first):
+    StreamErrors over that WebSocket connection, an operator message with random text
+    over gRPC, and the text must arrive within 10 s. One error channel per LinuxCNC, so
+    this ties the connection to the LinuxCNC itself; a file round trip (tried first) only
+    proved a shared NC files directory. Needs the error channel on (`on-demand`, what
+    `e2e.yml` uses, or `always`); it relies on LinuxCNC taking an operator message in
+    E-stop (not measured). After cancelling the stream it sleeps
+    `LONG_RUNNING_SLOT_LINGER_SECONDS` + 0.2 s, because the cancelled stream holds a
+    bridge long-running place that long and the fast mock run of the class otherwise hit
+    the cap of 6 in the E-stop test. `e2e.yml` sets both variables.
+  - **The E-stop test's overlap**: the long WaitComplete is started with
+    `websocket_client.call_stream` (it returns once the start frame is with the
+    connection; the bridge's method table still treats the call as unary, so the answer
+    is its one message), then a 0.5 s targeted probe wait on the same dwell, on the same
+    connection, must answer `RCS_EXEC` after its whole timeout, and after the E-stop the
+    long wait must answer `RCS_DONE`/`RCS_ERROR` after the E-stop was sent. The server's
+    handler for the long wait starting is inferred from ordering, not observed; the
+    docstring says so.
+- **Freezing LinuxCNC's task (`TestE2EUnresponsiveTask`)** signals only the process in
+  `E2E_LINUXCNC_TASK_PID` with the start time in `E2E_LINUXCNC_TASK_START_TIME` (field 22
+  of `/proc/<pid>/stat`), which `e2e.yml` sets from `pgrep -x milltask` after LinuxCNC is
+  ready, and only when `E2E_GRPC_TARGET` is exactly one literal loopback endpoint
+  (`grpc_target_is_loopback`: `localhost`, `127.x.x.x`, `[::1]` with a port, optionally
+  `dns:///`, `ipv4:`, `ipv6:`; no lookup, no address lists). `SignalTarget` only signals
+  through a pidfd: without one (`PidfdUnavailable`) the test skips rather than use
+  `os.kill`, which could reach a process that reused the pid. After the pidfd is open the
+  start time, the name, being the only `milltask` and the server's INI are checked.
+  Otherwise it skips, and that skip is not in `TOLERATED_SKIP_REASONS`, so CI fails if the
+  variables are lost. Do not go back to finding the process by name and INI path alone:
+  those are the same on another machine, and a loopback target can be a tunnel.
