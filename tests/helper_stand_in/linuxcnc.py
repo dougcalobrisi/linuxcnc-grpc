@@ -16,8 +16,16 @@ to steer and observe the helper:
   its write fails), ``raise_linuxcnc_error``, ``raise_value_error``,
   ``print_to_stdout`` (write noise to descriptor 1, then succeed),
   ``block`` (see below) and ``no_serial`` (only under ``"command"``: the
-  command object has no ``serial`` attribute, like old bindings).
+  command object has no ``serial`` attribute, like old bindings). Under
+  ``"stat.poll"`` also ``fails_after_the_first_poll``: the first poll in the
+  process succeeds and every later one raises SystemError, which is what
+  LinuxCNC's module does when its first poll came before the tool table
+  memory existed.
 * ``calls.log``: one JSON line ``[process id, method, arguments]`` per call.
+* ``destroyed.log``: one line with the process id and "stat" or "command"
+  whenever such an object is destroyed. The real ones' destructors can
+  remove a semaphore LinuxCNC needs, so no process of this software may let
+  them run (see command_helper_process).
 * ``serial``: the last serial handed out. Like LinuxCNC's, the counter is
   shared by every command object, so it goes on across helper restarts.
 * ``entered`` and ``release``: two FIFOs for ``block``. The call writes its
@@ -57,16 +65,35 @@ def _next_serial() -> int:
     return serial
 
 
+_polls_in_this_process = 0
+
+
+def _log_destroyed(kind: str) -> None:
+    with open(os.path.join(CONTROL_DIRECTORY, "destroyed.log"), "a") as destroyed_log:
+        destroyed_log.write(f"{os.getpid()} {kind}\n")
+
+
 class stat:
+    def __del__(self):
+        _log_destroyed("stat")
+
     def poll(self):
-        if _behaviour_of("stat.poll") == "raise_linuxcnc_error":
+        global _polls_in_this_process
+        _polls_in_this_process += 1
+        behaviour = _behaviour_of("stat.poll")
+        if behaviour == "raise_linuxcnc_error":
             raise error("emcStatusBuffer invalid err=3")
+        if behaviour == "fails_after_the_first_poll" and _polls_in_this_process > 1:
+            raise SystemError("error return without exception set")
 
 
 class command:
     def __init__(self):
         if _behaviour_of("command") != "no_serial":
             self.serial = 0
+
+    def __del__(self):
+        _log_destroyed("command")
 
     def __getattr__(self, method_name):
         if method_name.startswith("_") or method_name == "serial":

@@ -118,6 +118,30 @@ loadusr linuxcnc-grpc --host 0.0.0.0 --port 50051
 
 See [Server Configuration](server.md#auto-start-with-linuxcnc) for all auto-start methods (HAL file, dedicated HAL file, systemd service).
 
+A server started with `loadusr` starts and stops with LinuxCNC. A server run
+as a systemd service (or under any other supervisor) is stopped by every
+LinuxCNC shutdown and restarted by the supervisor, so the unit needs
+`Restart=always` and a restart delay of about 2 seconds:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/linuxcnc-grpc --host 0.0.0.0 --port 50051
+Restart=always
+RestartSec=2
+```
+
+Do not set `RestartSec` below about 0.5 seconds (systemd's default is
+0.1 s). A server restarted that quickly comes up while the old LinuxCNC is
+still shutting down and can attach to parts of it: on the LinuxCNC 2.9
+simulator, earlier versions of the server answered wrongly after 15 of 19
+restarts with a delay of 0 to 0.1 seconds. This version notices, logs an
+error and exits with status 1, so the supervisor starts it again (after 6
+of 24 restarts measured at those delays, all of which then worked), but each
+is a wasted restart, and
+systemd gives up on a unit that fails 5 times in 10 seconds. With 2 seconds
+there was no such restart in 10 of 10. The full unit file is in
+[Server Configuration](server.md#method-3-systemd-service).
+
 ## What's Next
 
 - [Client Quickstart](getting-started.md) — Install a client library and make your first API calls

@@ -56,7 +56,9 @@ logger = logging.getLogger(__name__)
 class UnrecoverableConnectionError(RuntimeError):
     """
     Raised by serve() after it has stopped the server because this process
-    can no longer connect to LinuxCNC. Only a new process can.
+    can no longer serve LinuxCNC: it cannot connect any more, or the
+    LinuxCNC it was attached to has shut down or been restarted. Only a new
+    process can.
     """
 
 
@@ -94,8 +96,9 @@ def create_server(
             reports NOT_SERVING and LinuxCNC RPCs return UNAVAILABLE until
             the server has connected
         on_unrecoverable: Called once, with a description, if the server
-            finds that this process can no longer connect to LinuxCNC, or
-            that its command helper process can never be started (see
+            finds that this process can no longer connect to LinuxCNC, that
+            its command helper process can never be started, or that the
+            LinuxCNC it is attached to has shut down or been restarted (see
             LinuxCNCServiceServicer). The server then stays up and
             NOT_SERVING until the process is restarted, so the caller should
             stop it and exit. Called from a background thread; the condition
@@ -145,6 +148,10 @@ def create_server(
         # NOT_SERVING and the servicer reports when it connects.
         health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
 
+        # Filled in once the HAL servicer exists; the listener below runs
+        # before that if LinuxCNC is found gone while connecting.
+        hal_servicers = []
+
         def report_linuxcnc_connection(connected: bool) -> None:
             serving_status = (
                 health_pb2.HealthCheckResponse.SERVING if connected
@@ -152,6 +159,14 @@ def create_server(
             )
             health_servicer.set(LINUXCNC_HEALTH_SERVICE, serving_status)
             health_servicer.set("", serving_status)
+            if not connected:
+                # The servicer reports False only once it has found the
+                # LinuxCNC it was attached to gone. HAL belongs to that
+                # LinuxCNC, so what the HAL service reads is stale too, and
+                # its RPCs answer UNAVAILABLE from now on.
+                health_servicer.set(HAL_HEALTH_SERVICE, serving_status)
+                for hal_servicer_to_tell in hal_servicers:
+                    hal_servicer_to_tell.declare_linuxcnc_gone()
             logger.info(f"LinuxCNC connection: {'up' if connected else 'down'}")
 
         health_servicer.set(LINUXCNC_HEALTH_SERVICE, health_pb2.HealthCheckResponse.NOT_SERVING)
@@ -168,11 +183,20 @@ def create_server(
         )
         linuxcnc_pb2_grpc.add_LinuxCNCServiceServicer_to_server(linuxcnc_servicer, server)
         hal_servicer = HalServiceServicer()
+        hal_servicers.append(hal_servicer)
+        if linuxcnc_servicer.linuxcnc_is_gone:
+            hal_servicer.declare_linuxcnc_gone()
         hal_pb2_grpc.add_HalServiceServicer_to_server(hal_servicer, server)
-        health_servicer.set(HAL_HEALTH_SERVICE, health_pb2.HealthCheckResponse.SERVING)
+        if not linuxcnc_servicer.linuxcnc_is_gone:
+            # (Already found gone while connecting: the listener has set
+            # every service NOT_SERVING, and that stays.)
+            health_servicer.set(HAL_HEALTH_SERVICE, health_pb2.HealthCheckResponse.SERVING)
 
         # If LinuxCNC is not up yet, keep checking and connect when it is.
         linuxcnc_servicer.start_waiting_for_linuxcnc()
+        # Once connected, notice when that LinuxCNC goes away (shut down or
+        # restarted while this process lives on), also with no RPCs coming.
+        linuxcnc_servicer.start_watching_linuxcnc_instance()
 
         # The servicer runs background threads (the wait for LinuxCNC and
         # the error channel reader) and the command helper process. Stop
@@ -266,8 +290,8 @@ def serve(
 
     Raises:
         UnrecoverableConnectionError: after stopping the server, if this
-            process can no longer connect to LinuxCNC and has to be
-            restarted.
+            process can no longer connect to LinuxCNC, or the LinuxCNC it
+            was attached to is gone, and it has to be restarted.
     """
     # Handle shutdown signals gracefully. The handler only records the
     # request: it runs in the main thread between two instructions of whatever
@@ -279,9 +303,9 @@ def serve(
     def signal_handler(signum, frame):
         shutdown_signals_received.append(signum)
 
-    # Filled in from the thread that waits for LinuxCNC, if it finds that
-    # this process can no longer connect. Like the signal handler it only
-    # records; the loop below acts on it.
+    # Filled in from a background thread of the servicer if this process can
+    # no longer connect, or finds the LinuxCNC it was attached to gone. Like
+    # the signal handler it only records; the loop below acts on it.
     unrecoverable_errors = []
 
     def record_unrecoverable_error(error_text):
@@ -334,8 +358,8 @@ def serve(
             time.sleep(SHUTDOWN_POLL_INTERVAL)
         if unrecoverable_errors:
             logger.error(
-                "This process can no longer connect to LinuxCNC and must be "
-                "restarted; stopping server..."
+                f"This process must be restarted ({unrecoverable_errors[0]}); "
+                "stopping server..."
             )
         else:
             logger.info("Shutdown signal received, stopping server...")
@@ -377,8 +401,7 @@ def serve(
         # main() turns this into exit status 1, so a supervisor restarts
         # the process.
         raise UnrecoverableConnectionError(
-            "This process can no longer connect to LinuxCNC and must be "
-            f"restarted: {unrecoverable_errors[0]}"
+            f"This process must be restarted: {unrecoverable_errors[0]}"
         )
 
 

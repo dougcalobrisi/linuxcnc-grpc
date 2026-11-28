@@ -47,6 +47,13 @@ class HelperStandIn:
         new_file.write_text(json.dumps(self._behaviours))
         os.replace(new_file, self.control_directory / "behaviour.json")
 
+    def set_last_serial(self, serial: int) -> None:
+        """
+        Make the stand-in LinuxCNC's next serial ``serial + 1``, as a
+        restarted LinuxCNC whose counter began again would.
+        """
+        (self.control_directory / "serial").write_text(str(serial))
+
     def wait_until_entered(self) -> str:
         """Wait for a call with the "block" behaviour; returns its method name."""
         readable, _, _ = select.select([self._entered_descriptor], [], [], HELPER_WAIT_TIMEOUT)

@@ -158,6 +158,17 @@ class ErrorBroker:
             )
             self._reader_thread.start()
 
+    def end_delivery(self) -> None:
+        """
+        Stop reading and wake every waiting subscriber, without waiting for
+        the reader thread (stop() joins it). Safe to call with the
+        servicer's lock held: the reader never holds the broker's lock while
+        it waits for the servicer's.
+        """
+        with self._condition:
+            self._stopped = True
+            self._condition.notify_all()
+
     def stop(self) -> None:
         """Stop the reader thread and wake every waiting subscriber."""
         with self._condition:

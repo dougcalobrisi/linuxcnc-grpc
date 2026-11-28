@@ -50,6 +50,15 @@ HELPER_WRITE_TIMEOUT = 5.0  # seconds
 # How long an idle helper gets to end after its pipe was closed.
 HELPER_EXIT_WAIT = 0.5  # seconds
 
+# What an admission gate (HelperCommandChannel.admission_gate) answers for
+# a message about to be handed to a helper.
+ADMIT_THROUGH_CURRENT_HELPER = "send"
+ADMIT_THROUGH_FRESH_HELPER = "send through a helper started now"
+REFUSE = "refuse"
+# Rounds of "ask the gate, make a helper ready, ask again" before giving up.
+# The gate's answer changes at most once, so two always suffice.
+MAX_ADMISSION_ROUNDS = 3
+
 COMMAND_MAY_HAVE_BEEN_SENT_MESSAGE = (
     "The command helper process stopped while it had the command; the "
     "command may have been sent to LinuxCNC. Check the status before "
@@ -89,6 +98,9 @@ class _HelperProcess:
         os.set_blocking(self._popen.stdin.fileno(), False)
         self._unread_reply_bytes = bytearray()
         self.process_id = self._popen.pid
+        # Started for an ADMIT_THROUGH_FRESH_HELPER decision, so it is not
+        # attached to anything older than that decision.
+        self.started_for_fresh_messages = False
         # command.serial in the helper after its latest call (None if the
         # bindings have none).
         self.command_serial: int | None = None
@@ -217,6 +229,13 @@ class HelperCommandChannel:
     process does not change it. It is None with bindings that have no
     serial.
 
+    ``messages_taken`` counts the messages LinuxCNC took during the current
+    command (since ``begin_command()``). That, and not a comparison of
+    ``serial`` before and after, tells whether a command reached LinuxCNC:
+    a helper started during the command counts from its own serial, and a
+    LinuxCNC that was restarted counts from the start again, so the serial
+    it hands out can equal the one from before.
+
     A helper that is gone is replaced: by ``begin_command()`` before a
     command, and by ``restart_if_lost()`` after one. Starting a helper is
     safe while LinuxCNC may be down, because the helper makes the
@@ -240,11 +259,18 @@ class HelperCommandChannel:
         self._next_request_id = 1
         self._closed = False
         self._call_in_flight = False
+        # Asked under _process_lock right before every request is handed to
+        # a helper, with no argument; answers (decision, refusal text). The
+        # one place where "may this message go out, and through which
+        # helper" is decided (the servicer sets it; see
+        # LinuxCNCServiceServicer._admit_helper_message). None admits all.
+        self.admission_gate = None
         # Guards _process, _call_in_flight and the request pipe. Never held
         # while waiting for a reply.
         self._process_lock = threading.Lock()
         # Kept for the command in progress; reset by begin_command().
         self.requests_handed_over = 0
+        self.messages_taken = 0
         self.helper_was_lost = False
 
     @property
@@ -333,6 +359,7 @@ class HelperCommandChannel:
         arrive starts its own.
         """
         self.requests_handed_over = 0
+        self.messages_taken = 0
         self.helper_was_lost = False
         if self._closed:
             return
@@ -395,10 +422,78 @@ class HelperCommandChannel:
         if process is not None:
             process.end()
 
+    def _admission_decision(self) -> tuple[str, str | None]:
+        if self.admission_gate is None:
+            return ADMIT_THROUGH_CURRENT_HELPER, None
+        return self.admission_gate()
+
+    def _process_admitted_for_this_message(self) -> "_HelperProcess":
+        """
+        As _decide_process_for_this_message, but a refusal on a closed
+        channel also ends the helper it may have prepared: close() can have
+        given up waiting for _process_lock while the helper was being
+        started, and nothing else would end that idle helper then (no reply
+        is awaited, restart_if_lost() does nothing on a closed channel). It
+        ends without destroying its channel objects, as every helper does.
+        Caller holds _process_lock.
+        """
+        try:
+            return self._decide_process_for_this_message()
+        except CommandNotHandedOver:
+            if self._closed:
+                self._end_idle_process()
+            raise
+
+    def _decide_process_for_this_message(self) -> "_HelperProcess":
+        """
+        The helper the next request goes to, as the admission gate decides.
+        Caller holds _process_lock and writes the request right after.
+
+        The gate is asked again once the helper is ready, immediately before
+        the write: getting a helper ready can mean starting one, which takes
+        up to HELPER_START_TIMEOUT, and LinuxCNC may be found gone meanwhile.
+        If the answer then differs, the new one is acted on: a refusal
+        refuses; a stop that now needs a helper started after the
+        transition gets one, unless the one just prepared was started for
+        such a decision. The gate changes its answer at most once (LinuxCNC
+        is found gone once), so MAX_ADMISSION_ROUNDS rounds always suffice;
+        should they not, nothing is sent.
+        """
+        for _ in range(MAX_ADMISSION_ROUNDS):
+            decision, refusal_text = self._admission_decision()
+            if decision == REFUSE:
+                raise CommandNotHandedOver(refusal_text or "The command was not sent")
+            if decision == ADMIT_THROUGH_FRESH_HELPER:
+                process = self._process
+                if process is not None and not process.started_for_fresh_messages:
+                    # Older than the decision: it may be attached to a
+                    # LinuxCNC that is gone. Commands go one at a time, so it
+                    # is idle; it ends without destroying its channels.
+                    self._process = None
+                    process.end()
+            process = self._process_ready_for_a_call()
+            if decision == ADMIT_THROUGH_FRESH_HELPER:
+                # Ready under a decision taken after the transition: started
+                # after it, or kept because it was.
+                process.started_for_fresh_messages = True
+            decision_now, refusal_text = self._admission_decision()
+            if decision_now == REFUSE:
+                raise CommandNotHandedOver(refusal_text or "The command was not sent")
+            if decision_now == ADMIT_THROUGH_CURRENT_HELPER:
+                return process
+            if process.started_for_fresh_messages:
+                return process
+            # A stop, and LinuxCNC was found gone while this helper was being
+            # made ready: it may predate the transition. Another round.
+        raise CommandNotHandedOver(
+            "No command helper could be made ready after LinuxCNC was found gone; "
+            "the command was not sent"
+        )
+
     def _forward(self, method_name: str, arguments: tuple) -> None:
         """Have the helper call ``command.<method_name>(*arguments)``."""
         with self._process_lock:
-            process = self._process_ready_for_a_call()
+            process = self._process_admitted_for_this_message()
             request_id = self._next_request_id
             self._next_request_id += 1
             request_line = (
@@ -449,7 +544,10 @@ class HelperCommandChannel:
         serial_after_call = _plain_int_or_none(reply.get("serial"))
         if serial_after_call != process.command_serial:
             # The helper's command.serial moved: LinuxCNC took a message.
+            # Compared with what this same process reported before, never
+            # with the channel's value, which may come from another helper.
             self._serial = serial_after_call
+            self.messages_taken += 1
         process.command_serial = serial_after_call
         with self._process_lock:
             self._call_in_flight = False
