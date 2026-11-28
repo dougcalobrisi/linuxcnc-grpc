@@ -463,6 +463,13 @@ def estop_command(serial=0):
     )
 
 
+def machine_on_command(serial=0):
+    """A command that is not a stop."""
+    return linuxcnc_pb2.LinuxCNCCommand(
+        serial=serial, state=linuxcnc_pb2.StateCommand(state=linuxcnc_pb2.STATE_ON)
+    )
+
+
 def large_read_request():
     """A ReadFile whose answer is a full 1 MiB chunk."""
     return linuxcnc_pb2.ReadFileRequest(filename=mock_server.MOCK_LARGE_PROGRAM_NAME)
@@ -1229,11 +1236,11 @@ class TestShortCallsWait:
         with open_raw_connection(bridge) as raw_connection:
             for call_id in range(1, 9):
                 send_start(raw_connection, call_id, GET_STATUS_METHOD)
-            # Six are in flight, as many as the bridge has places; two wait.
+            # Three are in flight, as many as the bridge has places; five wait.
             for _ in range(bridge.max_short_calls):
                 assert servicer.status_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
             assert not servicer.status_received.acquire(timeout=0.2)
-            assert waiting_call_count_of(bridge) == 2
+            assert waiting_call_count_of(bridge) == 8 - bridge.max_short_calls
 
             servicer.release_blocked_waits.set()
             frames_by_call_id = answers_by_call_id(raw_connection, 8)
@@ -1758,6 +1765,54 @@ class TestShortCallsWait:
         time.sleep(0.2)
         assert linuxcnc_servicer.short_calls_received == ["status"]
 
+    def test_call_handed_on_after_the_time_after_the_end_is_not_forwarded(
+        self, start_bridge, linuxcnc_servicer
+    ):
+        """
+        The connection's time for its unary calls is over, and its thread has
+        not yet dropped the calls still waiting when the dispatcher takes one
+        for a place. The dispatcher must drop it too, unforwarded, and give
+        its place back.
+        """
+        bridge = start_bridge(max_short_calls=1, peer_end_unary_grace_seconds=0.3)
+        linuxcnc_servicer.hold_status.set()
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(raw_connection, 1, GET_STATUS_METHOD)
+            assert linuxcnc_servicer.status_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
+            send_start(raw_connection, 2, GET_STATUS_METHOD)
+            assert wait_until(lambda: waiting_call_count_of(bridge) == 1)
+            (connection,) = connections_of(bridge)
+            real_let_unary_calls_finish = connection._let_unary_calls_finish
+            time_after_the_end_is_over = threading.Event()
+            connection_may_clean_up = threading.Event()
+
+            def hold_the_clean_up():
+                real_let_unary_calls_finish()
+                time_after_the_end_is_over.set()
+                assert connection_may_clean_up.wait(STEP_TIMEOUT_SECONDS)
+
+            connection._let_unary_calls_finish = hold_the_clean_up
+        try:
+            assert time_after_the_end_is_over.wait(STEP_TIMEOUT_SECONDS)
+            # What the dispatcher does when a place is free. Call 1 keeps its
+            # place, so the dispatcher itself does not get to call 2.
+            with bridge._lock:
+                waiting_call = bridge._next_waiting_call_locked()
+                bridge._short_call_count += 1
+            place_was_used = connection.hand_on_waiting_call(waiting_call)
+            with bridge._lock:
+                if not place_was_used:
+                    bridge._short_call_count -= 1
+            assert not place_was_used
+            with connection._state:
+                assert 2 not in connection._calls_by_id
+        finally:
+            connection_may_clean_up.set()
+        linuxcnc_servicer.release_blocked_waits.set()
+        assert wait_until(lambda: not connections_of(bridge))
+        assert wait_until(lambda: bridge._short_call_count == 0)
+        assert linuxcnc_servicer.short_calls_received == ["status"]
+
     def test_failure_with_one_expired_call_does_not_keep_the_others_waiting(
         self, start_bridge, linuxcnc_servicer
     ):
@@ -1857,6 +1912,121 @@ class TestTimeoutOfZero:
             assert linuxcnc_servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
             send_start(raw_connection, 3, GET_STATUS_METHOD, timeout_ms=0)
             assert wait_for_close_code(raw_connection) == CloseCode.POLICY_VIOLATION
+
+
+class ClockAheadOfTime:
+    """
+    `time` for the bridge module, with a `monotonic()` a test can move
+    forward, and stop (`frozen_at`) so that only the test moves it.
+    """
+
+    def __init__(self):
+        self.seconds_ahead = 0.0
+        self.frozen_at = None
+
+    def monotonic(self):
+        base = time.monotonic() if self.frozen_at is None else self.frozen_at
+        return base + self.seconds_ahead
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+@pytest.fixture
+def bridge_clock(monkeypatch):
+    clock = ClockAheadOfTime()
+    monkeypatch.setattr(websocket_bridge, "time", clock)
+    return clock
+
+
+def move_clock_on_while_admitting(bridge, clock, seconds):
+    """Every call the bridge admits spends `seconds` in admission, by its clock."""
+    real_take_call_slot = bridge.take_call_slot
+
+    def take_call_slot_slowly(is_command, is_long_running):
+        slot_was_taken = real_take_call_slot(is_command, is_long_running)
+        clock.seconds_ahead += seconds
+        return slot_was_taken
+
+    bridge.take_call_slot = take_call_slot_slowly
+
+
+class TestDeadlineCountsFromArrival:
+    """A call's deadline counts from its `start` frame, however it is handed on."""
+
+    @pytest.mark.parametrize(
+        "method, request_message",
+        [
+            (GET_STATUS_METHOD, linuxcnc_pb2.GetStatusRequest()),
+            (SEND_COMMAND_METHOD, estop_command(serial=7)),
+            (WAIT_COMPLETE_METHOD, blocking_wait_request()),
+        ],
+    )
+    def test_call_whose_deadline_passes_in_admission_is_not_forwarded(
+        self, bridge, linuxcnc_servicer, bridge_clock, method, request_message
+    ):
+        move_clock_on_while_admitting(bridge, bridge_clock, 1.0)
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(raw_connection, 5, method, request_message, timeout_ms=10)
+            received_frames = receive_frames_until_end(raw_connection, 5)
+            assert frame_kinds(received_frames) == ["end"]
+            assert received_frames[0].end.status_code == status_code_number(
+                grpc.StatusCode.DEADLINE_EXCEEDED
+            )
+            assert "not carried out" in received_frames[0].end.status_message
+
+            # The id and the place are free again.
+            send_start(raw_connection, 5, GET_STATUS_METHOD)
+            assert frame_kinds(receive_frames_until_end(raw_connection, 5)) == [
+                "message", "end"
+            ]
+
+        assert linuxcnc_servicer.received_command_serials == []
+        assert not linuxcnc_servicer.blocked_wait_started.acquire(timeout=0)
+        assert linuxcnc_servicer.short_calls_received == ["status"]
+        with bridge._lock:
+            assert bridge._short_call_count == 0
+            assert bridge._long_running_call_count == 0
+
+    def test_call_handed_on_at_once_gets_only_what_is_left_of_its_deadline(
+        self, bridge, linuxcnc_servicer, bridge_clock, monkeypatch
+    ):
+        """
+        Time spent decoding the frame and in admission counts. The clock
+        moves only when the test moves it: 1.0 s while the frame is decoded,
+        1.5 s in admission, so a call of 5 s is handed on with exactly 2.5 s.
+        """
+        real_websocket_pb2 = websocket_bridge.websocket_pb2
+
+        class FramesDecodedSlowly:
+            def ClientFrame(self):
+                bridge_clock.seconds_ahead += 1.0
+                return real_websocket_pb2.ClientFrame()
+
+            def __getattr__(self, name):
+                return getattr(real_websocket_pb2, name)
+
+        monkeypatch.setattr(websocket_bridge, "websocket_pb2", FramesDecodedSlowly())
+        move_clock_on_while_admitting(bridge, bridge_clock, 1.5)
+        timeouts_handed_to_grpc = []
+        real_start_grpc_call = bridge.start_grpc_call
+
+        def record_the_timeout(method_name, is_stream, request_bytes, timeout_seconds):
+            timeouts_handed_to_grpc.append(timeout_seconds)
+            return real_start_grpc_call(method_name, is_stream, request_bytes, timeout_seconds)
+
+        bridge.start_grpc_call = record_the_timeout
+        with open_raw_connection(bridge) as raw_connection:
+            bridge_clock.frozen_at = time.monotonic()
+            try:
+                send_start(raw_connection, 1, GET_STATUS_METHOD, timeout_ms=5000)
+                send_start(raw_connection, 2, GET_STATUS_METHOD)
+                answers = answers_by_call_id(raw_connection, 2)
+            finally:
+                bridge_clock.frozen_at = None
+        assert [frames[-1].end.status_code for frames in answers.values()] == [0, 0]
+        # Without the field there is still no deadline.
+        assert timeouts_handed_to_grpc == [pytest.approx(2.5, abs=1e-6), None]
 
 
 class TestConnectionEnd:
@@ -3338,6 +3508,48 @@ class TestReservedCapacity:
             # No more than the limit ever reached the server.
             assert not servicer.blocked_wait_started.acquire(timeout=0.2)
 
+    def test_stop_finds_a_worker_while_waits_and_slow_short_calls_fill_the_bridge(
+        self, ten_worker_bridge
+    ):
+        """
+        Six WaitCompletes and short calls whose handlers do not return (a
+        ReadFile on storage that does not answer) fill every place the
+        bridge has. A stop through the bridge and one on the gRPC port must
+        still find a worker of the ten.
+        """
+        servicer, bridge, grpc_target = ten_worker_bridge
+        servicer.hold_status.set()
+        with open_raw_connection(bridge) as busy_connection, \
+                open_raw_connection(bridge) as stopping_connection:
+            for call_id in range(1, DEFAULT_LONG_RUNNING_LIMIT + 1):
+                send_start(busy_connection, call_id, WAIT_COMPLETE_METHOD, blocking_wait_request())
+            for _ in range(DEFAULT_LONG_RUNNING_LIMIT):
+                assert servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+            for call_id in range(11, 19):
+                send_start(busy_connection, call_id, GET_STATUS_METHOD)
+            for _ in range(bridge.max_short_calls):
+                assert servicer.status_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
+            assert wait_until(
+                lambda: waiting_call_count_of(bridge) == 8 - bridge.max_short_calls
+            )
+            assert DEFAULT_LONG_RUNNING_LIMIT + bridge.max_short_calls < REAL_SERVER_WORKER_COUNT
+
+            send_start(
+                stopping_connection, 1, SEND_COMMAND_METHOD, estop_command(serial=77),
+                timeout_ms=int(PROMPT_SECONDS * 1000),
+            )
+            stop_frames = receive_frames_until_end(stopping_connection, 1)
+            assert frame_kinds(stop_frames) == ["message", "end"]
+            assert stop_frames[-1].end.status_code == 0
+            with grpc.insecure_channel(grpc_target) as native_channel:
+                native_response = linuxcnc_pb2_grpc.LinuxCNCServiceStub(
+                    native_channel
+                ).SendCommand(estop_command(serial=78), timeout=PROMPT_SECONDS)
+            assert native_response.status == linuxcnc_pb2.RCS_DONE
+            assert sorted(servicer.received_command_serials) == [77, 78]
+            # No more short calls than the bridge's places reached the server.
+            assert not servicer.status_received.acquire(timeout=0)
+
     def test_long_running_slot_is_free_again_soon_after_its_call_was_cancelled(
         self, ten_worker_bridge, monkeypatch
     ):
@@ -3429,7 +3641,7 @@ class TestReservedCapacity:
             for cycling_thread in cycling_threads:
                 cycling_thread.join(STEP_TIMEOUT_SECONDS)
 
-    def test_commands_have_a_limit_of_their_own(
+    def test_commands_have_a_limit_of_their_own_which_never_refuses_a_stop(
         self, start_bridge, linuxcnc_servicer, monkeypatch
     ):
         monkeypatch.setattr(websocket_bridge, "MAX_COMMANDS_PER_CONNECTION", 2, raising=False)
@@ -3437,27 +3649,41 @@ class TestReservedCapacity:
         linuxcnc_servicer.hold_commands.set()
         with open_raw_connection(bridge) as raw_connection:
             for call_id in (1, 2):
-                send_start(raw_connection, call_id, SEND_COMMAND_METHOD, estop_command())
+                send_start(
+                    raw_connection, call_id, SEND_COMMAND_METHOD,
+                    machine_on_command(serial=call_id),
+                )
                 assert linuxcnc_servicer.command_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
 
-            send_start(raw_connection, 3, SEND_COMMAND_METHOD, estop_command())
+            send_start(raw_connection, 3, SEND_COMMAND_METHOD, machine_on_command(serial=3))
             refusal = receive_frame(raw_connection)
             assert refusal.call_id == 3
             assert refusal.end.status_code == status_code_number(
                 grpc.StatusCode.RESOURCE_EXHAUSTED
             )
             assert "SendCommand" in refusal.end.status_message
+            # A request that does not decode is not a stop.
+            send_start(raw_connection, 4, SEND_COMMAND_METHOD, EncodedRequest(b"\xff"))
+            undecodable_refusal = receive_frame(raw_connection)
+            assert undecodable_refusal.call_id == 4
+            assert undecodable_refusal.end.status_code == status_code_number(
+                grpc.StatusCode.RESOURCE_EXHAUSTED
+            )
+            # A stop is forwarded at the limit, and counted like any command.
+            send_start(raw_connection, 5, SEND_COMMAND_METHOD, estop_command(serial=5))
+            assert linuxcnc_servicer.command_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
             # Other calls are counted apart from the commands.
-            send_start(raw_connection, 4, GET_STATUS_METHOD)
-            assert frame_kinds(receive_frames_until_end(raw_connection, 4)) == ["message", "end"]
+            send_start(raw_connection, 6, GET_STATUS_METHOD)
+            assert frame_kinds(receive_frames_until_end(raw_connection, 6)) == ["message", "end"]
 
             linuxcnc_servicer.release_blocked_waits.set()
-            assert frame_kinds(receive_frames_until_end(raw_connection, 2))[-1] == "end"
-        assert len(linuxcnc_servicer.received_command_serials) == 2
+            frames_by_call_id = answers_by_call_id(raw_connection, 3)
+            assert frames_by_call_id[5][-1].end.status_code == 0
+        assert linuxcnc_servicer.received_command_serials == [1, 2, 5]
 
     def test_limits_on_calls(self):
         assert websocket_bridge.MAX_COMMANDS_PER_CONNECTION == 256
-        assert websocket_bridge.DEFAULT_MAX_SHORT_CALLS == 6
+        assert websocket_bridge.DEFAULT_MAX_SHORT_CALLS == 3
         assert websocket_bridge.MAX_STREAMS_PER_CONNECTION == 4
         # The real server's StreamErrors looks for a cancel every 0.25 s.
         assert websocket_bridge.LONG_RUNNING_SLOT_LINGER_SECONDS > 0.25

@@ -43,6 +43,8 @@ from linuxcnc_pb import (
     hal_pb2,
     hal_pb2_grpc,
 )
+# The real server's list of stop commands (imports no linuxcnc).
+from linuxcnc_grpc.stop_commands import only_stops_things  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -290,22 +292,6 @@ def _spindle_index_error(index, for_a_stop=False):
     if index < 0 or index >= spindle_count:
         return f"spindle index {index} out of range (0..{spindle_count - 1})"
     return None
-
-
-def only_stops_things(request):
-    """The real server's _only_stops_things: the commands that are stops."""
-    command_type = request.WhichOneof("command")
-    if command_type == "state":
-        return request.state.state in (linuxcnc_pb2.STATE_ESTOP, linuxcnc_pb2.STATE_OFF)
-    if command_type == "jog":
-        return request.jog.type == linuxcnc_pb2.JOG_STOP
-    if command_type == "spindle":
-        return request.spindle.command == linuxcnc_pb2.SPINDLE_CMD_OFF
-    if command_type == "program":
-        program_command = request.program.WhichOneof("command")
-        if program_command in ("abort", "pause"):
-            return getattr(request.program, program_command)
-    return False
 
 
 def command_rejection_message(request):
@@ -1101,13 +1087,20 @@ MOCK_GRPC_WORKERS = 10
 # requests that the WebSocket bridge in front of the mock forwards.
 MOCK_MAX_RECEIVE_MESSAGE_BYTES = 10 * 1024 * 1024 + 1024 * 1024
 
+# Workers the mock's WebSocket bridge never fills with streams and
+# WaitComplete calls, and of those, the ones its short calls never take. The
+# same numbers as in the real server.
+MOCK_WORKERS_KEPT_FOR_SHORT_CALLS = 4
+MOCK_WORKERS_KEPT_FREE_OF_BRIDGE_CALLS = 1
+
 # Streams and WaitComplete calls the mock's WebSocket bridge forwards at once.
-# As in the real server, it leaves workers free for short calls.
-MOCK_WEBSOCKET_LONG_RUNNING_CALLS = MOCK_GRPC_WORKERS - 4
+MOCK_WEBSOCKET_LONG_RUNNING_CALLS = MOCK_GRPC_WORKERS - MOCK_WORKERS_KEPT_FOR_SHORT_CALLS
 
 # Other calls, SendCommand excluded, the mock's WebSocket bridge has in flight
-# at once. The same number as in the real server.
-MOCK_WEBSOCKET_SHORT_CALLS = MOCK_GRPC_WORKERS - 4
+# at once. With the long-running calls they take at most all workers but one.
+MOCK_WEBSOCKET_SHORT_CALLS = (
+    MOCK_WORKERS_KEPT_FOR_SHORT_CALLS - MOCK_WORKERS_KEPT_FREE_OF_BRIDGE_CALLS
+)
 
 
 def create_server(

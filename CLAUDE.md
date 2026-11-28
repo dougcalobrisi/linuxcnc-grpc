@@ -28,6 +28,7 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── call_budget.py         # SendCommand's own thread pool, the command limit, the stream cap
 │   ├── linuxcnc_instance.py   # /proc readers: is the LinuxCNC this process attached to still there?
 │   ├── nml_file.py            # The one NML file parser; the private copy with short read timeouts
+│   ├── stop_commands.py       # only_stops_things: the one list of stop commands (no linuxcnc import)
 │   ├── websocket_bridge.py    # Optional WebSocket bridge (proxy to the gRPC port)
 │   ├── websocket_client.py    # Python client for the bridge
 │   └── hal_service.py, hal_mapper.py  # HalService
@@ -738,7 +739,10 @@ package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the t
 - **Stops go first** (see "Stops first"). `_only_stops_things` is the one list of stop
   commands. `_reason_not_to_send` is the one place a command is refused for shutdown, a gone
   client or a gone LinuxCNC; the refusals because of a stop are the scheduler's (waiting) and
-  the counter checks in `_send_holding_the_turn` and `_command`; keep it that way.
+  the counter checks in `_send_holding_the_turn` and `_command`; keep it that way. The list
+  lives in `stop_commands.py` (`only_stops_things`, which depends only on the proto and
+  imports no `linuxcnc`), imported by the servicer as `_only_stops_things` and by the
+  WebSocket bridge, which uses it to exempt stops from its per-connection command cap.
 - **Trailing metadata on not-connected.** `_abort_not_connected` sets
   `REASON_METADATA_KEY` / `REASON_NOT_CONNECTED` (`linuxcnc-grpc-reason: not-connected`)
   with `context.set_trailing_metadata` *before* `context.abort` (abort sends what the context
@@ -2463,7 +2467,11 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   the streams; `serve()` then runs `_let_unary_calls_finish`, which waits until
   `_ended_at + peer_end_unary_grace_seconds` (`PEER_END_UNARY_GRACE_SECONDS`, 5.0) for the
   connection's unary calls: those handed to gRPC finish, and those waiting for a place are
-  still handed on by the dispatcher if their turn comes in that time. Then it cancels the
+  still handed on by the dispatcher if their turn comes in that time. `hand_on_waiting_call`
+  checks the same bound under `_state` (`_unary_grace_is_over_locked`): a call it takes after
+  that time is dropped (`CANCELLED` "WebSocket connection closed", unforwarded, place given
+  back), even if the connection's thread has not dropped the others yet
+  (`test_call_handed_on_after_the_time_after_the_end_is_not_forwarded`). Then it cancels the
   handed-on calls still running and drops (`_end_waiting_call`, never forwarded) the ones
   still waiting. `_read_frames` checks `_ended` after every message, so nothing read after
   that point starts a call. Reason: a `SendCommand` is handed to gRPC as it is read (it
@@ -2488,7 +2496,11 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   and a 1000-name WatchValues of 127-character HAL names,
   `test_request_limits_fit_what_the_methods_carry`), then `MAX_COMMANDS_PER_CONNECTION` (256)
   for `SEND_COMMAND_METHOD` (`/linuxcnc.LinuxCNCService/SendCommand` only; HAL's
-  `SendCommand` is an ordinary short call), `MAX_STREAMS_PER_CONNECTION` (4) for a stream,
+  `SendCommand` is an ordinary short call). A command at the cap is still forwarded when
+  `_request_only_stops_things` (the request decoded with `linuxcnc_pb2`, then
+  `stop_commands.only_stops_things`; a request that does not decode is not a stop) says it
+  only stops something; it is counted like any command
+  (`test_commands_have_a_limit_of_their_own_which_never_refuses_a_stop`). Then `MAX_STREAMS_PER_CONNECTION` (4) for a stream,
   then the bridge-wide counts in `WebSocketBridge.take_call_slot` (True: a place was taken),
   and last, for a short call that found no place, the two waiting limits
   (`_reason_not_to_wait_locked`). Every refusal after the unknown method is
@@ -2514,10 +2526,24 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     `STREAM_ERRORS_WAIT_INTERVAL`), and the channel does not say when that has happened.
     `test_long_running_slot_is_free_again_soon_after_its_call_was_cancelled`,
     `test_cancelled_streams_started_over_and_over_do_not_take_every_worker`.
+  - **Deadlines count from the frame's arrival, once.** `_read_frames` takes `received_at`
+    as soon as the whole message has been received, before it is decoded, and `_start_call`
+    sets `_BridgedCall.deadline` (`received_at + timeout_ms`) for every call. Both hand-overs
+    (the immediate one in `_start_call` and the dispatcher's) go through
+    `_hand_call_to_grpc_locked`, which reads the clock, checks the grace cutoff
+    (`_unary_grace_is_over_locked`) and the deadline, and creates the gRPC call with what is
+    left, all in one `_state` hold. It never gives the place back; its caller does on a
+    refusal. A call whose deadline passed before the immediate hand-over is refused `DEADLINE_EXCEEDED` ("The deadline passed before the
+    WebSocket bridge could hand the call on; it was not carried out"), unforwarded, its
+    place given back; a SendCommand too (it is the client's deadline, not a bridge count).
+    No field means no deadline. `TestDeadlineCountsFromArrival` moves the bridge module's
+    clock (`ClockAheadOfTime`) inside `take_call_slot` and in the frame decode, with the
+    clock frozen, and checks the exact timeout handed to gRPC.
   - **Short calls** (everything else): at most `max_short_calls` in flight over all
-    connections (`DEFAULT_MAX_SHORT_CALLS` 6). They sit in the gRPC server's queue ahead of a
-    SendCommand that arrives later, so the number bounds how long a stop can be held up by
-    them. Over the cap a short call waits (`add_waiting_call`) and is forwarded when a place
+    connections (`DEFAULT_MAX_SHORT_CALLS` 3, what `server.py` passes too). Each can hold a
+    gRPC worker as long as a stream (a ReadFile or UploadFile on storage that does not
+    answer), so with the 6 long-running calls they leave one of the 10 workers free for a
+    SendCommand. Over the cap a short call waits (`add_waiting_call`) and is forwarded when a place
     frees. A new short call never takes a place while others wait (`take_call_slot` returns
     False whenever `_waiting_calls_by_connection` is not empty).
   - **Waiting calls** live in `WebSocketBridge._waiting_calls_by_connection`, an
@@ -2556,17 +2582,38 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     busy with refusals. The per-connection stream and command caps, the size checks, an
     unknown method and `timeout_ms` 0 are answered at once.
 - **Reserved gRPC workers** (`server.py`): `GRPC_WORKER_THREADS` (10, also `create_server`'s
-  `max_workers` default) minus `WORKERS_KEPT_FOR_SHORT_CALLS` (4) gives both
-  `WEBSOCKET_LONG_RUNNING_CALLS` and `WEBSOCKET_SHORT_CALLS` (6): the 4 workers kept free get
-  through 6 queued short calls in two rounds. `test_bridge_leaves_grpc_workers_free_for_short_calls`
-  pins the numbers, `test_ten_waits_do_not_keep_a_stop_from_being_answered` and
-  `test_send_command_is_answered_while_streams_and_waits_fill_the_bridge` the effect. The mock
-  uses the same numbers (`MOCK_WEBSOCKET_LONG_RUNNING_CALLS`, `MOCK_WEBSOCKET_SHORT_CALLS`).
+  `max_workers` default) minus `WORKERS_KEPT_FOR_SHORT_CALLS` (4) gives
+  `WEBSOCKET_LONG_RUNNING_CALLS` (6); `WORKERS_KEPT_FOR_SHORT_CALLS` minus
+  `WORKERS_KEPT_FREE_OF_BRIDGE_CALLS` (1) gives `WEBSOCKET_SHORT_CALLS` (3), so the calls the
+  bridge counts (long-running and short, in flight) take at most 9 workers. That is not a
+  guarantee for a stop: SendCommands and short calls given up on are not counted (see the
+  known limits below). With 6 long and 6 short the counted calls alone could fill all 10:
+  six streams and four ReadFiles blocked on storage made a stop time out unhandled. The bridge's defaults are the same numbers.
+  `test_bridge_leaves_grpc_workers_free_for_short_calls` pins the numbers,
+  `test_ten_waits_do_not_keep_a_stop_from_being_answered`,
+  `test_send_command_is_answered_while_streams_and_waits_fill_the_bridge` and
+  `test_stop_finds_a_worker_while_waits_and_slow_short_calls_fill_the_bridge` the effect. The
+  mock uses the same numbers (`MOCK_WEBSOCKET_LONG_RUNNING_CALLS`, `MOCK_WEBSOCKET_SHORT_CALLS`).
+- **No linger for short calls (by decision).** A cancelled or timed-out short call frees its
+  place at once. `LONG_RUNNING_SLOT_LINGER_SECONDS` matches the 0.25 s a stream handler takes
+  to notice a cancel; a unary handler never notices one, and either finishes in milliseconds
+  or is stuck in I/O past any fixed time, so a linger would only delay the next call.
 - **Known limit, measured:** the caps count only the bridge's own calls. Streams opened
   directly on the gRPC port take workers from the 4 kept free: 4 native StreamErrors plus 6
   WebSocket streams made a stop time out after 5 s on both transports. Documented in
   `websocket.md`, `server.md` and the changelog's Known issues; not fixed, because the bridge
   cannot see the server's other clients.
+- **Known limits, from the code, not measured:** (1) SendCommand calls waiting for the
+  command lock each hold a worker; while LinuxCNC takes long over one command (5 s for a task
+  that does not answer), commands sent after it, through the bridge or natively, can take all
+  10 workers and a later stop waits in gRPC's queue. A bridge-wide cap on non-stop commands
+  could still hold up a stop sent among them (its request reaches gRPC behind them), so there
+  is none: a stop must never be refused or held up by a bridge count. Native RPCs draw on the
+  same pool too: with 6 long and 3 short bridge calls running, one native ReadFile stuck on
+  storage takes the tenth worker. (2) A short call given up
+  on (above) whose handler is stuck keeps its worker uncounted, so short calls started and
+  given up again and again can take more than 3 workers. Both need accounting on the
+  server's execution side. Documented in `websocket.md`, `server.md` and Known issues.
 - **Health `Watch` through the bridge** is an ordinary stream for the bridge: it takes one of
   the bridge's long-running places, and on the server one of the health service's watcher
   places (see "Health service": at most 4, `UNIMPLEMENTED` beyond). The bridge's test
@@ -2574,14 +2621,20 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   grpcio-health-checking's servicer in its blocking variant, because that library's default
   `Watch` can deadlock gRPC's event thread when watches are started and cancelled at once,
   which the random start/cancel test does.
-- **Measured stop latency** (macOS, mock server, a stop sent during the flood; median /
-  max). 18 connections each keeping 32 GetStatus going: 2 / 2 ms through the bridge, and
-  1 / 3 ms on the native gRPC port at the same time; 60 connections: 2 / 3 ms and 1 / 1 ms;
-  18 connections x 32 uploads: 18 / 20 ms and 9 / 13 ms. The same GetStatus floods made by
-  native gRPC clients instead: 64 / 68 ms (18 connections) and 212 / 218 ms (60). The floods
-  flowed at 3,400 to 3,800 answers per second with none refused. Why: only
-  `max_short_calls` (6) short calls reach the server at once, so its workers stay free for
-  the stop; a native flood fills the server's queue ahead of it. Linux was not measured with
+- **Measured stop latency** (macOS, mock server, 20 stops sent during the flood; median /
+  max), with 3 short calls: 18 connections each keeping 32 GetStatus going: 1 / 2 ms through
+  the bridge, and 1 / 1 ms on the native gRPC port at the same time; 60 connections: 2 / 2 ms
+  and 1 / 1 ms; 18 connections x 32 uploads of 300,000 characters: 2 / 3 ms and 1 / 3 ms
+  (the mock has no UploadFile and answers UNIMPLEMENTED after receiving each). Throughput
+  3,000 to 3,500 GetStatus/s and 1,850 uploads/s, none refused. The same script with 6
+  short calls gave 3,600 GetStatus/s and 1,860 uploads/s (stops 4 / 5 ms and 2 / 3 ms), so
+  the lower cap costs little. 32 uploads of 1,000,000 characters per connection exceed the
+  waiting-bytes limit and are mostly refused; an earlier run at 6 with an upload size not
+  recorded measured 18 / 20 ms and 9 / 13 ms.
+  The same GetStatus floods made by native gRPC clients instead: 64 / 68 ms (18
+  connections) and 212 / 218 ms (60). Why: only `max_short_calls` short calls reach the
+  server at once, so a stop does not queue behind them; a native flood fills the server's
+  queue ahead of it. Linux was not measured with
   calls waiting in the bridge.
 - **Connections**: at most `max_connections` (`DEFAULT_MAX_CONNECTIONS`, 64). Over it, up to
   `REFUSED_HANDSHAKES_AT_ONCE` (8) are answered with HTTP 503 at once and any more are closed
@@ -2901,7 +2954,7 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   and Node tests share one fixture. Both lines carry the port actually bound, so `--port 0
   --websocket-port 0` works; the bridge's target is `websocket_grpc_target(--host, bound
   port)`, and its limits are `MOCK_WEBSOCKET_LONG_RUNNING_CALLS` and
-  `MOCK_WEBSOCKET_SHORT_CALLS` (`MOCK_GRPC_WORKERS` 10 minus 4, as in the server).
+  `MOCK_WEBSOCKET_SHORT_CALLS` (6 and 3, derived as in the server).
   `packages/node/src/__tests__/websocket.test.ts` starts it with `--host 127.0.0.1 --port 0
   --websocket-port 0`. Its signal handler only appends to a list and the main thread polls
   it every `SHUTDOWN_POLL_INTERVAL` (0.05 s), then closes the bridge and calls

@@ -10,7 +10,7 @@ message ahead of a stop costs that stop up to 5 seconds. The server cannot
 change the queue; it can only choose which of the messages it has not yet
 written goes next. That choice is made here:
 
-- Stops (see linuxcnc_service._only_stops_things) take the next turn,
+- Stops (see stop_commands.only_stops_things) take the next turn,
   ahead of every other command still waiting. Among waiting stops, E-stop
   and machine off go first, then arrival order, with one limit: an E-stop
   or machine off passes each earlier stop at most once. Each stop is

@@ -100,12 +100,17 @@ WORKERS_KEPT_FOR_SHORT_CALLS = 4
 # Streams and WaitComplete calls the WebSocket bridge forwards at once, over
 # all its connections.
 WEBSOCKET_LONG_RUNNING_CALLS = GRPC_WORKER_THREADS - WORKERS_KEPT_FOR_SHORT_CALLS
+# Of the workers kept for short calls, those the bridge's own short calls
+# never take: a short call can hold its worker as long as a stream (a
+# ReadFile on storage that does not answer), and a SendCommand, which the
+# bridge never holds back, must still find a worker when every place of the
+# bridge is taken.
+WORKERS_KEPT_FREE_OF_BRIDGE_CALLS = 1
 # Other calls, SendCommand excluded, the WebSocket bridge has in flight at
-# once, over all its connections; further ones wait in the bridge. Those in
-# flight wait in the server's queue ahead of a SendCommand that arrives
-# later; with this number the workers kept free above get through them in
-# two rounds.
-WEBSOCKET_SHORT_CALLS = GRPC_WORKER_THREADS - WORKERS_KEPT_FOR_SHORT_CALLS
+# once, over all its connections; further ones wait in the bridge. Together
+# with the long-running calls they leave WORKERS_KEPT_FREE_OF_BRIDGE_CALLS
+# workers free.
+WEBSOCKET_SHORT_CALLS = WORKERS_KEPT_FOR_SHORT_CALLS - WORKERS_KEPT_FREE_OF_BRIDGE_CALLS
 
 # The default ports browsers leave out of the Origin header.
 _DEFAULT_PORT_BY_SCHEME = {"http": 80, "https": 443}

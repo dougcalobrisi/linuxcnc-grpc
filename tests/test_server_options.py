@@ -349,10 +349,28 @@ def test_bridge_leaves_grpc_workers_free_for_short_calls(server_module):
     assert "max_workers" not in serve_run.create_server.call_args.kwargs
     assert len(serve_run.create_server.call_args.args) == 2
     assert serve_run.bridge_class.call_args.kwargs["max_long_running_calls"] == 6
-    # The same number bounds the short calls a stop can find ahead of it in
-    # the server's queue: the four workers kept free clear six in two rounds.
-    assert server_module.WEBSOCKET_SHORT_CALLS == 6
-    assert serve_run.bridge_class.call_args.kwargs["max_short_calls"] == 6
+    # The bridge's long-running and short calls together leave a worker free
+    # for a SendCommand, which the bridge never holds back: a short call can
+    # hold its worker as long as a stream does.
+    assert server_module.WORKERS_KEPT_FREE_OF_BRIDGE_CALLS == 1
+    assert server_module.WEBSOCKET_SHORT_CALLS == (
+        server_module.WORKERS_KEPT_FOR_SHORT_CALLS
+        - server_module.WORKERS_KEPT_FREE_OF_BRIDGE_CALLS
+    )
+    assert server_module.WEBSOCKET_SHORT_CALLS == 3
+    assert (
+        server_module.WEBSOCKET_LONG_RUNNING_CALLS + server_module.WEBSOCKET_SHORT_CALLS
+        == server_module.GRPC_WORKER_THREADS - server_module.WORKERS_KEPT_FREE_OF_BRIDGE_CALLS
+    )
+    assert serve_run.bridge_class.call_args.kwargs["max_short_calls"] == 3
+    # A bridge built without the numbers (as the tests build theirs) has the
+    # same ones.
+    from linuxcnc_grpc import websocket_bridge
+
+    assert websocket_bridge.DEFAULT_MAX_LONG_RUNNING_CALLS == (
+        server_module.WEBSOCKET_LONG_RUNNING_CALLS
+    )
+    assert websocket_bridge.DEFAULT_MAX_SHORT_CALLS == server_module.WEBSOCKET_SHORT_CALLS
 
 
 def test_mock_server_wires_its_bridge_as_the_real_server_does(server_module):

@@ -51,6 +51,8 @@ from websockets.sync.server import ServerConnection, serve as serve_websocket
 
 from linuxcnc_pb import hal_pb2, linuxcnc_pb2, websocket_pb2
 
+from .stop_commands import only_stops_things
+
 logger = logging.getLogger(__name__)
 
 # The WebSocket subprotocol a client must offer. A handshake without it is
@@ -98,11 +100,11 @@ DEFAULT_MAX_LONG_RUNNING_CALLS = 6
 
 # Short calls (everything that is neither long-running nor a SendCommand) the
 # bridge has in flight at once, over all connections, when the caller gives no
-# number. They wait in the gRPC server's queue ahead of a SendCommand that
-# arrives later, so the number bounds how long a stop can be held up by them.
-# A short call that finds no place waits in the bridge and is handed on when
-# one is free.
-DEFAULT_MAX_SHORT_CALLS = 6
+# number. Each can hold a worker thread of the gRPC server as long as it runs,
+# so server.py passes a number that, with the long-running calls, still leaves
+# a worker free for a SendCommand. A short call that finds no place waits in
+# the bridge and is handed on when one is free.
+DEFAULT_MAX_SHORT_CALLS = 3
 
 # Short calls of one connection that may wait in the bridge for a place. One
 # more is refused with RESOURCE_EXHAUSTED.
@@ -808,9 +810,10 @@ class _BridgedCall:
         # cancel frame, the deadline, the end of the connection) is the one
         # that deals with the call.
         self.is_waiting = False
-        # While waiting: the encoded request, and the `time.monotonic()`
-        # value of the call's deadline (None: no deadline).
+        # While waiting: the encoded request.
         self.waiting_request_bytes = None
+        # The `time.monotonic()` value of the call's deadline, counted from
+        # the arrival of its `start` frame (None: no deadline).
         self.deadline = None
         # Streams: True once the gRPC call has ended with a status other than
         # OK. A stream thread waiting to queue a frame stops waiting then.
@@ -873,6 +876,30 @@ class _QueuedFrame:
         return server_frame.SerializeToString()
 
 
+# Why a call whose deadline passed before it was handed to gRPC ends.
+DEADLINE_PASSED_BEFORE_HAND_OVER = (
+    "The deadline passed before the WebSocket bridge could hand the call on; "
+    "it was not carried out"
+)
+DEADLINE_PASSED_WHILE_WAITING = (
+    "The deadline passed while the call waited in the WebSocket bridge; "
+    "it was not carried out"
+)
+
+
+def _request_only_stops_things(request_bytes: bytes) -> bool:
+    """
+    Whether an encoded LinuxCNCService.SendCommand request only stops
+    something (`only_stops_things`). A request that does not decode is not a
+    stop.
+    """
+    try:
+        command = linuxcnc_pb2.LinuxCNCCommand.FromString(request_bytes)
+    except DecodeError:
+        return False
+    return only_stops_things(command)
+
+
 class _QueuedClose:
     """Stands in the queue of frames for "close the WebSocket now"."""
 
@@ -890,7 +917,7 @@ class _BridgeConnection:
     is on its way before the next frame is looked at; a stream or WaitComplete
     is handed on or refused (`max_long_running_calls` over the bridge); any
     other unary call is handed on while fewer than `max_short_calls` of them
-    are in flight over the bridge (6 by default), and otherwise waits in the
+    are in flight over the bridge (3 by default), and otherwise waits in the
     bridge for a place (see `WebSocketBridge.add_waiting_call`): it is in
     `_calls_by_id` like any other call, and the bridge's dispatcher thread
     hands it on. That thread never sends and never waits for the client.
@@ -1019,6 +1046,16 @@ class _BridgeConnection:
         )
         self.end()
 
+    def _unary_grace_is_over_locked(self, now: float) -> bool:
+        """
+        The connection has ended and the time its unary calls get after the
+        end has passed: nothing more of it is handed on. `_state` is held.
+        """
+        return (
+            self._ended_at is not None
+            and now >= self._ended_at + self._bridge.peer_end_unary_grace_seconds
+        )
+
     def _let_unary_calls_finish(self) -> None:
         """
         After the connection has ended: give its unary calls a bounded time,
@@ -1039,6 +1076,8 @@ class _BridgeConnection:
     def _read_frames(self) -> None:
         while True:
             websocket_message = self._receive_message()
+            # A call's deadline counts from here, before the frame is decoded.
+            received_at = time.monotonic()
             if self._ended:
                 return
             if websocket_message is None:
@@ -1057,7 +1096,7 @@ class _BridgeConnection:
                 return
             frame_kind = client_frame.WhichOneof("kind")
             if frame_kind == "start":
-                if not self._start_call(client_frame.call_id, client_frame.start):
+                if not self._start_call(client_frame.call_id, client_frame.start, received_at):
                     return
             elif frame_kind == "cancel":
                 self._cancel_call(client_frame.call_id)
@@ -1096,16 +1135,21 @@ class _BridgeConnection:
             return fragments[0]
         return type(fragments[0])().join(fragments)
 
-    def _start_call(self, call_id: int, call_start) -> bool:
+    def _start_call(self, call_id: int, call_start, received_at: float) -> bool:
         """
         Hand the call to gRPC, or refuse it with an `end` frame.
+        `received_at` is the `time.monotonic()` value at which the frame's
+        message had been received.
 
         Returns False if the connection has ended and reading must stop.
         """
-        received_at = time.monotonic()
         timeout_seconds = None
+        # The deadline counts from the frame's arrival, once: every hand-over
+        # to gRPC passes only the time that is left of it.
+        deadline = None
         if call_start.HasField("timeout_ms"):
             timeout_seconds = call_start.timeout_ms / 1000.0
+            deadline = received_at + timeout_seconds
 
         method_name = call_start.method
         is_stream = self._bridge.is_server_stream_by_method.get(method_name)
@@ -1144,7 +1188,11 @@ class _BridgeConnection:
                     f"the WebSocket bridge forwards for {method_name} (the limit is "
                     f"{self._bridge.max_request_bytes(method_name)} bytes)",
                 )
-            elif is_command and self._command_count >= MAX_COMMANDS_PER_CONNECTION:
+            elif (
+                is_command
+                and self._command_count >= MAX_COMMANDS_PER_CONNECTION
+                and not _request_only_stops_things(call_start.request)
+            ):
                 refusal = (
                     grpc.StatusCode.RESOURCE_EXHAUSTED,
                     f"Too many SendCommand calls on this connection (the limit is "
@@ -1158,13 +1206,16 @@ class _BridgeConnection:
                 )
             else:
                 call = _BridgedCall(self, call_id, method_name, is_stream)
+                call.deadline = deadline
                 if self._bridge.take_call_slot(is_command, is_long_running):
                     # Inside the lock: a call that exists is in
                     # `_calls_by_id`, so whoever ends the connection finds
                     # it. Nothing here waits for the server.
                     refusal = self._hand_call_to_grpc_locked(
-                        call, call_start.request, timeout_seconds
+                        call, call_start.request, DEADLINE_PASSED_BEFORE_HAND_OVER
                     )
+                    if refusal is not None:
+                        self._bridge.release_call_slot(is_command, is_long_running, None)
                 elif is_long_running:
                     refusal = (
                         grpc.StatusCode.RESOURCE_EXHAUSTED,
@@ -1180,8 +1231,6 @@ class _BridgeConnection:
                     else:
                         call.is_waiting = True
                         call.waiting_request_bytes = call_start.request
-                        if timeout_seconds is not None:
-                            call.deadline = received_at + timeout_seconds
                         self._waiting_call_count += 1
                         self._waiting_request_bytes += len(call_start.request)
                         self._calls_by_id[call_id] = call
@@ -1233,19 +1282,32 @@ class _BridgeConnection:
         return True
 
     def _hand_call_to_grpc_locked(self, call: _BridgedCall, request_bytes: bytes,
-                                  timeout_seconds):
+                                  deadline_passed_message: str):
         """
-        Hand a call that has its place to gRPC and enter it in the
-        connection's counts; `_state` is held. Returns None, or the status to
-        refuse the call with: its place has then been given back.
+        Hand a call that has its place to gRPC, with what is left of its
+        deadline, and enter it in the connection's counts; `_state` is held.
+        Returns None, or the status to refuse the call with; the caller then
+        gives the place back.
+
+        The last checks are made here, right before the gRPC call is created
+        and in the same hold of `_state`: a call whose deadline has passed is
+        refused with `deadline_passed_message`, and one whose connection's
+        time for unary calls is over is dropped. Neither is forwarded.
         """
+        now = time.monotonic()
+        if self._unary_grace_is_over_locked(now):
+            return (grpc.StatusCode.CANCELLED, "WebSocket connection closed")
+        timeout_seconds = None
+        if call.deadline is not None:
+            timeout_seconds = call.deadline - now
+            if timeout_seconds <= 0:
+                return (grpc.StatusCode.DEADLINE_EXCEEDED, deadline_passed_message)
         try:
             call.grpc_call = self._bridge.start_grpc_call(
                 call.method_name, call.is_stream, request_bytes, timeout_seconds
             )
         except Exception as error:
             logger.exception("Starting WebSocket call %s failed", call.method_name)
-            self._bridge.release_call_slot(call.is_command, call.is_long_running, None)
             return (
                 grpc.StatusCode.INTERNAL,
                 f"WebSocket bridge failure: {type(error).__name__}: {error}",
@@ -1313,8 +1375,7 @@ class _BridgeConnection:
         self._end_waiting_call(
             call,
             grpc.StatusCode.DEADLINE_EXCEEDED,
-            "The deadline passed while the call waited in the WebSocket bridge; "
-            "it was not carried out",
+            DEADLINE_PASSED_WHILE_WAITING,
         )
 
     def hand_on_waiting_call(self, call: _BridgedCall) -> bool:
@@ -1323,8 +1384,9 @@ class _BridgeConnection:
         this call. Hand the call to gRPC, with the time its deadline leaves.
 
         Returns False if the place was not used, because the call waits no
-        longer or its deadline has passed: the caller gives the place back.
-        True if the call has the place now, or had it and has given it back.
+        longer, its deadline has passed, its connection ended longer ago than
+        `peer_end_unary_grace_seconds`, or gRPC could not start it: the caller
+        gives the place back. True if the call has the place now.
         """
         refusal = None
         with self._state:
@@ -1332,27 +1394,18 @@ class _BridgeConnection:
                 return False
             request_bytes = call.waiting_request_bytes
             call.waiting_request_bytes = None
-            timeout_seconds = None
-            if call.deadline is not None:
-                timeout_seconds = call.deadline - time.monotonic()
-            if timeout_seconds is not None and timeout_seconds <= 0:
-                place_was_used = False
-                refusal = (
-                    grpc.StatusCode.DEADLINE_EXCEEDED,
-                    "The deadline passed while the call waited in the WebSocket "
-                    "bridge; it was not carried out",
-                )
-            else:
-                # Gives the place back itself if it fails.
-                refusal = self._hand_call_to_grpc_locked(call, request_bytes, timeout_seconds)
-                place_was_used = True
+            # Also drops the call if the connection's time for its unary
+            # calls is over: its own thread drops the calls still waiting.
+            refusal = self._hand_call_to_grpc_locked(
+                call, request_bytes, DEADLINE_PASSED_WHILE_WAITING
+            )
             if refusal is not None:
                 self._queue_frame_locked(_QueuedFrame(call.call_id, status=refusal))
                 del self._calls_by_id[call.call_id]
                 self._state.notify_all()
         if refusal is not None:
             self._end_if_too_much_is_queued()
-            return place_was_used
+            return False
         # Outside the lock: runs at once, in this thread, if the call is over.
         call.grpc_call.add_done_callback(functools.partial(self._unary_call_done, call))
         return True
@@ -1634,7 +1687,9 @@ class WebSocketBridge:
         max_short_calls: Other calls, SendCommand excluded, in flight at
             once, over all connections. One more waits in the bridge until a
             place is free, up to `MAX_WAITING_CALLS_PER_CONNECTION` per
-            connection. Default: `DEFAULT_MAX_SHORT_CALLS`.
+            connection. Each can hold a worker thread of the gRPC server too,
+            so this plus `max_long_running_calls` must be smaller than the
+            server's number of workers. Default: `DEFAULT_MAX_SHORT_CALLS`.
         max_connections: Connections at once. One more is refused with
             HTTP 503. Default: `DEFAULT_MAX_CONNECTIONS`.
         write_stall_timeout_seconds: A client that takes no data at all for
