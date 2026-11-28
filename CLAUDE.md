@@ -2425,10 +2425,27 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   or the services. `test_bridge_and_client_import_without_linuxcnc_or_the_server` checks it.
 - **Envelope**: `proto/websocket.proto`, package `linuxcnc.websocket`. `ClientFrame{call_id,
   start | cancel}`, `ServerFrame{call_id, headers | message | end}`. `end` (`CallEnd`, a gRPC
-  status code and message) is always the last frame of a call. `CallStart.timeout_ms` becomes
+  status code and message, and `reason`) is always the last frame of a call. `CallStart.timeout_ms` becomes
   the gRPC deadline, counted from the frame's arrival; 0 ends the call at once with
   `DEADLINE_EXCEEDED`. `websocket.proto` is generated for Python and Node only: it is not in
   the Go or Rust generation and not in `packages/rust/proto`.
+- **`CallEnd.reason` (by decision a narrow field, not a metadata map)**: the value of the
+  server's `linuxcnc-grpc-reason` trailing metadata (`not-connected`, `linuxcnc-gone`; see
+  "Trailing metadata on not-connected"), so WebSocket clients can tell LinuxCNC's state from
+  a transport failure as gRPC clients can. `_reason_of_finished_call` reads
+  `grpc_call.trailing_metadata()` of a finished call that ended `UNAVAILABLE` (unary in
+  `_unary_call_done`, streams at the end of `_forward_stream_messages`), takes only
+  `REASON_METADATA_KEY` with a `str` value, and gives `""` on any failure, so reading it
+  never changes how a call ends. Only `UNAVAILABLE` is read: a call the bridge cancels just as
+  the server's `UNAVAILABLE` completes can end `CANCELLED` with the server's trailers recorded
+  (reproduced with grpcio's completion handler). Everything the bridge ends itself (refusals, a waiting call
+  cancelled or past its deadline, a connection that ended, a bridge failure) has `""`.
+  `REASON_METADATA_KEY` is repeated in `websocket_bridge.py` (it imports no service);
+  `TestReasonMetadata::test_metadata_key_matches_the_services` keeps it equal. A general
+  metadata map was not added: no other metadata the server sets is meant for clients, and
+  forwarding all of it would pass on whatever gRPC or a proxy adds.
+  `TestReasonMetadata` (mock with `_linuxcnc_connected = False`) and the Node suite's
+  "mock server waiting for LinuxCNC" (`tests/mock_server.py --disconnected`) check it.
 - Methods are looked up in `build_method_table()`, built from the pb2 service descriptors
   (LinuxCNCService, HalService, `grpc.health.v1.Health`), which says unary or
   server-streaming: 23 methods (12 + 9 + Check and Watch). Client-streaming methods are left
@@ -2965,8 +2982,11 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   - `close()` returns within about `CLOSE_TIMEOUT_SECONDS` (5.0): the closing handshake runs
     in `websocket-client-closer` with `CLOSE_HANDSHAKE_TIMEOUT_SECONDS` (2.0), and the socket
     is shut down if it has not returned by then (`TestCloseFallback`).
-  - `WebSocketRpcError(code, details)` with a `grpc.StatusCode`. Not a `grpc.RpcError` (no
-    `code()`/`details()` methods; the docs say so), picklable through `__reduce__`. A closed
+  - `WebSocketRpcError(code, details, reason="")` with a `grpc.StatusCode`; `reason` is
+    `CallEnd.reason`, and errors the client makes itself have `""`. The final status of a
+    call is a 3-tuple `(code, details, reason)` (`_PendingCall.finish`). Not a
+    `grpc.RpcError` (no `code()`/`details()` methods; the docs say so), picklable through
+    `__reduce__` (all three). A closed
     connection gives `UNAVAILABLE` with details from `_describe_close` (who closed it, the
     code and reason, or the cause of a lost connection), or the write stall.
   - `timeout_to_milliseconds`: `None` and infinity mean no deadline, NaN and negative raise
@@ -3048,7 +3068,8 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   are `ServerStream` (async iterable, `cancel()`, `accepted`, and leaving the loop cancels).
   `callUnary`/`callStream` take a method name and bytes (for the health service).
   `opened()`, `close()` (code 1000), `isClosed`, `GrpcStatusCode`, `WebSocketRpcError`
-  (`code` number, `details`). A call stays in `activeCalls`, and so keeps its id, until the
+  (`code` number, `details`, `reason`: `CallEnd.reason`, `''` by default and for errors the
+  client makes itself). A call stays in `activeCalls`, and so keeps its id, until the
   server's `end` or the connection closes, whatever the caller did (abort, cancel, leaving
   the loop, buffer overflow, a message it could not decode); only a start still held for the
   open is dropped and frees its id at once. Start frames of calls made while the socket
@@ -3074,7 +3095,7 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   number, and lets generated code stop silently at a stray end-group tag). It refuses
   what protobuf parsers refuse: truncated or overlong varints, a tag above 32 bits, field 0,
   wire types 6 and 7, an end-group tag outside its group or for another field, a length
-  beyond the data, invalid UTF-8 in `status_message`. Each embedded `end`/`headers`
+  beyond the data, invalid UTF-8 in `status_message` or `reason`. Each embedded `end`/`headers`
   occurrence is parsed on its own before it is merged. A refused frame takes the
   unreadable-frame path (close 4000). `oneof=unions` was not used: it would change the
   frame types and still not merge. Tests:

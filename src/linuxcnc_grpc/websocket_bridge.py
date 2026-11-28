@@ -68,6 +68,12 @@ WEBSOCKET_ENVELOPE_BYTES = 1024
 DEFAULT_MAX_MESSAGE_BYTES = 10 * 1024 * 1024 + 1024 * 1024 + WEBSOCKET_ENVELOPE_BYTES
 
 # The methods the bridge treats specially.
+# The trailing metadata key the server's services set on an UNAVAILABLE
+# abort to say why (`linuxcnc_service.REASON_METADATA_KEY`, repeated here
+# because this module imports neither service; a test keeps them equal). Its
+# value is passed on in `CallEnd.reason`; no other metadata is.
+REASON_METADATA_KEY = "linuxcnc-grpc-reason"
+
 SEND_COMMAND_METHOD = "/linuxcnc.LinuxCNCService/SendCommand"
 WAIT_COMPLETE_METHOD = "/linuxcnc.LinuxCNCService/WaitComplete"
 UPLOAD_FILE_METHOD = "/linuxcnc.LinuxCNCService/UploadFile"
@@ -844,14 +850,17 @@ class _QueuedFrame:
     `REFUSAL_DELAY_SECONDS`).
     """
 
-    __slots__ = ("call_id", "response_bytes", "status", "not_before")
+    __slots__ = ("call_id", "response_bytes", "status", "reason", "not_before")
 
-    def __init__(self, call_id, response_bytes=None, status=None, not_before=None):
+    def __init__(self, call_id, response_bytes=None, status=None, not_before=None, reason=""):
         self.call_id = call_id
         # One of the two is given: a `message` frame or an `end` frame.
         # Neither: a `headers` frame.
         self.response_bytes = response_bytes
         self.status = status
+        # For an `end` frame: `CallEnd.reason`, the server's
+        # REASON_METADATA_KEY trailing metadata, or empty.
+        self.reason = reason
         self.not_before = not_before
 
     @property
@@ -860,7 +869,7 @@ class _QueuedFrame:
         if self.response_bytes is not None:
             return len(self.response_bytes) + 16
         if self.status is not None:
-            return len(self.status[1]) + 16
+            return len(self.status[1]) + len(self.reason) + 16
         return 16
 
     def encode(self) -> bytes:
@@ -875,6 +884,7 @@ class _QueuedFrame:
                 end=websocket_pb2.CallEnd(
                     status_code=status_code_number(status_code),
                     status_message=status_message,
+                    reason=self.reason,
                 ),
             )
         else:
@@ -882,6 +892,26 @@ class _QueuedFrame:
                 call_id=self.call_id, headers=websocket_pb2.CallHeaders()
             )
         return server_frame.SerializeToString()
+
+
+def _reason_of_finished_call(call: _BridgedCall) -> str:
+    """
+    The value of the REASON_METADATA_KEY trailing metadata of a finished
+    gRPC call, or empty. Only that key is read, and only a text value is
+    taken. A failure to read the metadata gives empty: it never changes how
+    the call ends.
+    """
+    try:
+        trailing_metadata = call.grpc_call.trailing_metadata()
+        for metadata_key, metadata_value in trailing_metadata or ():
+            if metadata_key == REASON_METADATA_KEY and isinstance(metadata_value, str):
+                return metadata_value
+    except Exception:
+        logger.debug(
+            "Reading the trailing metadata of WebSocket call %s failed",
+            call.method_name, exc_info=True,
+        )
+    return ""
 
 
 # Why a call whose deadline passed before it was handed to gRPC ends.
@@ -1440,6 +1470,7 @@ class _BridgeConnection:
         the channel share: it must not wait for anything.
         """
         response_bytes = None
+        reason = ""
         try:
             status_code = call.grpc_call.code()
             if status_code is grpc.StatusCode.OK:
@@ -1447,13 +1478,16 @@ class _BridgeConnection:
                 response_bytes = call.grpc_call.result()
             else:
                 status_message = call.grpc_call.details() or ""
+                if status_code is grpc.StatusCode.UNAVAILABLE:
+                    reason = _reason_of_finished_call(call)
         except Exception as error:
             logger.exception("WebSocket call %s failed in the bridge", call.method_name)
             status_code = grpc.StatusCode.INTERNAL
             status_message = f"WebSocket bridge failure: {type(error).__name__}: {error}"
             response_bytes = None
+            reason = ""
         try:
-            self._finish_call(call, status_code, status_message, response_bytes)
+            self._finish_call(call, status_code, status_message, response_bytes, reason)
         except Exception:
             logger.exception(
                 "Ending WebSocket call %s failed in the bridge", call.method_name
@@ -1471,22 +1505,25 @@ class _BridgeConnection:
         call.grpc_call.add_done_callback(functools.partial(self._stream_call_done, call))
         status_code = grpc.StatusCode.INTERNAL
         status_message = ""
+        reason = ""
         try:
-            status_code, status_message = self._forward_stream_messages(call)
+            status_code, status_message, reason = self._forward_stream_messages(call)
         except _ConnectionEnded:
             # The client is gone; the `end` cannot be delivered either.
             status_code = grpc.StatusCode.CANCELLED
             status_message = "WebSocket connection closed"
+            reason = ""
         except Exception as error:
             logger.exception("WebSocket call %s failed in the bridge", call.method_name)
             status_code = grpc.StatusCode.INTERNAL
             status_message = f"WebSocket bridge failure: {type(error).__name__}: {error}"
+            reason = ""
         finally:
             # A stream that stopped early (the client went away) must not go
             # on running on the gRPC server.
             call.cancel()
             try:
-                self._finish_call(call, status_code, status_message)
+                self._finish_call(call, status_code, status_message, reason=reason)
             except Exception:
                 logger.exception(
                     "Ending WebSocket call %s failed in the bridge", call.method_name
@@ -1537,14 +1574,17 @@ class _BridgeConnection:
             pass  # the frame that waited is dropped; the call's status says why
         status_code = grpc_call.code()
         if status_code is grpc.StatusCode.OK:
-            return status_code, ""
-        return status_code, grpc_call.details() or ""
+            return status_code, "", ""
+        reason = (_reason_of_finished_call(call)
+                  if status_code is grpc.StatusCode.UNAVAILABLE else "")
+        return status_code, grpc_call.details() or "", reason
 
     def _finish_call(self, call: _BridgedCall, status_code, status_message: str,
-                     response_bytes: bytes | None = None) -> None:
+                     response_bytes: bytes | None = None, reason: str = "") -> None:
         """
         The call is over on the gRPC side: give back its place in the counts,
-        queue its last frames and, in the same lock hold, free its id. Only
+        queue its last frames and, in the same lock hold, free its id.
+        `reason` goes into `CallEnd.reason`. Only
         the first caller for a call does this, while the call is the one in
         `_calls_by_id` under its id; for anyone else it does nothing. Does
         not wait.
@@ -1564,7 +1604,7 @@ class _BridgeConnection:
                     _QueuedFrame(call.call_id, response_bytes=response_bytes)
                 )
             self._queue_frame_locked(
-                _QueuedFrame(call.call_id, status=(status_code, status_message))
+                _QueuedFrame(call.call_id, status=(status_code, status_message), reason=reason)
             )
             del self._calls_by_id[call.call_id]
             self._state.notify_all()

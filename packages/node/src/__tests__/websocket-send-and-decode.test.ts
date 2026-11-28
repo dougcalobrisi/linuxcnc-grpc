@@ -319,10 +319,11 @@ function lengthDelimited(fieldNumber: number, payload: Uint8Array | number[]): n
 const callIdField = (callId: number) => [0x08, ...varint(callId)];
 const headersField = () => lengthDelimited(2, []);
 const messageField = (messageBytes: Uint8Array) => lengthDelimited(3, messageBytes);
-const endField = (statusCode?: number, statusMessage?: string) =>
+const endField = (statusCode?: number, statusMessage?: string, reason?: string) =>
   lengthDelimited(4, [
     ...(statusCode === undefined ? [] : [0x08, ...varint(statusCode)]),
     ...(statusMessage === undefined ? [] : lengthDelimited(2, new TextEncoder().encode(statusMessage))),
+    ...(reason === undefined ? [] : lengthDelimited(3, new TextEncoder().encode(reason))),
   ]);
 
 function frame(...fields: number[][]): Uint8Array {
@@ -385,6 +386,47 @@ describe('a ServerFrame with more than one member of its oneof', () => {
     expect(error.details).toBe('boom');
   });
 
+  it('an end carries its reason, and two end members merge it field by field', async () => {
+    const { client, socket } = await openClient();
+    const firstCall = client.linuxcnc.getStatus();
+    const secondCall = client.linuxcnc.getStatus();
+    const [firstCallId, secondCallId] = socket.sentFrames.map((sentFrame) => sentFrame.callId);
+    socket.deliverBytes(frame(callIdField(firstCallId), endField(GrpcStatusCode.UNAVAILABLE, 'down', 'not-connected')));
+    socket.deliverBytes(
+      frame(
+        callIdField(secondCallId),
+        endField(GrpcStatusCode.UNAVAILABLE, undefined, 'linuxcnc-gone'),
+        endField(undefined, 'gone'),
+        endField(undefined, undefined, 'not-connected')
+      )
+    );
+    const firstError = await expectRpcError(firstCall, GrpcStatusCode.UNAVAILABLE);
+    expect([firstError.details, firstError.reason]).toEqual(['down', 'not-connected']);
+    const secondError = await expectRpcError(secondCall, GrpcStatusCode.UNAVAILABLE);
+    expect([secondError.details, secondError.reason]).toEqual(['gone', 'not-connected']);
+  });
+
+  it('an end without a reason gives an error whose reason is empty', async () => {
+    const { client, socket } = await openClient();
+    const call = client.linuxcnc.getStatus();
+    const callId = socket.sentFrames[0].callId;
+    socket.deliverBytes(frame(callIdField(callId), endField(GrpcStatusCode.UNAVAILABLE, 'down')));
+    const error = await expectRpcError(call, GrpcStatusCode.UNAVAILABLE);
+    expect(error.reason).toBe('');
+    expect(new WebSocketRpcError(GrpcStatusCode.INTERNAL, 'x').reason).toBe('');
+  });
+
+  it('a leading byte order mark in a string is kept, as protobuf keeps it', async () => {
+    const { client, socket } = await openClient();
+    const call = client.linuxcnc.getStatus();
+    const callId = socket.sentFrames[0].callId;
+    socket.deliverBytes(
+      frame(callIdField(callId), endField(GrpcStatusCode.UNAVAILABLE, '﻿down', '﻿')),
+    );
+    const error = await expectRpcError(call, GrpcStatusCode.UNAVAILABLE);
+    expect([error.details, error.reason]).toEqual(['﻿down', '﻿']);
+  });
+
   it('an end, another member, then an end does not merge across the other member', async () => {
     const { client, socket } = await openClient();
     const call = client.linuxcnc.getStatus();
@@ -428,6 +470,7 @@ describe('a ServerFrame that protobuf parsers refuse', () => {
     ['an unknown group closed by another field number', '0801 2b 34 2200'],
     ['a length of 2^32', '0801 1a 8080808010'],
     ['a status message that is not UTF-8', '0801 2204 1202fffe'],
+    ['a reason that is not UTF-8', '0801 2206 080e 1a02fffe'],
     ['field number 0', '0801 02 00'],
     ['wire type 6', '0801 2e 2200'],
     ['a truncated fixed64 field', '0801 29 0102'],

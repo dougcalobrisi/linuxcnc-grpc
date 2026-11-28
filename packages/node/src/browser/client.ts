@@ -119,12 +119,21 @@ export class WebSocketRpcError extends Error {
   readonly code: number;
   /** The status details. */
   readonly details: string;
+  /**
+   * The server's `linuxcnc-grpc-reason` trailing metadata, as the bridge
+   * passed it on in `CallEnd.reason`: `'not-connected'` or `'linuxcnc-gone'`
+   * on an UNAVAILABLE from the server, `''` when the server set none. A
+   * closed connection, a local abort or cancel, and a refusal by the bridge
+   * never set it.
+   */
+  readonly reason: string;
 
-  constructor(code: number, details: string) {
+  constructor(code: number, details: string, reason = '') {
     super(`${grpcStatusName(code)}: ${details}`);
     this.name = 'WebSocketRpcError';
     this.code = code;
     this.details = details;
+    this.reason = reason;
   }
 }
 
@@ -279,6 +288,7 @@ function binaryMessageBytes(data: unknown): Uint8Array | undefined {
 interface ReceivedCallEnd {
   statusCode: number;
   statusMessage: string;
+  reason: string;
 }
 
 /** What a ServerFrame says, with its `kind` oneof as protobuf parsers read it. */
@@ -297,6 +307,7 @@ const SERVER_FRAME_KIND_FIELDS: Record<number, 'headers' | 'message' | 'end'> = 
 };
 const CALL_END_STATUS_CODE_FIELD = 1;
 const CALL_END_STATUS_MESSAGE_FIELD = 2;
+const CALL_END_REASON_FIELD = 3;
 
 const WIRE_TYPE_VARINT = 0;
 const WIRE_TYPE_FIXED64 = 1;
@@ -413,7 +424,7 @@ class StrictWireReader {
   }
 }
 
-const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** Parses one occurrence of an embedded CallEnd, giving only the fields it holds. */
 function parseCallEndOccurrence(occurrenceBytes: Uint8Array): Partial<ReceivedCallEnd> {
@@ -425,6 +436,8 @@ function parseCallEndOccurrence(occurrenceBytes: Uint8Array): Partial<ReceivedCa
       fieldsFound.statusCode = reader.varint().low32 | 0;
     } else if (fieldNumber === CALL_END_STATUS_MESSAGE_FIELD && wireType === WIRE_TYPE_LENGTH_DELIMITED) {
       fieldsFound.statusMessage = strictUtf8Decoder.decode(reader.lengthDelimited());
+    } else if (fieldNumber === CALL_END_REASON_FIELD && wireType === WIRE_TYPE_LENGTH_DELIMITED) {
+      fieldsFound.reason = strictUtf8Decoder.decode(reader.lengthDelimited());
     } else {
       reader.skipField(fieldNumber, wireType);
     }
@@ -457,7 +470,7 @@ function decodeServerFrame(frameBytes: Uint8Array): ReceivedServerFrame {
   let callId = 0;
   let kind: 'headers' | 'message' | 'end' | undefined;
   let messageBytes: Uint8Array = new Uint8Array(0);
-  let mergedEnd: ReceivedCallEnd = { statusCode: 0, statusMessage: '' };
+  let mergedEnd: ReceivedCallEnd = { statusCode: 0, statusMessage: '', reason: '' };
   while (!reader.atEnd) {
     const { fieldNumber, wireType } = reader.tag();
     if (fieldNumber === SERVER_FRAME_CALL_ID_FIELD && wireType === WIRE_TYPE_VARINT) {
@@ -473,7 +486,7 @@ function decodeServerFrame(frameBytes: Uint8Array): ReceivedServerFrame {
     if (kindOfField !== kind) {
       // Another member of the oneof: it replaces the one before.
       kind = kindOfField;
-      mergedEnd = { statusCode: 0, statusMessage: '' };
+      mergedEnd = { statusCode: 0, statusMessage: '', reason: '' };
     }
     if (kindOfField === 'message') {
       messageBytes = fieldBytes;
@@ -1175,7 +1188,7 @@ export class LinuxCNCWebSocketClient {
       listener.onEnd(
         statusCode === GrpcStatusCode.OK
           ? undefined
-          : new WebSocketRpcError(statusCode, serverFrame.end.statusMessage)
+          : new WebSocketRpcError(statusCode, serverFrame.end.statusMessage, serverFrame.end.reason)
       );
     } else if (serverFrame.kind === 'message') {
       listener.onMessage(serverFrame.messageBytes);

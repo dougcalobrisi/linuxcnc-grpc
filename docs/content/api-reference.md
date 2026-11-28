@@ -104,6 +104,11 @@ except grpc.RpcError as error:
         ...  # LinuxCNC's task is stopped; ask again shortly
 ```
 
+Through the [WebSocket bridge](websocket.md) the same value arrives in
+`CallEnd.reason`, and both WebSocket clients expose it as `reason` on
+`WebSocketRpcError` (empty when there is none), see
+[Why LinuxCNC is unavailable](websocket.md#why-linuxcnc-is-unavailable-callendreason).
+
 ### GetStatus
 
 Get the current machine status.

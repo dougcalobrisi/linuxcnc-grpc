@@ -230,6 +230,7 @@ message CallHeaders {}
 message CallEnd {
   int32 status_code = 1;           // gRPC status code, 0 is OK
   string status_message = 2;
+  string reason = 3;               // the server's linuxcnc-grpc-reason, or empty
 }
 ```
 
@@ -607,6 +608,33 @@ connection has closed or was closed by the client, and the browser client
 also when it could not be opened (the Python client raises the opening
 error from its constructor instead).
 
+### Why LinuxCNC is unavailable: `CallEnd.reason`
+
+On the gRPC port the server marks its own `UNAVAILABLE` answers with the
+trailing metadata entry `linuxcnc-grpc-reason` (see
+[LinuxCNCService](api-reference.md#linuxcncservice)):
+`not-connected` while it waits for LinuxCNC, `linuxcnc-gone` once the
+LinuxCNC it was attached to has gone and the server is stopping. The bridge
+passes that value on in `CallEnd.reason`, for unary calls and streams alike,
+and both clients expose it as `reason` on `WebSocketRpcError`. No other
+metadata is passed on.
+
+`reason` is empty when the server set none. A closed connection, a call the
+bridge refused or ended (a limit, a cancel, a deadline, the end of the
+connection) and a call a client ended locally never have one. So an
+`UNAVAILABLE` with an empty `reason` says nothing about LinuxCNC: it can be
+the connection to the bridge or to the server failing, and for a command
+whose answer was lost the outcome is unknown (see
+[When the connection ends](#when-the-connection-ends)). An `UNAVAILABLE`
+with `not-connected` or `linuxcnc-gone` comes from the server itself, which
+is not connected to LinuxCNC or has found it gone. A `SendCommand` answered
+that way was not sent (a stop the server still sends once LinuxCNC is gone
+gets a `CommandResponse`, not this error). Other calls may have done part of
+their work first: a HAL read, for example, can read its value and then be
+answered `linuxcnc-gone` because LinuxCNC was found gone before it returned.
+A stream answered that way was ended by the server when it found LinuxCNC
+gone. The bridge passes the reason on only with `UNAVAILABLE`.
+
 ## Python client
 
 `linuxcnc_grpc.websocket_client` is a client for programs that want to go
@@ -705,15 +733,18 @@ needs the `websocket` extra.
   instead of one"), as in the browser client. The bridge never sends more
   than one; this guards against a faulty server.
 - A call that ends with a status other than OK raises `WebSocketRpcError`,
-  with the attributes `code` (a `grpc.StatusCode`) and `details`. It is not a
-  `grpc.RpcError`, so code that catches `grpc.RpcError` does not catch it,
-  and it has no `code()` or `details()` methods. It can be pickled.
+  with the attributes `code` (a `grpc.StatusCode`), `details` and `reason`
+  (`CallEnd.reason`, see [above](#why-linuxcnc-is-unavailable-callendreason);
+  `""` when there is none). It is not a `grpc.RpcError`, so code that
+  catches `grpc.RpcError` does not catch it, and it has no `code()`,
+  `details()` or `trailing_metadata()` methods. It can be pickled.
 - Like the bridge, the client queues what it sends, so a server that is slow
   to read never keeps it from reading. It drops the connection if the server
   takes no data for 30 seconds while frames wait; calls then fail with
   `UNAVAILABLE` ("the server took no data for 30.0 s").
 
 ```python
+import grpc
 from linuxcnc_pb import linuxcnc_pb2
 from linuxcnc_grpc.websocket_client import (
     LinuxCNCWebSocketStub,
@@ -734,7 +765,10 @@ with WebSocketClient("ws://cnc-machine:8080") as client:
                 if count == 10:
                     break
     except WebSocketRpcError as error:
-        print(f"{error.code.name}: {error.details}")
+        if error.code is grpc.StatusCode.UNAVAILABLE and error.reason == "not-connected":
+            print("The server is waiting for LinuxCNC")
+        else:
+            print(f"{error.code.name}: {error.details}")
 ```
 
 See `examples/python/websocket_status.py` for a complete program.
@@ -768,8 +802,10 @@ not exported.
   of its own.
 - A unary method returns a `Promise`. A call that ends with a status other
   than OK rejects with a `WebSocketRpcError`, whose `code` is a number (see
-  `GrpcStatusCode`) and whose `details` is the status message. Its `message`
-  is `"<status name>: <details>"`.
+  `GrpcStatusCode`) and whose `details` is the status message. Its `reason`
+  is `CallEnd.reason` (`'not-connected'`, `'linuxcnc-gone'`, or `''`, see
+  [above](#why-linuxcnc-is-unavailable-callendreason)). Its `message` is
+  `"<status name>: <details>"`.
 - Aborting a call rejects it with `CANCELLED` at once and sends a `cancel`.
   A call that was already sent may have been carried out all the same. The
   client keeps the call's `call_id` until the server's `end` arrives, so it
@@ -811,7 +847,8 @@ not exported.
   client's included: if a frame carries more than one member of `kind`,
   the last one is the one that counts, and two `end` members merge. A frame
   that protobuf parsers would refuse (a bad tag, a length beyond the frame,
-  a malformed `end` or `headers`, a `status_message` that is not UTF-8)
+  a malformed `end` or `headers`, a `status_message` or `reason` that is
+  not UTF-8)
   closes the connection with code 4000. The bridge sends one member per
   frame.
 - `client.callUnary(method, requestBytes, options?)` and
@@ -845,7 +882,11 @@ try {
   }
 } catch (error) {
   if (error instanceof WebSocketRpcError) {
-    console.error(error.message);
+    if (error.reason === "not-connected") {
+      console.error("The server is waiting for LinuxCNC");
+    } else {
+      console.error(error.message);
+    }
   } else {
     throw error;
   }

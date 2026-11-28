@@ -65,6 +65,17 @@ export interface CallEnd {
   statusCode: number;
   /** The status details, empty when status_code is 0. */
   statusMessage: string;
+  /**
+   * The value of the server's `linuxcnc-grpc-reason` trailing metadata, empty
+   * when there was none: "not-connected" (the server is waiting for
+   * LinuxCNC) or "linuxcnc-gone" (the LinuxCNC it was attached to has gone,
+   * and the server is stopping), on an UNAVAILABLE status. It is what a gRPC
+   * client reads from the trailing metadata; no other metadata is passed on.
+   * A transport failure, a refusal by the bridge itself and a call the
+   * bridge ended (cancel, deadline, end of the connection) never set it, so
+   * an UNAVAILABLE without it says nothing about LinuxCNC.
+   */
+  reason: string;
 }
 
 function createBaseClientFrame(): ClientFrame {
@@ -452,7 +463,7 @@ export const CallHeaders: MessageFns<CallHeaders> = {
 };
 
 function createBaseCallEnd(): CallEnd {
-  return { statusCode: 0, statusMessage: "" };
+  return { statusCode: 0, statusMessage: "", reason: "" };
 }
 
 export const CallEnd: MessageFns<CallEnd> = {
@@ -462,6 +473,9 @@ export const CallEnd: MessageFns<CallEnd> = {
     }
     if (message.statusMessage !== "") {
       writer.uint32(18).string(message.statusMessage);
+    }
+    if (message.reason !== "") {
+      writer.uint32(26).string(message.reason);
     }
     return writer;
   },
@@ -489,6 +503,14 @@ export const CallEnd: MessageFns<CallEnd> = {
           message.statusMessage = reader.string();
           continue;
         }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.reason = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -502,6 +524,7 @@ export const CallEnd: MessageFns<CallEnd> = {
     return {
       statusCode: isSet(object.statusCode) ? globalThis.Number(object.statusCode) : 0,
       statusMessage: isSet(object.statusMessage) ? globalThis.String(object.statusMessage) : "",
+      reason: isSet(object.reason) ? globalThis.String(object.reason) : "",
     };
   },
 
@@ -513,6 +536,9 @@ export const CallEnd: MessageFns<CallEnd> = {
     if (message.statusMessage !== "") {
       obj.statusMessage = message.statusMessage;
     }
+    if (message.reason !== "") {
+      obj.reason = message.reason;
+    }
     return obj;
   },
 
@@ -523,6 +549,7 @@ export const CallEnd: MessageFns<CallEnd> = {
     const message = createBaseCallEnd();
     message.statusCode = object.statusCode ?? 0;
     message.statusMessage = object.statusMessage ?? "";
+    message.reason = object.reason ?? "";
     return message;
   },
 };

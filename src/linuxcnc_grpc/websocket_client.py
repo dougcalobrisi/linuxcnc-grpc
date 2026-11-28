@@ -102,16 +102,22 @@ class WebSocketRpcError(Exception):
             connection closed before the call ended; the details then say
             how it closed.
         details: The status message.
+        reason: The server's `linuxcnc-grpc-reason` trailing metadata, as
+            the bridge passed it on in `CallEnd.reason`: "not-connected" or
+            "linuxcnc-gone" on an UNAVAILABLE from the server, empty when
+            the server set none. A closed connection, a local timeout or
+            cancel, and a refusal by the bridge never set it.
     """
 
-    def __init__(self, code: grpc.StatusCode, details: str):
+    def __init__(self, code: grpc.StatusCode, details: str, reason: str = ""):
         super().__init__(f"{code.name}: {details}")
         self.code = code
         self.details = details
+        self.reason = reason
 
     def __reduce__(self):
         # The default would rebuild the error from its one-string message.
-        return (type(self), (self.code, self.details))
+        return (type(self), (self.code, self.details, self.reason))
 
 
 def timeout_to_milliseconds(timeout) -> int | None:
@@ -291,7 +297,7 @@ class _PendingCall:
 
     @property
     def final_status(self):
-        """(status code, details) once the call is over, else None."""
+        """(status code, details, reason) once the call is over, else None."""
         return self._final_status
 
     def deliver_headers(self) -> None:
@@ -325,6 +331,7 @@ class _PendingCall:
                     grpc.StatusCode.RESOURCE_EXHAUSTED,
                     f"The stream was cancelled: {self._max_buffered_messages} messages "
                     f"were waiting to be read and another arrived",
+                    "",
                 )
                 self._state.notify_all()
                 return False
@@ -347,11 +354,11 @@ class _PendingCall:
         self.abandoned = True
         self._buffered_messages.clear()
 
-    def finish(self, status_code: grpc.StatusCode, status_message: str) -> None:
+    def finish(self, status_code: grpc.StatusCode, status_message: str, reason: str = "") -> None:
         """Set the final status, unless the call already has one."""
         with self._state:
             if self._final_status is None:
-                self._final_status = (status_code, status_message)
+                self._final_status = (status_code, status_message, reason)
             self._state.notify_all()
 
     def set_start_outcome(self, start_outcome) -> None:
@@ -567,13 +574,13 @@ class WebSocketStream:
             frame_kind, payload = received_frame
             if frame_kind == _FRAME_MESSAGE:
                 return self._response_type.FromString(payload)
-            status_code, status_message = payload
+            status_code, status_message, reason = payload
             with self._end_lock:
                 end_already_reported = self._end_reported
                 self._end_reported = True
             if end_already_reported or status_code is grpc.StatusCode.OK:
                 raise StopIteration
-            raise WebSocketRpcError(status_code, status_message)
+            raise WebSocketRpcError(status_code, status_message, reason)
 
     def wait_for_headers(self, timeout: float | None = None) -> bool:
         """
@@ -603,9 +610,9 @@ class WebSocketStream:
             if headers_or_final_status is True:
                 return True
             if headers_or_final_status is not None:
-                status_code, status_message = headers_or_final_status
+                status_code, status_message, reason = headers_or_final_status
                 if status_code is not grpc.StatusCode.OK:
-                    raise WebSocketRpcError(status_code, status_message)
+                    raise WebSocketRpcError(status_code, status_message, reason)
                 return False
             if call_deadline is not None and time.monotonic() >= call_deadline:
                 self._client._deadline_reached(self._pending_call)
@@ -899,9 +906,9 @@ class WebSocketClient:
                 if frame_kind == _FRAME_MESSAGE:
                     response_bytes = payload
                     continue
-                status_code, status_message = payload
+                status_code, status_message, reason = payload
                 if status_code is not grpc.StatusCode.OK:
-                    raise WebSocketRpcError(status_code, status_message)
+                    raise WebSocketRpcError(status_code, status_message, reason)
                 # Counted as they arrived, not as they were read: a second
                 # message is an error whether or not the first was read.
                 response_message_count = pending_call.response_message_count
@@ -1455,7 +1462,9 @@ class WebSocketClient:
             status_code = _STATUS_CODE_BY_NUMBER.get(
                 server_frame.end.status_code, grpc.StatusCode.UNKNOWN
             )
-            pending_call.finish(status_code, server_frame.end.status_message)
+            pending_call.finish(
+                status_code, server_frame.end.status_message, server_frame.end.reason
+            )
 
     def _fail_pending_calls(self, closed_details: str | None) -> None:
         with self._lock:

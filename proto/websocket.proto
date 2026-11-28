@@ -21,7 +21,9 @@
 //      call_id may be used again.
 //   3. A unary call that succeeds sends one `message` and then `end` with
 //      status_code 0. A call that fails sends `end` with the gRPC status code
-//      and no `message`.
+//      and no `message`. When the server said why LinuxCNC is unavailable
+//      (the `linuxcnc-grpc-reason` trailing metadata of the gRPC API), `end`
+//      carries that value in `reason`.
 //   4. The client may send ClientFrame{call_id, cancel} at any time. The
 //      server still sends `end` (normally with status CANCELLED). After a
 //      cancel the call may or may not have been carried out: the server
@@ -110,4 +112,14 @@ message CallEnd {
 
   // The status details, empty when status_code is 0.
   string status_message = 2;
+
+  // The value of the server's `linuxcnc-grpc-reason` trailing metadata, empty
+  // when there was none: "not-connected" (the server is waiting for
+  // LinuxCNC) or "linuxcnc-gone" (the LinuxCNC it was attached to has gone,
+  // and the server is stopping), on an UNAVAILABLE status. It is what a gRPC
+  // client reads from the trailing metadata; no other metadata is passed on.
+  // A transport failure, a refusal by the bridge itself and a call the
+  // bridge ended (cancel, deadline, end of the connection) never set it, so
+  // an UNAVAILABLE without it says nothing about LinuxCNC.
+  string reason = 3;
 }

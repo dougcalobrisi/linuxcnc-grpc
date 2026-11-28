@@ -43,12 +43,13 @@ interface RunningMockServer {
  * picks (`--port 0 --websocket-port 0`), and reads the ports it bound from
  * the lines `READY:<port>` and `WEBSOCKET_READY:<port>`. Fails at once, with
  * the server's stderr, if the process exits first (for example on a mock
- * server without the flag).
+ * server without the flag). `extraArguments` go to the mock as they are
+ * (`--disconnected`).
  */
-async function startMockServerWithBridge(): Promise<RunningMockServer> {
+async function startMockServerWithBridge(extraArguments: string[] = []): Promise<RunningMockServer> {
   const mockServer = spawn(
     'python3',
-    [MOCK_SERVER_SCRIPT, '--host', '127.0.0.1', '--port', '0', '--websocket-port', '0'],
+    [MOCK_SERVER_SCRIPT, '--host', '127.0.0.1', '--port', '0', '--websocket-port', '0', ...extraArguments],
     { stdio: ['pipe', 'pipe', 'pipe'] }
   );
 
@@ -264,7 +265,47 @@ describe('LinuxCNCWebSocketClient when the server goes away', () => {
       }
       expect(outcome.result.done).toBe(false);
     }
-    await expectRpcError(client.linuxcnc.getStatus(), GrpcStatusCode.UNAVAILABLE);
+    const closedError = await expectRpcError(client.linuxcnc.getStatus(), GrpcStatusCode.UNAVAILABLE);
+    // A transport failure carries no reason from the server.
+    expect(closedError.reason).toBe('');
     expect(client.isClosed).toBe(true);
   }, STARTUP_TIMEOUT_MS + 5000);
+});
+
+describe('LinuxCNCWebSocketClient against a mock server waiting for LinuxCNC', () => {
+  let mockServer: ChildProcess | undefined;
+  let client: LinuxCNCWebSocketClient;
+
+  beforeAll(async () => {
+    const runningMockServer = await startMockServerWithBridge(['--disconnected']);
+    mockServer = runningMockServer.process;
+    client = new LinuxCNCWebSocketClient(`ws://127.0.0.1:${runningMockServer.websocketPort}`);
+    await client.opened();
+  }, STARTUP_TIMEOUT_MS + 2000);
+
+  afterAll(() => {
+    client?.close();
+    mockServer?.kill();
+  });
+
+  it('a unary call carries the not-connected reason of the trailing metadata', async () => {
+    const error = await expectRpcError(client.linuxcnc.getStatus({}, { timeoutMs: 5000 }), GrpcStatusCode.UNAVAILABLE);
+    expect(error.reason).toBe('not-connected');
+  });
+
+  it('a stream carries it too', async () => {
+    const stream = client.linuxcnc.streamStatus({ intervalMs: 20 }, { timeoutMs: 5000 });
+    const error = await expectRpcError(stream[Symbol.asyncIterator]().next(), GrpcStatusCode.UNAVAILABLE);
+    expect(error.reason).toBe('not-connected');
+  });
+
+  it('a call that needs no LinuxCNC still answers, and a refused one has no reason', async () => {
+    const serverInfo = await client.linuxcnc.getServerInfo({}, { timeoutMs: 5000 });
+    expect(serverInfo.linuxcncConnected).toBe(false);
+    const refusal = await expectRpcError(
+      client.callUnary('/linuxcnc.LinuxCNCService/NoSuchMethod', new Uint8Array(0), { timeoutMs: 5000 }),
+      GrpcStatusCode.UNIMPLEMENTED
+    );
+    expect(refusal.reason).toBe('');
+  });
 });

@@ -958,6 +958,137 @@ class TestStreams:
 
 
 # =============================================================================
+# The server's linuxcnc-grpc-reason trailing metadata (CallEnd.reason)
+# =============================================================================
+
+
+class TestReasonMetadata:
+    @pytest.fixture
+    def disconnected_servicer(self, linuxcnc_servicer):
+        """The mock answers as a server still waiting for LinuxCNC (`--disconnected`)."""
+        linuxcnc_servicer._linuxcnc_connected = False
+        return linuxcnc_servicer
+
+    def test_unary_call_carries_the_reason(self, client, disconnected_servicer):
+        with pytest.raises(WebSocketRpcError) as error:
+            LinuxCNCWebSocketStub(client).GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=5)
+
+        assert error.value.code is grpc.StatusCode.UNAVAILABLE
+        assert error.value.details == mock_server.MOCK_LINUXCNC_UNAVAILABLE_MESSAGE
+        assert error.value.reason == mock_server.MOCK_REASON_NOT_CONNECTED == "not-connected"
+
+    def test_stream_carries_the_reason(self, client, disconnected_servicer):
+        stream = LinuxCNCWebSocketStub(client).StreamStatus(
+            linuxcnc_pb2.StreamStatusRequest(interval_ms=10), timeout=5
+        )
+
+        with pytest.raises(WebSocketRpcError) as error:
+            next(stream)
+
+        assert error.value.code is grpc.StatusCode.UNAVAILABLE
+        assert error.value.reason == "not-connected"
+
+    def test_reason_is_in_the_end_frame(self, bridge, disconnected_servicer):
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(raw_connection, 3, GET_STATUS_METHOD, linuxcnc_pb2.GetStatusRequest())
+            received_frames = receive_frames_until_end(raw_connection, 3)
+
+        assert frame_kinds(received_frames) == ["end"]
+        assert received_frames[0].end.status_code == status_code_number(
+            grpc.StatusCode.UNAVAILABLE
+        )
+        assert received_frames[0].end.reason == "not-connected"
+
+    def test_errors_without_the_metadata_have_no_reason(self, client):
+        with pytest.raises(WebSocketRpcError) as server_error:
+            next(HalWebSocketStub(client).WatchValues(hal_pb2.WatchRequest(names=["no.such.pin"])))
+        with pytest.raises(WebSocketRpcError) as bridge_refusal:
+            client.call_unary(
+                "/linuxcnc.LinuxCNCService/NoSuchMethod",
+                linuxcnc_pb2.GetStatusRequest(),
+                linuxcnc_pb2.LinuxCNCStatus,
+                timeout=5,
+            )
+
+        assert server_error.value.code is grpc.StatusCode.INVALID_ARGUMENT
+        assert server_error.value.reason == ""
+        assert bridge_refusal.value.code is grpc.StatusCode.UNIMPLEMENTED
+        assert bridge_refusal.value.reason == ""
+
+    def test_a_failure_to_read_the_metadata_gives_no_reason(self):
+        class CallWhoseMetadataCannotBeRead:
+            def trailing_metadata(self):
+                raise RuntimeError("no metadata")
+
+        class CallWithOtherMetadata:
+            def trailing_metadata(self):
+                return (("other-key", "x"), (websocket_bridge.REASON_METADATA_KEY + "-bin", b"y"))
+
+        class CallWithTheReason:
+            def trailing_metadata(self):
+                return (("other-key", "x"), (websocket_bridge.REASON_METADATA_KEY, "linuxcnc-gone"))
+
+        def reason_of(grpc_call):
+            return websocket_bridge._reason_of_finished_call(
+                types.SimpleNamespace(grpc_call=grpc_call, method_name="/test/Method")
+            )
+
+        assert reason_of(CallWhoseMetadataCannotBeRead()) == ""
+        assert reason_of(CallWithOtherMetadata()) == ""
+        assert reason_of(CallWithTheReason()) == "linuxcnc-gone"
+
+    def test_only_unavailable_carries_the_reason(self):
+        # A call the bridge cancels just as the server's UNAVAILABLE completes
+        # can end CANCELLED with the server's trailers recorded.
+        class FinishedCall:
+            def __init__(self, status_code):
+                self.status_code = status_code
+
+            def code(self):
+                return self.status_code
+
+            def details(self):
+                return "details"
+
+            def trailing_metadata(self):
+                return ((websocket_bridge.REASON_METADATA_KEY, "not-connected"),)
+
+        finished_calls = []
+
+        class RecordingConnection:
+            def _finish_call(self, call, status_code, status_message,
+                             response_bytes=None, reason=""):
+                finished_calls.append((status_code, reason))
+
+        connection_method = None
+        for candidate in vars(websocket_bridge).values():
+            if isinstance(candidate, type) and "_unary_call_done" in vars(candidate):
+                connection_method = vars(candidate)["_unary_call_done"]
+        assert connection_method is not None
+        for status_code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.CANCELLED):
+            grpc_call = FinishedCall(status_code)
+            bridged_call = types.SimpleNamespace(grpc_call=grpc_call, method_name="/test/Method")
+            connection_method(RecordingConnection(), bridged_call, grpc_call)
+        assert finished_calls == [
+            (grpc.StatusCode.UNAVAILABLE, "not-connected"),
+            (grpc.StatusCode.CANCELLED, ""),
+        ]
+
+    def test_metadata_key_matches_the_services(self, mock_hal_module, mock_linuxcnc_module):
+        import importlib
+        from unittest.mock import patch
+
+        assert websocket_bridge.REASON_METADATA_KEY == mock_server.MOCK_REASON_METADATA_KEY
+        with patch.dict(sys.modules, {"hal": mock_hal_module, "linuxcnc": mock_linuxcnc_module}):
+            sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+            try:
+                linuxcnc_service = importlib.import_module("linuxcnc_grpc.linuxcnc_service")
+                assert websocket_bridge.REASON_METADATA_KEY == linuxcnc_service.REASON_METADATA_KEY
+            finally:
+                sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+
+
+# =============================================================================
 # Several calls on one connection
 # =============================================================================
 
@@ -4927,15 +5058,17 @@ class TestClientRequestsAndErrors:
         assert stop_duration < PROMPT_SECONDS
 
     def test_rpc_error_can_be_pickled(self):
-        original_error = WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, "gone away")
+        original_error = WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, "gone away", "linuxcnc-gone")
 
         copied_error = pickle.loads(pickle.dumps(original_error))
 
         assert type(copied_error) is WebSocketRpcError
         assert copied_error.code is grpc.StatusCode.UNAVAILABLE
         assert copied_error.details == "gone away"
+        assert copied_error.reason == "linuxcnc-gone"
         assert str(copied_error) == str(original_error) == "UNAVAILABLE: gone away"
         assert not isinstance(original_error, grpc.RpcError)
+        assert WebSocketRpcError(grpc.StatusCode.INTERNAL, "x").reason == ""
 
     def test_loopback_address_is_reached_without_the_environments_proxy(
         self, bridge, monkeypatch
