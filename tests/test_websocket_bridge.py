@@ -17,6 +17,7 @@ import itertools
 import pickle
 import queue
 import random
+import selectors
 import shutil
 import signal
 import socket
@@ -27,6 +28,7 @@ import sys
 import termios
 import threading
 import time
+import types
 from concurrent import futures
 from pathlib import Path
 
@@ -3760,6 +3762,565 @@ class TestAccepting:
             ]
 
 
+def a_free_port():
+    with socket.create_server(("127.0.0.1", 0)) as port_finder:
+        return port_finder.getsockname()[1]
+
+
+class TestStartAndCloseWhenInterrupted:
+    @pytest.mark.parametrize("failing_registration", ["listening socket", "wake socket"])
+    def test_accepting_watches_both_sockets_after_a_registration_failed(
+        self, grpc_backend, monkeypatch, failing_registration
+    ):
+        monkeypatch.setattr(websocket_bridge, "ACCEPT_RETRY_PAUSE_SECONDS", 0.05)
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
+        failures_left = [1]
+
+        class SelectorFailingOnce(selectors.DefaultSelector):
+            def register(self, file_object, events, data=None):
+                failing_socket = (
+                    bridge._listening_socket if failing_registration == "listening socket"
+                    else bridge._accept_wake_receiver
+                )
+                if (
+                    failures_left[0]
+                    and failing_socket is not None
+                    and file_object is failing_socket
+                ):
+                    failures_left[0] -= 1
+                    raise OSError(errno.ENOMEM, "Cannot allocate memory")
+                return super().register(file_object, events, data)
+
+        monkeypatch.setattr(selectors, "DefaultSelector", SelectorFailingOnce)
+        bridge.start()
+        assert wait_until(lambda: failures_left == [0])
+
+        with WebSocketClient(bridge_url(bridge), open_timeout=5) as websocket_client_under_test:
+            LinuxCNCWebSocketStub(websocket_client_under_test).GetStatus(
+                linuxcnc_pb2.GetStatusRequest()
+            )
+        # The wake byte of close() reaches the accepting thread.
+        assert outcome_within(STEP_TIMEOUT_SECONDS, bridge.close)[0] == "returned"
+        assert bridge_thread_names() == []
+
+    def test_close_interrupted_while_ending_connections_is_finished_by_the_next_close(
+        self, grpc_backend, monkeypatch
+    ):
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
+        bridge.start()
+        dispatcher_thread = bridge._dispatcher_thread
+        real_close_connections = bridge._close_connections
+        interruptions_left = [1]
+
+        def close_connections_interrupted_once(connections):
+            if interruptions_left[0]:
+                interruptions_left[0] -= 1
+                raise KeyboardInterrupt
+            real_close_connections(connections)
+
+        monkeypatch.setattr(bridge, "_close_connections", close_connections_interrupted_once)
+        with WebSocketClient(bridge_url(bridge)) as websocket_client_under_test:
+            stub = LinuxCNCWebSocketStub(websocket_client_under_test)
+            stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
+
+            with pytest.raises(KeyboardInterrupt):
+                bridge.close()
+            # Told to stop although the connections were not dealt with.
+            dispatcher_thread.join(STEP_TIMEOUT_SECONDS)
+            assert not dispatcher_thread.is_alive()
+
+            # The second close() ends the connection the first one left open.
+            assert outcome_within(STEP_TIMEOUT_SECONDS, bridge.close)[0] == "returned"
+            with pytest.raises(WebSocketRpcError) as call_error:
+                stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=STEP_TIMEOUT_SECONDS)
+            assert call_error.value.code is grpc.StatusCode.UNAVAILABLE
+        bridge.close()
+        assert wait_until(lambda: bridge_thread_names() == [])
+
+    @pytest.mark.parametrize("thread_name", ["websocket-bridge-dispatcher", "websocket-bridge"])
+    @pytest.mark.parametrize("launched", ["after the rollback", "after a later start"])
+    def test_thread_launched_by_an_interrupted_start_ends_by_itself(
+        self, grpc_backend, monkeypatch, thread_name, launched
+    ):
+        """
+        Thread.start() can be interrupted after the thread was launched and
+        before it was marked as started; the thread then runs late.
+        """
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
+        real_thread_start = threading.Thread.start
+        interrupted_threads = []
+
+        def start_interrupted_once(thread):
+            if thread.name == thread_name and not interrupted_threads:
+                interrupted_threads.append(thread)
+                raise KeyboardInterrupt
+            real_thread_start(thread)
+
+        try:
+            with monkeypatch.context() as patched:
+                patched.setattr(threading.Thread, "start", start_interrupted_once)
+                with pytest.raises(KeyboardInterrupt):
+                    bridge.start()
+            late_thread = interrupted_threads[0]
+            if launched == "after a later start":
+                bridge.start()
+            real_thread_start(late_thread)
+            late_thread.join(STEP_TIMEOUT_SECONDS)
+            assert not late_thread.is_alive()
+
+            if launched == "after a later start":
+                assert bridge_thread_names() == [
+                    "websocket-bridge", "websocket-bridge-dispatcher",
+                ]
+                with WebSocketClient(bridge_url(bridge)) as websocket_client_under_test:
+                    LinuxCNCWebSocketStub(websocket_client_under_test).GetStatus(
+                        linuxcnc_pb2.GetStatusRequest()
+                    )
+        finally:
+            bridge.close()
+        assert bridge_thread_names() == []
+
+    @pytest.mark.parametrize("failing_step", ["callable table", "thread construction"])
+    def test_start_that_fails_after_binding_closes_every_descriptor(
+        self, grpc_backend, monkeypatch, failing_step
+    ):
+        free_port = a_free_port()
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", free_port)
+        wake_socket_pairs = []
+        real_socketpair = socket.socketpair
+
+        def recorded_socketpair(*arguments):
+            socket_pair = real_socketpair(*arguments)
+            wake_socket_pairs.append(socket_pair)
+            return socket_pair
+
+        class MethodTableThatFails(dict):
+            def items(self):
+                raise RuntimeError("building the callable table failed")
+
+        real_thread_class = threading.Thread
+
+        def thread_that_cannot_be_built(*arguments, **options):
+            if options.get("name") == "websocket-bridge-dispatcher":
+                raise RuntimeError("building a thread failed")
+            return real_thread_class(*arguments, **options)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(socket, "socketpair", recorded_socketpair)
+            if failing_step == "callable table":
+                patched.setattr(
+                    bridge, "is_server_stream_by_method",
+                    MethodTableThatFails(bridge.is_server_stream_by_method),
+                )
+            else:
+                patched.setattr(threading, "Thread", thread_that_cannot_be_built)
+            with pytest.raises(RuntimeError, match="failed") as start_failure:
+                bridge.start()
+
+        # `start_failure` keeps the failed frame alive: what it held must be
+        # closed, not just unreferenced.
+        assert start_failure.value is not None
+        # The bridge's wake pair, and in `websockets` 17 the library's own.
+        assert wake_socket_pairs
+        assert [
+            opened_socket.fileno()
+            for socket_pair in wake_socket_pairs
+            for opened_socket in socket_pair
+        ] == [-1] * (2 * len(wake_socket_pairs))
+        with socket.create_server(("127.0.0.1", free_port)):
+            pass
+        assert bridge.channel is None
+        assert bridge.bound_port is None
+
+        bridge.start()
+        try:
+            with WebSocketClient(bridge_url(bridge)) as websocket_client_under_test:
+                LinuxCNCWebSocketStub(websocket_client_under_test).GetStatus(
+                    linuxcnc_pb2.GetStatusRequest()
+                )
+        finally:
+            bridge.close()
+        assert bridge_thread_names() == []
+
+
+class OwnerRecordingLock:
+    """A lock that says which thread holds it and which threads have asked for it."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.owner = None
+        self.threads_that_asked = set()
+
+    def __enter__(self):
+        self.threads_that_asked.add(threading.current_thread().name)
+        self._lock.acquire()
+        self.owner = threading.current_thread()
+        return self
+
+    def __exit__(self, *exception_details):
+        self.owner = None
+        self._lock.release()
+
+
+class TestStartAndCloseOwnTheDescriptors:
+    def test_close_during_a_failed_start_waits_for_its_rollback(
+        self, grpc_backend, monkeypatch
+    ):
+        """Only one of them closes the descriptors, never both."""
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
+        bridge._close_lock = OwnerRecordingLock()
+        real_thread_start = threading.Thread.start
+        real_close_start_resources = websocket_bridge._close_start_resources
+        closing_thread = threading.Thread(target=bridge.close, name="test-closer")
+        rollback_owned_the_descriptors = []
+
+        def start_closing_then_fail(thread):
+            if thread.name != "websocket-bridge":
+                real_thread_start(thread)
+                return
+            real_thread_start(closing_thread)
+            assert wait_until(lambda: "test-closer" in bridge._close_lock.threads_that_asked)
+            raise RuntimeError("can't start new thread")
+
+        def close_start_resources_seen_by_the_test(*resources):
+            rollback_owned_the_descriptors.append(
+                bridge._close_lock.owner is threading.current_thread()
+                and not bridge._closing
+            )
+            real_close_start_resources(*resources)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(threading.Thread, "start", start_closing_then_fail)
+            patched.setattr(
+                websocket_bridge, "_close_start_resources", close_start_resources_seen_by_the_test
+            )
+            with pytest.raises(RuntimeError, match="can't start new thread"):
+                bridge.start()
+            closing_thread.join(STEP_TIMEOUT_SECONDS)
+
+        assert not closing_thread.is_alive()
+        assert rollback_owned_the_descriptors == [True]
+        assert bridge_thread_names() == []
+
+    def test_close_interrupted_while_the_accepting_thread_still_runs_keeps_its_sockets(
+        self, grpc_backend, monkeypatch
+    ):
+        """
+        On CPython 3.12 a join() that is interrupted can leave is_alive()
+        false while the thread still runs; this stands in for that.
+        """
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
+        accept_loop_held = threading.Event()
+        let_the_accept_loop_go = threading.Event()
+
+        class SelectorHoldingTheAcceptLoop(selectors.DefaultSelector):
+            def select(self, timeout=None):
+                ready = super().select(timeout)
+                if threading.current_thread().name == "websocket-bridge" and bridge._closing:
+                    accept_loop_held.set()
+                    assert let_the_accept_loop_go.wait(STEP_TIMEOUT_SECONDS)
+                return ready
+
+        monkeypatch.setattr(selectors, "DefaultSelector", SelectorHoldingTheAcceptLoop)
+        bridge.start()
+        accept_thread = bridge._accept_thread
+        listening_socket = bridge._listening_socket
+
+        def join_interrupted(timeout=None):
+            accept_thread.is_alive = lambda: False
+            raise KeyboardInterrupt
+
+        accept_thread.join = join_interrupted
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                bridge.close()
+            # Woken by close(), and kept from ending.
+            assert accept_loop_held.wait(STEP_TIMEOUT_SECONDS)
+            assert listening_socket.fileno() != -1
+            assert bridge._listening_socket is listening_socket
+        finally:
+            del accept_thread.join
+            del accept_thread.is_alive
+            let_the_accept_loop_go.set()
+
+        assert outcome_within(STEP_TIMEOUT_SECONDS, bridge.close)[0] == "returned"
+        assert listening_socket.fileno() == -1
+        assert bridge_thread_names() == []
+
+    def test_connection_accepted_while_start_was_undone_gets_no_handler(
+        self, grpc_backend, monkeypatch
+    ):
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", a_free_port())
+        real_thread_start = threading.Thread.start
+        started_thread_names = []
+        client_socket = None
+
+        def start_accepting_then_interrupt(thread):
+            nonlocal client_socket
+            started_thread_names.append(thread.name)
+            real_thread_start(thread)
+            if thread.name != "websocket-bridge":
+                return
+            acceptor_is_admitting = threading.Event()
+            real_start_handler_thread = bridge._start_handler_thread
+
+            def start_handler_thread_seen_by_the_test(*arguments):
+                acceptor_is_admitting.set()
+                real_start_handler_thread(*arguments)
+
+            bridge._start_handler_thread = start_handler_thread_seen_by_the_test
+            client_socket = socket.create_connection(("127.0.0.1", bridge._bound_port))
+            # start() still holds the bridge's lock, which admission needs.
+            assert acceptor_is_admitting.wait(STEP_TIMEOUT_SECONDS)
+            raise KeyboardInterrupt
+
+        try:
+            with monkeypatch.context() as patched:
+                patched.setattr(threading.Thread, "start", start_accepting_then_interrupt)
+                with pytest.raises(KeyboardInterrupt):
+                    bridge.start()
+            assert "websocket-bridge-connection" not in started_thread_names
+            client_socket.settimeout(STEP_TIMEOUT_SECONDS)
+            assert client_socket.recv(1) == b""
+        finally:
+            if client_socket is not None:
+                client_socket.close()
+            bridge.close()
+        assert bridge_thread_names() == []
+
+    def test_close_interrupted_while_closing_the_descriptors_closes_every_one(
+        self, grpc_backend, monkeypatch
+    ):
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
+        bridge.start()
+        listening_socket = bridge._listening_socket
+        wake_sockets = (bridge._accept_wake_sender, bridge._accept_wake_receiver)
+        websocket_server = bridge._websocket_server
+        real_socket_close = socket.socket.close
+        interruptions_left = [1]
+
+        def close_interrupted_once(open_socket):
+            real_socket_close(open_socket)
+            if open_socket is wake_sockets[0] and interruptions_left[0]:
+                interruptions_left[0] -= 1
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as patched:
+            patched.setattr(socket.socket, "close", close_interrupted_once)
+            with pytest.raises(KeyboardInterrupt):
+                bridge.close()
+        bridge.close()
+
+        assert interruptions_left == [0]
+        assert [
+            open_socket.fileno() for open_socket in (listening_socket, *wake_sockets)
+        ] == [-1, -1, -1]
+        for attribute_name in ("shutdown_watcher", "shutdown_notifier"):
+            assert getattr(websocket_server, attribute_name, None) is None
+        assert bridge_thread_names() == []
+
+
+class RecordingCondition(threading.Condition):
+    """A Condition that notes which threads have waited on it."""
+
+    def __init__(self):
+        super().__init__()
+        self.threads_that_waited = set()
+
+    def wait(self, timeout=None):
+        self.threads_that_waited.add(threading.current_thread().name)
+        return super().wait(timeout)
+
+
+class WebSocketStandIn:
+    """What `_BridgeConnection` uses of a `websockets` connection."""
+
+    def __init__(self, queued_write_socket):
+        self.socket = queued_write_socket
+        self.frames_sent = []
+        self._frames_sent_lock = threading.Lock()
+
+    def send(self, encoded_frame):
+        self.socket.sendall(encoded_frame)
+        with self._frames_sent_lock:
+            self.frames_sent.append(websocket_pb2.ServerFrame.FromString(encoded_frame))
+
+    def call_ids_sent(self):
+        with self._frames_sent_lock:
+            return [server_frame.call_id for server_frame in self.frames_sent]
+
+    def close(self, close_code, close_reason):
+        pass
+
+
+# The stall time of the test connection's writer: much longer than any
+# step of a test, so a writer that is held back never gives up.
+WRITER_THAT_NEVER_STALLS_SECONDS = 3600.0
+
+
+@contextlib.contextmanager
+def connection_on_a_socket_pair(send_buffer_bytes=1024 * 1024):
+    """A `_BridgeConnection` writing to a socket pair whose other end is not read."""
+    writing_end, reading_end = tcp_socket_pair()
+    queued_write_socket = websocket_bridge.QueuedWriteSocket(
+        writing_end, WRITER_THAT_NEVER_STALLS_SECONDS, thread_name="websocket-test-writer"
+    )
+    bridge_stand_in = types.SimpleNamespace(
+        send_buffer_bytes=send_buffer_bytes,
+        max_unsent_bytes=64 * 1024 * 1024,
+    )
+    websocket_stand_in = WebSocketStandIn(queued_write_socket)
+    connection = websocket_bridge._BridgeConnection(websocket_stand_in, bridge_stand_in)
+    connection._state = RecordingCondition()
+    try:
+        yield connection, websocket_stand_in
+    finally:
+        with connection._state:
+            connection._stop_sending_when_empty = True
+            connection._state.notify_all()
+        if connection._sender_thread.ident is not None:
+            connection._sender_thread.join(STEP_TIMEOUT_SECONDS)
+        queued_write_socket.close()
+        reading_end.close()
+
+
+def stream_call_of(connection, call_id):
+    call = websocket_bridge._BridgedCall(connection, call_id, STREAM_STATUS_METHOD, True)
+    connection._calls_by_id[call_id] = call
+    return call
+
+
+class TestStreamFramesTakeTurns:
+    def test_second_stream_looks_for_room_only_once_the_first_frame_is_written(self):
+        """
+        Two streams that both found the queue empty must not both pass the
+        writer's room check before either frame reaches the writer.
+        """
+        with connection_on_a_socket_pair() as (connection, websocket_stand_in):
+            first_call = stream_call_of(connection, 1)
+            second_call = stream_call_of(connection, 2)
+            writer = connection._writer
+            real_wait_for_room = writer.wait_for_room
+            first_stream_in_room_check = threading.Event()
+            let_the_first_stream_go_on = threading.Event()
+            first_frame_written_when_the_second_looked = []
+
+            def wait_for_room_seen_by_the_test(*wait_arguments, **wait_options):
+                if threading.current_thread().name == "test-first-stream":
+                    first_stream_in_room_check.set()
+                    assert let_the_first_stream_go_on.wait(STEP_TIMEOUT_SECONDS)
+                else:
+                    first_frame_written_when_the_second_looked.append(
+                        1 in websocket_stand_in.call_ids_sent()
+                    )
+                return real_wait_for_room(*wait_arguments, **wait_options)
+
+            writer.wait_for_room = wait_for_room_seen_by_the_test
+            connection._sender_thread.start()
+
+            def queue_one_frame(call):
+                connection._queue_stream_frame(
+                    call, websocket_bridge._QueuedFrame(call.call_id, response_bytes=b"x" * 1000)
+                )
+
+            first_stream = threading.Thread(
+                target=queue_one_frame, args=(first_call,), name="test-first-stream"
+            )
+            second_stream = threading.Thread(
+                target=queue_one_frame, args=(second_call,), name="test-second-stream"
+            )
+            first_stream.start()
+            assert first_stream_in_room_check.wait(STEP_TIMEOUT_SECONDS)
+            second_stream.start()
+            # The second stream is either at the room check or waiting its turn.
+            assert wait_until(
+                lambda: first_frame_written_when_the_second_looked
+                or "test-second-stream" in connection._state.threads_that_waited
+            )
+            let_the_first_stream_go_on.set()
+            first_stream.join(STEP_TIMEOUT_SECONDS)
+            second_stream.join(STEP_TIMEOUT_SECONDS)
+
+            assert first_frame_written_when_the_second_looked == [True]
+            assert wait_until(lambda: websocket_stand_in.call_ids_sent() == [1, 2])
+
+    def test_stream_whose_call_ends_while_it_has_its_turn_gives_the_turn_on(self):
+        """The first stream waits for room the client does not make, and is then cancelled."""
+        with connection_on_a_socket_pair(send_buffer_bytes=0) as (connection, _):
+            first_call = stream_call_of(connection, 1)
+            second_call = stream_call_of(connection, 2)
+            writer = connection._writer
+            real_wait_for_room = writer.wait_for_room
+            blocked_in_room_wait = {
+                "test-first-stream": threading.Event(),
+                "test-second-stream": threading.Event(),
+            }
+
+            def wait_for_room_seen_by_the_test(room_limit_bytes, timeout_seconds=None,
+                                               stop_waiting=None):
+                thread_name = threading.current_thread().name
+
+                def stop_waiting_seen_by_the_test():
+                    # Asked under the writer's lock right before each wait,
+                    # so a wake-up sent after this is seen is not lost.
+                    blocked_in_room_wait[thread_name].set()
+                    return stop_waiting()
+
+                return real_wait_for_room(
+                    room_limit_bytes, timeout_seconds, stop_waiting_seen_by_the_test
+                )
+
+            outcomes = {}
+
+            def queue_one_frame(call):
+                try:
+                    connection._queue_stream_frame(
+                        call, websocket_bridge._QueuedFrame(call.call_id, response_bytes=b"x")
+                    )
+                    outcomes[call.call_id] = "queued"
+                except websocket_bridge._StreamCallEnded:
+                    outcomes[call.call_id] = "dropped"
+
+            def end_with_an_error(call):
+                # As `_stream_call_done` does when a stream is cancelled.
+                with connection._state:
+                    call.ended_with_an_error = True
+                    connection._state.notify_all()
+                writer.wake_room_waiters()
+
+            first_stream = threading.Thread(
+                target=queue_one_frame, args=(first_call,), name="test-first-stream"
+            )
+            second_stream = threading.Thread(
+                target=queue_one_frame, args=(second_call,), name="test-second-stream"
+            )
+            # While the test holds it the writer sends nothing, so the bytes
+            # below stay in its queue and the streams find no room.
+            with writer._socket_use:
+                writer.sendall(b"x" * 1024)
+                writer.wait_for_room = wait_for_room_seen_by_the_test
+                connection._sender_thread.start()
+
+                first_stream.start()
+                assert blocked_in_room_wait["test-first-stream"].wait(STEP_TIMEOUT_SECONDS)
+                second_stream.start()
+                assert wait_until(
+                    lambda: "test-second-stream" in connection._state.threads_that_waited
+                    or blocked_in_room_wait["test-second-stream"].is_set()
+                )
+                assert not blocked_in_room_wait["test-second-stream"].is_set()
+
+                end_with_an_error(first_call)
+                first_stream.join(STEP_TIMEOUT_SECONDS)
+                assert outcomes == {1: "dropped"}
+                # The second stream now has its turn, and waits for room itself.
+                assert blocked_in_room_wait["test-second-stream"].wait(STEP_TIMEOUT_SECONDS)
+
+                end_with_an_error(second_call)
+                second_stream.join(STEP_TIMEOUT_SECONDS)
+                assert outcomes == {1: "dropped", 2: "dropped"}
+
+
 # =============================================================================
 # The Python client
 # =============================================================================
@@ -4831,6 +5392,61 @@ class TestQueuedWriteSocket:
             queued_write_socket.close()
             reading_end.close()
         assert thread_names_containing(("websocket-test-writer",)) == []
+
+    @pytest.mark.parametrize("writer_launched", ["before the interrupt", "after the interrupt"])
+    def test_writer_of_a_socket_whose_construction_was_interrupted_ends(
+        self, monkeypatch, writer_launched
+    ):
+        """
+        Thread.start() can be interrupted after the thread was launched, and
+        nobody then holds the half-built socket to close it.
+        """
+        writing_end, reading_end = socket.socketpair()
+        real_thread_start = threading.Thread.start
+        interrupted_writers = []
+
+        def start_interrupted(thread):
+            if thread.name != "websocket-test-writer":
+                real_thread_start(thread)
+                return
+            interrupted_writers.append(thread)
+            if writer_launched == "before the interrupt":
+                real_thread_start(thread)
+            raise KeyboardInterrupt
+
+        try:
+            with monkeypatch.context() as patched:
+                patched.setattr(threading.Thread, "start", start_interrupted)
+                with pytest.raises(KeyboardInterrupt):
+                    websocket_bridge.QueuedWriteSocket(
+                        writing_end, 5.0, thread_name="websocket-test-writer"
+                    )
+            writer_thread = interrupted_writers[0]
+            if writer_launched == "after the interrupt":
+                real_thread_start(writer_thread)
+            writer_thread.join(STEP_TIMEOUT_SECONDS)
+            assert not writer_thread.is_alive()
+        finally:
+            writing_end.close()
+            reading_end.close()
+
+    def test_failed_connection_construction_ends_the_writer(self):
+        writing_end, reading_end = socket.socketpair()
+
+        def connection_that_cannot_be_built(queued_write_socket, *arguments, **options):
+            raise RuntimeError("building the connection failed")
+
+        create_connection = websocket_bridge.connection_with_queued_writes(
+            connection_that_cannot_be_built, 5.0, thread_name="websocket-test-writer"
+        )
+        try:
+            with pytest.raises(RuntimeError, match="building the connection failed"):
+                create_connection(writing_end)
+            assert thread_names_containing(("websocket-test-writer",)) == []
+            assert writing_end.fileno() == -1
+        finally:
+            writing_end.close()
+            reading_end.close()
 
 
 # =============================================================================

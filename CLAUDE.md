@@ -2654,8 +2654,30 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   non-blocking (a client that connected and left before `accept()` must not block it) and a
   socket pair wakes the loop for `close()`. A failed accept (typically no descriptor left) is
   logged at most every `ACCEPT_FAILURE_LOG_INTERVAL_SECONDS` (30) and retried after
-  `ACCEPT_RETRY_PAUSE_SECONDS` (0.5); `test_accepting_resumes_after_accept_fails`. Accepted
-  sockets are set blocking: on BSD and macOS they inherit the listening socket's mode.
+  `ACCEPT_RETRY_PAUSE_SECONDS` (0.5); `test_accepting_resumes_after_accept_fails`. The
+  loop's selector is used only once both the listening socket and the wake socket are
+  registered; a failed registration closes it and the next try builds a new one, so the loop
+  always sees `close()` (`test_accepting_watches_both_sockets_after_a_registration_failed`).
+  Accepted sockets are set blocking: on BSD and macOS they inherit the listening socket's mode.
+- **`start()`** keeps what it acquires (channel, listening socket, wake pair, callable table,
+  thread objects) in locals and closes all of it on any failure; the bridge owns it only once
+  all of it exists (`test_start_that_fails_after_binding_closes_every_descriptor`). A failure
+  while starting the two threads is undone by `_undo_partial_start`, which joins only threads
+  that are alive. `Thread.start()` can be interrupted after it launched the thread, which then
+  runs later; it is not waited for (its `ident` says nothing then). Instead the accept loop
+  and the dispatcher end as soon as they are no longer `_accept_thread` /
+  `_dispatcher_thread`, which the rollback clears in the same lock hold as the stop flags
+  (`test_thread_launched_by_an_interrupted_start_ends_by_itself`). **start() and close() never
+  run at the same time** (both hold `_close_lock` throughout), so whichever runs is the only
+  one that closes the descriptors, a failed start's rollback included
+  (`test_close_during_a_failed_start_waits_for_its_rollback`). The accepting thread rechecks
+  `_accepting_stopped` and that it is still `_accept_thread` under `_lock` before it admits a
+  connection, and closes the socket otherwise: it may have waited for the lock while start()
+  was being undone (`test_connection_accepted_while_start_was_undone_gets_no_handler`). The
+  same applies to
+  `QueuedWriteSocket`: a failed or interrupted start of its writer stops the socket before
+  the exception leaves the constructor, and a writer that runs late finds it stopped and
+  ends without touching the socket.
 - **Threads**: per connection `websocket-bridge-connection` (handshake, then `_read_frames`,
   which deals with every `start` at once and in order: hands it to gRPC, puts it among the
   waiting calls, or refuses it; it never sends or waits for the client), `websocket-bridge-sender` (`_send_queued_frames`, the only thread that sends on or
@@ -2680,6 +2702,12 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   wakes both waits (`wait_for_room`'s `stop_waiting`, `wake_room_waiters`). The frame is
   dropped and the stream ends with the call's status, so a client that reads too slowly to
   keep up cannot keep a stream's id, thread and long-running place after its call is over.
+  The streams of a connection take turns: one stream frame at a time is in transit
+  (`_stream_frame_in_transit`), from the room check until the sender has handed it to the
+  writer (or it is dropped), and the next stream frame waits for that under `_state`.
+  Without it, several streams that found the queue empty passed the same room check, and
+  their large frames together went over `max_unsent_bytes` and ended a client that was
+  reading (`TestStreamFramesTakeTurns`).
   An OK end does not stop the wait: gRPC reports it only once every message has been read
   from the call, and those are all forwarded.
   `test_stream_waiting_for_a_client_that_is_behind_ends_at_a_cancel`,
@@ -2759,7 +2787,21 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   and join the dispatcher (after the connections, since until each has ended its waiting
   calls may still be handed on), close the channel and shut the stream pool down. So
   close() waits up to 5 s for unary calls already handed on
-  (`test_close_waits_for_a_command_that_was_handed_on`).
+  (`test_close_waits_for_a_command_that_was_handed_on`). `_close_finished` is set only once
+  every step has run, and every step can run again, so a close() that was interrupted (a
+  `KeyboardInterrupt` while it ends the connections) is taken up again by the next one. The
+  dispatcher is told to stop in a `finally`, whatever was interrupted, and the descriptors
+  are closed then only if the accept loop has ended (a later close() has to be able to wake
+  it) (`test_close_interrupted_while_ending_connections_is_finished_by_the_next_close`).
+  "Ended" is the loop's own `accepting_ended` event, set on its way out, never
+  `is_alive()`: on CPython 3.12 a `join()` that is interrupted can leave `is_alive()` false
+  while the thread still runs; close() waits for the event as well as joining
+  (`test_close_interrupted_while_the_accepting_thread_still_runs_keeps_its_sockets`).
+  `_close_listening_descriptors` clears each socket's field only after closing it, so an
+  interrupted call is finished by the next; `_close_unused_library_descriptors` forgets a
+  plain descriptor number before closing it (closing a number twice can close a file that
+  got the number since), a socket object after
+  (`test_close_interrupted_while_closing_the_descriptors_closes_every_one`).
 - **Shutdown time**: normally up to about 5 s for the bridge (the grace time counts from
   `end_and_close`, so the closing handshakes run inside it) plus the server's own
   `SHUTDOWN_GRACE_PERIOD` (5). What the code bounds: 3 s for the closing handshakes
