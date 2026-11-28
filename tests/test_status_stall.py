@@ -1,0 +1,1852 @@
+"""
+A LinuxCNC task stopped while it holds the status or error buffer.
+
+Measured on the LinuxCNC 2.9.4 simulator (see nml_file and
+_poll_status): a read that cannot get the buffer's semaphore
+waits the reader timeout of the NML file and returns normally with the
+data of the read before; that object fails every later poll ("emcStatusBuffer
+invalid err=5", for the error channel "Error buffer invalid"), also once the
+task runs again; a new object reads normally, but if its first read times
+out too it is all zero, without an error. A timed-out error channel read
+returns (-1, "unrecognized error -1"). The fakes here model exactly that.
+
+tests/fixtures/linuxcnc_stock.nml is LinuxCNC 2.9.4's stock NML file
+(/usr/share/linuxcnc/linuxcnc.nml of Debian's linuxcnc-uspace package).
+"""
+
+import importlib
+import logging
+import math
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from concurrent import futures
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import grpc
+import pytest
+
+from linuxcnc_pb import linuxcnc_pb2, linuxcnc_pb2_grpc
+
+STOCK_NML_FILE = Path(__file__).parent / "fixtures" / "linuxcnc_stock.nml"
+# How long a fake read waits for a held semaphore.
+FAKE_READ_TIMEOUT = 0.02  # seconds
+# Shortened replacement intervals, so a test sees several attempts quickly.
+FAKE_FIRST_INTERVAL = 0.05  # seconds
+FAKE_MAX_INTERVAL = 0.2  # seconds
+FIRST_COMMAND_SERIAL = 500
+
+
+def wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.005)
+    pytest.fail("condition not reached in time")
+
+
+# ---------------------------------------------------------------------------
+# A model of LinuxCNC's buffers as the linuxcnc module sees them
+# ---------------------------------------------------------------------------
+
+
+class LinuxCNCModel:
+    """
+    LinuxCNC's status and error buffers, their semaphores and its task.
+
+    ``status_semaphore_held`` / ``error_semaphore_held``: the task is stopped
+    holding that buffer. ``echo_serial_number`` and ``state`` are what the
+    status buffer holds; ``complete_commands`` makes the task finish every
+    command it echoes (state RCS_DONE) or leaves it executing (RCS_EXEC).
+    """
+
+    def __init__(self, linuxcnc_module, template_stat):
+        self.module = linuxcnc_module
+        self.template_stat = template_stat
+        self.status_semaphore_held = False
+        self.error_semaphore_held = False
+        self.echo_serial_number = FIRST_COMMAND_SERIAL - 1
+        self.state = linuxcnc_module.RCS_DONE
+        self.task_state = linuxcnc_module.STATE_ON
+        self.complete_commands = True
+        self.queued_error_messages = []
+        self.stats_created = []
+        self.error_channels_created = []
+        # Set to an exception to make every poll of a new stat raise it.
+        self.new_stat_first_poll_error = None
+        self.new_stat_poll_error = None
+        linuxcnc_module.stat.side_effect = self._new_stat
+        linuxcnc_module.error_channel.side_effect = self._new_error_channel
+        linuxcnc_module.command.side_effect = lambda: ModelCommand(self)
+        linuxcnc_module.nmlfile = None
+
+    def _new_stat(self):
+        model_stat = ModelStat(self)
+        self.stats_created.append(model_stat)
+        return model_stat
+
+    def _new_error_channel(self):
+        error_channel = ModelErrorChannel(self)
+        self.error_channels_created.append(error_channel)
+        return error_channel
+
+    def take_command(self, serial):
+        """The task takes a command; it is echoed only while the task runs."""
+        if self.status_semaphore_held:
+            return
+        self.echo_serial_number = serial
+        self.state = self.module.RCS_DONE if self.complete_commands else self.module.RCS_EXEC
+
+
+class ModelStat:
+    """linuxcnc.stat() as measured: see the module docstring."""
+
+    def __init__(self, model):
+        self._model = model
+        self._valid = True
+        self.polls = 0
+        # A new object holds zeros until a read succeeds.
+        self.echo_serial_number = 0
+        self.state = 0
+        self.task_state = 0
+
+    def __getattr__(self, attribute_name):
+        # Everything else the mapper reads comes from the shared template.
+        return getattr(self._model.template_stat, attribute_name)
+
+    def poll(self):
+        self.polls += 1
+        model = self._model
+        if self.polls == 1 and model.new_stat_first_poll_error is not None and self is not model.stats_created[0]:
+            raise model.new_stat_first_poll_error
+        if model.new_stat_poll_error is not None and self is not model.stats_created[0]:
+            raise model.new_stat_poll_error
+        if not self._valid:
+            raise model.module.error("emcStatusBuffer invalid err=5")
+        if model.status_semaphore_held:
+            time.sleep(FAKE_READ_TIMEOUT)
+            self._valid = False
+            return None
+        self.echo_serial_number = model.echo_serial_number
+        self.state = model.state
+        self.task_state = model.task_state
+        return None
+
+
+class ModelErrorChannel:
+    def __init__(self, model):
+        self._model = model
+        self._valid = True
+
+    def poll(self):
+        model = self._model
+        if not self._valid:
+            raise model.module.error("Error buffer invalid")
+        if model.error_semaphore_held:
+            time.sleep(FAKE_READ_TIMEOUT)
+            self._valid = False
+            return (-1, "unrecognized error -1")
+        if model.queued_error_messages:
+            return model.queued_error_messages.pop(0)
+        return None
+
+
+class ModelCommand:
+    """linuxcnc.command() with a real serial; the task takes what it is sent."""
+
+    def __init__(self, model):
+        self._model = model
+        self.serial = 0
+        self.sent = []
+
+    def _send(self, name, *arguments):
+        self.serial = FIRST_COMMAND_SERIAL + len(self.sent)
+        self.sent.append((name, arguments))
+        self._model.take_command(self.serial)
+
+    def __getattr__(self, method_name):
+        if method_name.startswith("_"):
+            raise AttributeError(method_name)
+        return lambda *arguments: self._send(method_name, *arguments)
+
+
+@pytest.fixture
+def model(mock_linuxcnc_module, mock_linuxcnc_stat):
+    return LinuxCNCModel(mock_linuxcnc_module, mock_linuxcnc_stat)
+
+
+@pytest.fixture
+def service_module(mock_linuxcnc_module, model):
+    """The service module bound to the model, with short timings."""
+    with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
+        sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+        linuxcnc_service = importlib.import_module("linuxcnc_grpc.linuxcnc_service")
+        with patch.object(linuxcnc_service, "CHANNEL_REPLACEMENT_FIRST_INTERVAL", FAKE_FIRST_INTERVAL), \
+                patch.object(linuxcnc_service, "CHANNEL_REPLACEMENT_MAX_INTERVAL", FAKE_MAX_INTERVAL), \
+                patch.object(linuxcnc_service, "INITIAL_RECONNECT_INTERVAL", 0.01), \
+                patch.object(
+                    linuxcnc_service.LinuxCNCServiceServicer, "_linuxcnc_is_reachable",
+                    return_value=True,
+                ), \
+                patch.object(linuxcnc_service.linuxcnc_instance, "semaphore_value", return_value=None), \
+                patch.object(linuxcnc_service.linuxcnc_instance, "semaphore_holder", return_value=None):
+            # The model's semaphores, not those of a LinuxCNC that may run on
+            # this machine: unreadable unless a test says otherwise
+            # (readable_semaphores, TestAStallThatCannotEnd).
+            yield linuxcnc_service
+    sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+
+
+@pytest.fixture
+def make_service(service_module):
+    services = []
+
+    def _make_service(**servicer_arguments):
+        servicer_arguments.setdefault("error_channel_mode", "off")
+        service = service_module.LinuxCNCServiceServicer(**servicer_arguments)
+        services.append(service)
+        return service
+
+    yield _make_service
+    for service in services:
+        service.close()
+
+
+class AbortCalled(Exception):
+    pass
+
+
+def aborting_context():
+    """A context whose abort raises, as real gRPC's does."""
+    context = MagicMock(spec=grpc.ServicerContext)
+    context.is_active.return_value = True
+    context.abort.side_effect = AbortCalled
+    return context
+
+
+def trailing_reason(context):
+    trailing = context.set_trailing_metadata.call_args
+    return dict(trailing[0][0]).get("linuxcnc-grpc-reason") if trailing else None
+
+
+def get_status_or_abort(service):
+    context = aborting_context()
+    try:
+        return service.GetStatus(linuxcnc_pb2.GetStatusRequest(), context), context
+    except AbortCalled:
+        return None, context
+
+
+def mdi_command(text="G1 X1 F10"):
+    return linuxcnc_pb2.LinuxCNCCommand(mdi=linuxcnc_pb2.MdiCommand(command=text))
+
+
+def wait_for_unreadable_status(service):
+    """Make the stall noticed: one GetStatus that reads while the semaphore is held."""
+    status, context = get_status_or_abort(service)
+    assert status is None
+    assert trailing_reason(context) == "status-unreadable"
+
+
+# ---------------------------------------------------------------------------
+# The NML file and its private copy
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def nml_file_module(monkeypatch):
+    """nml_file with a clean per-process state, and no exit hook left behind."""
+    from linuxcnc_grpc import nml_file
+
+    monkeypatch.setattr(nml_file, "_private_file", None)
+    monkeypatch.setattr(nml_file, "_private_files_by_path", {})
+    monkeypatch.setattr(nml_file, "_replacement_paths", {})
+    monkeypatch.setattr(nml_file, "_linuxcnc_module", None)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(nml_file, "_fallback_warning_logged", False)
+    exit_hooks = []
+    monkeypatch.setattr(nml_file.atexit, "register", exit_hooks.append)
+    yield nml_file
+    for exit_hook in exit_hooks:
+        exit_hook()
+
+
+def changed_lines(original_text, new_text):
+    original_lines = original_text.splitlines(keepends=True)
+    new_lines = new_text.splitlines(keepends=True)
+    assert len(original_lines) == len(new_lines)
+    return [
+        (original_line, new_line)
+        for original_line, new_line in zip(original_lines, new_lines)
+        if original_line != new_line
+    ]
+
+
+class TestShortReaderTimeouts:
+    def test_stock_file_gets_short_status_and_error_timeouts_only(self, nml_file_module):
+        stock_text = STOCK_NML_FILE.read_text()
+
+        new_text = nml_file_module.with_short_reader_timeouts(stock_text).text
+
+        changes = changed_lines(stock_text, new_text)
+        assert [new_line.split() for _, new_line in changes] == [
+            ["P", "xemc", "emcStatus", "LOCAL", "localhost", "R", "0", "0.1", "0", "10"],
+            ["P", "xemc", "emcError", "LOCAL", "localhost", "R", "0", "0.1", "0", "10"],
+        ]
+        # Only the timeout word changed; the columns are kept.
+        for original_line, new_line in changes:
+            assert original_line.replace("10.0", "0.1", 1) == new_line
+
+    def test_command_buffer_and_other_processes_keep_their_timeouts(self, nml_file_module):
+        new_text = nml_file_module.with_short_reader_timeouts(STOCK_NML_FILE.read_text()).text
+
+        command_line = nml_file_module.process_line(new_text, "xemc", "emcCommand")
+        assert command_line.words[7] == "10.0"
+        task_status_line = nml_file_module.process_line(new_text, "emc", "emcStatus")
+        assert task_status_line.words[7] == "1.0"
+
+    def test_buffer_keys_of_the_copy_are_the_stock_keys(self, nml_file_module):
+        new_text = nml_file_module.with_short_reader_timeouts(STOCK_NML_FILE.read_text()).text
+
+        assert nml_file_module.buffer_keys(new_text) == {
+            "emcCommand": 1001, "emcError": 1003, "emcStatus": 1002,
+            "toolCmd": 1004, "toolSts": 1005,
+        }
+
+    def test_only_the_first_matching_line_is_changed(self, nml_file_module):
+        """LinuxCNC uses the first P line for a process and buffer."""
+        text = (
+            "P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n"
+            "P xemc emcStatus LOCAL localhost R 0 7.0 0 11\n"
+        )
+
+        new_text = nml_file_module.with_short_reader_timeouts(text).text
+
+        assert new_text == (
+            "P xemc emcStatus LOCAL localhost R 0 0.1 0 10\n"
+            "P xemc emcStatus LOCAL localhost R 0 7.0 0 11\n"
+        )
+
+    @pytest.mark.parametrize("skipped_line", [
+        "# P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n",
+        " P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n",
+        "\tP xemc emcStatus LOCAL localhost R 0 10.0 0 10\n",
+        "P xemc emcStatus LOCAL localhost R 0 10.0 0 10" + " " * 260 + "\n",
+    ])
+    def test_lines_linuxcnc_skips_are_left_alone(self, nml_file_module, skipped_line):
+        text = skipped_line + "P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n"
+
+        new_text = nml_file_module.with_short_reader_timeouts(text).text
+
+        assert new_text.splitlines(keepends=True) == [
+            skipped_line, "P xemc emcStatus LOCAL localhost R 0 0.1 0 10\n"
+        ]
+
+    def test_names_are_compared_with_case(self, nml_file_module):
+        text = (
+            "P XEMC emcStatus LOCAL localhost R 0 10.0 0 10\n"
+            "P xemc emcstatus LOCAL localhost R 0 10.0 0 10\n"
+            "p xemc emcStatus LOCAL localhost R 0 10.0 0 10\n"
+        )
+
+        with pytest.raises(ValueError, match="status buffer"):
+            nml_file_module.with_short_reader_timeouts(text).text
+
+    def test_spacing_and_line_endings_are_kept(self, nml_file_module):
+        text = "P\txemc\temcStatus  LOCAL localhost R 0\t\t10.0   0 10\r\nB x y\r\n"
+
+        new_text = nml_file_module.with_short_reader_timeouts(text).text
+
+        assert new_text == "P\txemc\temcStatus  LOCAL localhost R 0\t\t0.1   0 10\r\nB x y\r\n"
+
+    def test_a_file_without_an_error_line_keeps_without_one(self, nml_file_module):
+        text = "P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n"
+
+        assert nml_file_module.with_short_reader_timeouts(text).text == (
+            "P xemc emcStatus LOCAL localhost R 0 0.1 0 10\n"
+        )
+
+    @pytest.mark.parametrize("text", [
+        "",
+        "P xemc emcError LOCAL localhost R 0 10.0 0 10\n",
+        "P xemc emcStatus LOCAL localhost R 0\n",
+    ])
+    def test_no_usable_status_line_is_an_error(self, nml_file_module, text):
+        with pytest.raises(ValueError):
+            nml_file_module.with_short_reader_timeouts(text).text
+
+    def test_buffer_keys_follow_linuxcncs_reader(self, nml_file_module):
+        text = (
+            "B emcStatus shmem localhost 20480 0 0 2 16 1002 TCP=5005 xdr\n"
+            "B emcStatus SHMEM localhost 20480 0 0 2 16 9999 TCP=5005 xdr\n"
+            "B emcError SHMEM localhost 8192 0 0 3 16 notakey\n"
+            "B toolCmd LOCMEM localhost 1024 0 0 4 16 1004\n"
+            "# B emcCommand SHMEM localhost 8192 0 0 1 16 1001\n"
+        )
+
+        assert nml_file_module.buffer_keys(text) == {"emcStatus": 1002}
+
+
+BUFFER_LINES = (
+    "B emcStatus SHMEM localhost 20480 0 0 2 16 1002 TCP=5005 xdr\n"
+    "B emcError SHMEM localhost 8192 0 0 3 16 1003 TCP=5005 xdr queue\n"
+)
+
+
+def resolved_timeout(nml_file_module, text, buffer_name):
+    """The timeout LinuxCNC would use for xemc and this buffer, and whether its line is xemc's own."""
+    found_line, is_own_line = nml_file_module.resolved_process_line(text, "xemc", buffer_name)
+    return found_line.words[7], is_own_line, found_line.words[3]
+
+
+class TestFallbackProcessLines:
+    """LinuxCNC falls back to "P xemc default", then "P default default" (cms_cfg.cc:365-405)."""
+
+    @pytest.mark.parametrize("fallback_line", [
+        "P xemc default LOCAL localhost RW 0 10.0 0 10\n",
+        "P default default LOCAL localhost RW 0 10.0 0 10\n",
+    ])
+    def test_a_status_line_only_through_a_fallback_gets_an_explicit_line(
+        self, nml_file_module, fallback_line
+    ):
+        text = BUFFER_LINES + fallback_line
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert shortened.unprotected == {}
+        # The fallback line is unchanged; LinuxCNC now finds xemc's own lines.
+        assert fallback_line in shortened.text
+        for buffer_name in ("emcStatus", "emcError"):
+            assert resolved_timeout(nml_file_module, shortened.text, buffer_name) == ("0.1", True, "LOCAL")
+        added_status_line = nml_file_module.process_line(shortened.text, "xemc", "emcStatus")
+        assert added_status_line.words == [
+            "P", "xemc", "emcStatus", "LOCAL", "localhost", "RW", "0", "0.1", "0", "10"
+        ]
+
+    def test_an_explicit_status_line_and_the_error_channel_through_a_fallback(self, nml_file_module):
+        text = BUFFER_LINES + (
+            "P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n"
+            "P xemc default LOCAL localhost RW 0 10.0 0 10\n"
+        )
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert resolved_timeout(nml_file_module, shortened.text, "emcStatus") == ("0.1", True, "LOCAL")
+        assert resolved_timeout(nml_file_module, shortened.text, "emcError") == ("0.1", True, "LOCAL")
+
+    def test_an_explicit_line_after_a_fallback_line_is_the_one_changed(self, nml_file_module):
+        text = BUFFER_LINES + (
+            "P xemc default LOCAL localhost RW 0 10.0 0 10\n"
+            "P xemc emcStatus LOCAL localhost R 0 10.0 0 11\n"
+        )
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        status_line = nml_file_module.process_line(shortened.text, "xemc", "emcStatus")
+        assert status_line.words[7] == "0.1" and status_line.words[9] == "11"
+        assert shortened.text.count("P xemc emcStatus") == 1
+
+    @pytest.mark.parametrize("process_type", ["REMOTE", "AUTO"])
+    def test_a_status_buffer_read_remotely_is_not_changed(self, nml_file_module, process_type):
+        text = BUFFER_LINES + (
+            f"P xemc emcStatus {process_type} localhost R 0 10.0 0 10\n"
+            "P xemc emcError LOCAL localhost R 0 10.0 0 10\n"
+        )
+
+        with pytest.raises(ValueError, match="network timeout"):
+            nml_file_module.with_short_reader_timeouts(text)
+
+    def test_an_error_buffer_read_remotely_is_reported_unprotected(self, nml_file_module):
+        text = BUFFER_LINES + (
+            "P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n"
+            "P xemc emcError REMOTE localhost R 0 10.0 0 10\n"
+        )
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert resolved_timeout(nml_file_module, shortened.text, "emcStatus") == ("0.1", True, "LOCAL")
+        assert resolved_timeout(nml_file_module, shortened.text, "emcError") == ("10.0", True, "REMOTE")
+        assert "network timeout" in shortened.unprotected["emcError"]
+
+    def test_the_unprotected_buffer_is_logged(self, nml_file_module, tmp_path, caplog):
+        nml_path = tmp_path / "remote-errors.nml"
+        nml_path.write_text(BUFFER_LINES + (
+            "P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n"
+            "P xemc emcError REMOTE localhost R 0 10.0 0 10\n"
+        ))
+
+        with caplog.at_level(logging.WARNING, logger="linuxcnc_grpc.nml_file"):
+            private_path = nml_file_module.use_private_nml_file(SimpleNamespace(nmlfile=str(nml_path)))
+
+        assert private_path is not None
+        assert any("emcError buffer keeps LinuxCNC's own read timeout" in record.getMessage()
+                   for record in caplog.records)
+
+
+class TestIniFileFromLinuxCNCsEnvironment:
+    """LinuxCNC's launcher exports INI_FILE_NAME to the programs it starts."""
+
+    def test_the_nml_file_the_ini_names_is_copied(self, nml_file_module, tmp_path, monkeypatch, caplog):
+        custom_nml = tmp_path / "custom.nml"
+        custom_nml.write_text(STOCK_NML_FILE.read_text().replace("1002", "2002"))
+        ini_file = tmp_path / "machine.ini"
+        ini_file.write_text("[EMC]\nNML_FILE = custom.nml\n")
+        monkeypatch.setenv("INI_FILE_NAME", str(ini_file))
+        linuxcnc_module = SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+
+        with caplog.at_level(logging.INFO, logger="linuxcnc_grpc.nml_file"):
+            private_path = nml_file_module.use_private_nml_file(linuxcnc_module)
+
+        assert nml_file_module.buffer_keys(Path(private_path).read_text())["emcStatus"] == 2002
+        assert nml_file_module.source_nml_file_path(linuxcnc_module) == str(custom_nml)
+        assert any("INI_FILE_NAME" in record.getMessage() for record in caplog.records)
+
+    def test_without_the_variable_the_modules_file_is_copied(self, nml_file_module, monkeypatch):
+        monkeypatch.delenv("INI_FILE_NAME", raising=False)
+        linuxcnc_module = SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+
+        nml_file_module.use_private_nml_file(linuxcnc_module)
+
+        assert nml_file_module.source_nml_file_path(linuxcnc_module) == str(STOCK_NML_FILE)
+
+    @pytest.mark.parametrize("ini_content", [None, "[EMC]\nNML_FILE = missing.nml\n", "[EMC]\n"])
+    def test_an_ini_that_does_not_name_an_existing_file_falls_back(
+        self, nml_file_module, tmp_path, monkeypatch, ini_content
+    ):
+        ini_file = tmp_path / "machine.ini"
+        if ini_content is not None:
+            ini_file.write_text(ini_content)
+        monkeypatch.setenv("INI_FILE_NAME", str(ini_file))
+        linuxcnc_module = SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+
+        nml_file_module.use_private_nml_file(linuxcnc_module)
+
+        assert nml_file_module.source_nml_file_path(linuxcnc_module) == str(STOCK_NML_FILE)
+
+
+class TestPrivateCopy:
+    def test_copy_is_made_and_the_module_points_at_it(self, nml_file_module):
+        linuxcnc_module = SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+
+        private_path = nml_file_module.use_private_nml_file(linuxcnc_module)
+
+        assert private_path is not None and private_path != str(STOCK_NML_FILE)
+        assert linuxcnc_module.nmlfile == private_path
+        assert Path(private_path).read_text() == nml_file_module.with_short_reader_timeouts(
+            STOCK_NML_FILE.read_text()
+        ).text
+        # A directory of its own, readable only by this user.
+        assert os.stat(os.path.dirname(private_path)).st_mode & 0o077 == 0
+        assert nml_file_module.private_nml_file_path() == private_path
+        assert nml_file_module.source_nml_file_path(linuxcnc_module) == str(STOCK_NML_FILE)
+
+    def test_a_second_call_reuses_the_copy(self, nml_file_module):
+        linuxcnc_module = SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+        first_path = nml_file_module.use_private_nml_file(linuxcnc_module)
+
+        second_path = nml_file_module.use_private_nml_file(linuxcnc_module)
+
+        assert second_path == first_path
+        assert nml_file_module.source_nml_file_path(linuxcnc_module) == str(STOCK_NML_FILE)
+
+    @staticmethod
+    def assert_fresh_private_copy(nml_file_module, old_path, new_path, expected_text):
+        assert new_path != old_path
+        assert os.path.dirname(new_path) != os.path.dirname(old_path)
+        assert Path(new_path).read_text() == expected_text
+        assert os.stat(os.path.dirname(new_path)).st_mode & 0o777 == 0o700
+        assert os.stat(new_path).st_mode & 0o777 == 0o600
+
+    @pytest.mark.parametrize("what_happened", [
+        "file removed", "directory removed", "recreated open to everyone",
+        "foreign file in a recreated directory", "file mode widened", "file replaced by a link",
+        "directory replaced by a link",
+    ])
+    def test_a_copy_that_is_not_safe_any_more_is_never_reused(
+        self, nml_file_module, tmp_path, what_happened
+    ):
+        """A fresh private directory and copy, never the old name (it may be someone else's)."""
+        linuxcnc_module = SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+        private_path = nml_file_module.use_private_nml_file(linuxcnc_module)
+        private_directory = os.path.dirname(private_path)
+        expected_text = Path(private_path).read_text()
+        foreign_text = "B emcStatus SHMEM localhost 20480 0 0 2 16 4242 TCP=5005 xdr\n"
+        if what_happened == "file removed":
+            os.unlink(private_path)
+        elif what_happened == "directory removed":
+            shutil.rmtree(private_directory)
+        elif what_happened == "recreated open to everyone":
+            shutil.rmtree(private_directory)
+            os.makedirs(private_directory)
+            os.chmod(private_directory, 0o777)
+            Path(private_path).write_text(expected_text)
+        elif what_happened == "foreign file in a recreated directory":
+            shutil.rmtree(private_directory)
+            os.makedirs(private_directory, mode=0o700)
+            Path(private_path).write_text(foreign_text)
+            os.chmod(private_path, 0o644)
+        elif what_happened == "file mode widened":
+            os.chmod(private_path, 0o666)
+        elif what_happened == "file replaced by a link":
+            foreign_file = tmp_path / "foreign.nml"
+            foreign_file.write_text(foreign_text)
+            os.unlink(private_path)
+            os.symlink(foreign_file, private_path)
+        else:
+            elsewhere = tmp_path / "elsewhere"
+            elsewhere.mkdir(mode=0o700)
+            (elsewhere / "linuxcnc.nml").write_text(foreign_text)
+            os.chmod(elsewhere / "linuxcnc.nml", 0o600)
+            shutil.rmtree(private_directory)
+            os.symlink(elsewhere, private_directory)
+
+        new_path = nml_file_module.ensure_present(private_path)
+
+        self.assert_fresh_private_copy(nml_file_module, private_path, new_path, expected_text)
+        # The module and later children are pointed at the fresh copy.
+        assert linuxcnc_module.nmlfile == new_path
+        assert nml_file_module.ensure_present(private_path) == new_path
+        assert nml_file_module.private_nml_file_path() == new_path
+        if os.path.islink(private_directory):
+            os.unlink(private_directory)
+
+    def test_an_intact_copy_is_kept(self, nml_file_module):
+        linuxcnc_module = SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+        private_path = nml_file_module.use_private_nml_file(linuxcnc_module)
+
+        assert nml_file_module.ensure_present(private_path) == private_path
+        assert os.stat(private_path).st_mode & 0o777 == 0o600
+
+    def test_the_copy_goes_to_the_users_runtime_directory(self, nml_file_module, tmp_path, monkeypatch):
+        runtime_directory = tmp_path / "runtime"
+        runtime_directory.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_directory))
+
+        private_path = nml_file_module.use_private_nml_file(SimpleNamespace(nmlfile=str(STOCK_NML_FILE)))
+
+        assert os.path.dirname(os.path.dirname(private_path)) == str(runtime_directory)
+
+    def test_a_runtime_directory_open_to_others_is_not_used(
+        self, nml_file_module, tmp_path, monkeypatch
+    ):
+        runtime_directory = tmp_path / "runtime"
+        runtime_directory.mkdir()
+        os.chmod(runtime_directory, 0o755)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_directory))
+
+        private_path = nml_file_module.use_private_nml_file(SimpleNamespace(nmlfile=str(STOCK_NML_FILE)))
+
+        assert not private_path.startswith(str(runtime_directory))
+
+    def test_ensure_present_leaves_other_files_alone(self, nml_file_module, tmp_path):
+        other_path = tmp_path / "not-ours.nml"
+
+        nml_file_module.ensure_present(str(other_path))
+        nml_file_module.ensure_present(None)
+
+        assert not other_path.exists()
+
+    def test_copies_are_removed_at_exit(self, nml_file_module):
+        linuxcnc_module = SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+        private_path = nml_file_module.use_private_nml_file(linuxcnc_module)
+
+        nml_file_module._remove_private_files()
+
+        assert not os.path.exists(os.path.dirname(private_path))
+
+    @pytest.mark.parametrize("configured_file", ["missing", "no-status-line", "not-a-string"])
+    def test_falls_back_to_linuxcncs_file_with_one_warning(
+        self, nml_file_module, tmp_path, caplog, configured_file
+    ):
+        if configured_file == "missing":
+            nml_file_setting = str(tmp_path / "missing.nml")
+        elif configured_file == "no-status-line":
+            (tmp_path / "odd.nml").write_text("B emcStatus SHMEM localhost 1 0 0 2 16 1002\n")
+            nml_file_setting = str(tmp_path / "odd.nml")
+        else:
+            nml_file_setting = MagicMock()
+        linuxcnc_module = SimpleNamespace(nmlfile=nml_file_setting)
+
+        with caplog.at_level(logging.WARNING, logger="linuxcnc_grpc.nml_file"):
+            first_result = nml_file_module.use_private_nml_file(linuxcnc_module)
+            second_result = nml_file_module.use_private_nml_file(linuxcnc_module)
+
+        assert first_result is None and second_result is None
+        assert linuxcnc_module.nmlfile is nml_file_setting
+        warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "10 s in LinuxCNC's stock file" in warnings[0].getMessage()
+
+    def test_falls_back_when_the_copy_cannot_be_written(self, nml_file_module, monkeypatch):
+        def no_temporary_directory(*arguments, **keyword_arguments):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(nml_file_module.tempfile, "mkdtemp", no_temporary_directory)
+        linuxcnc_module = SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+
+        assert nml_file_module.use_private_nml_file(linuxcnc_module) is None
+        assert linuxcnc_module.nmlfile == str(STOCK_NML_FILE)
+
+    def test_the_servicer_makes_the_copy_before_its_first_channel(
+        self, nml_file_module, make_service, mock_linuxcnc_module, model
+    ):
+        mock_linuxcnc_module.nmlfile = str(STOCK_NML_FILE)
+        nml_files_at_creation = []
+        original_side_effect = mock_linuxcnc_module.stat.side_effect
+
+        def stat_recording_the_nml_file():
+            nml_files_at_creation.append(mock_linuxcnc_module.nmlfile)
+            return original_side_effect()
+
+        mock_linuxcnc_module.stat.side_effect = stat_recording_the_nml_file
+
+        make_service()
+
+        assert nml_files_at_creation
+        assert all(
+            nml_file_path == nml_file_module.private_nml_file_path()
+            for nml_file_path in nml_files_at_creation
+        )
+        assert nml_file_module.private_nml_file_path() != str(STOCK_NML_FILE)
+
+
+class TestStatusReadTimeoutSetting:
+    def test_a_configured_timeout_is_written_into_the_copy(
+        self, nml_file_module, make_service, mock_linuxcnc_module, model
+    ):
+        mock_linuxcnc_module.nmlfile = str(STOCK_NML_FILE)
+
+        make_service(status_read_timeout=0.25)
+
+        copy_text = Path(nml_file_module.private_nml_file_path()).read_text()
+        assert nml_file_module.process_line(copy_text, "xemc", "emcStatus").words[7] == "0.25"
+        assert nml_file_module.process_line(copy_text, "xemc", "emcError").words[7] == "0.25"
+
+    def test_off_leaves_linuxcncs_own_file_alone(
+        self, nml_file_module, make_service, mock_linuxcnc_module, model, caplog
+    ):
+        mock_linuxcnc_module.nmlfile = str(STOCK_NML_FILE)
+
+        with caplog.at_level(logging.WARNING):
+            service = make_service(status_read_timeout=None)
+
+        assert mock_linuxcnc_module.nmlfile == str(STOCK_NML_FILE)
+        assert service._nml_file_path is None
+        assert nml_file_module.private_nml_file_path() is None
+        assert any("stalls the whole server" in record.getMessage() for record in caplog.records)
+
+    def test_two_timeouts_in_one_process_get_their_own_copies(self, nml_file_module):
+        linuxcnc_module = SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+        first_path = nml_file_module.use_private_nml_file(linuxcnc_module, 0.1)
+
+        second_path = nml_file_module.use_private_nml_file(linuxcnc_module, 0.3)
+
+        assert second_path != first_path
+        assert nml_file_module.process_line(Path(second_path).read_text(), "xemc", "emcStatus").words[7] == "0.3"
+        # Made from LinuxCNC's file, not from the first copy.
+        assert nml_file_module.source_nml_file_path(linuxcnc_module) == str(STOCK_NML_FILE)
+
+    def test_the_probe_uses_this_servicers_copy(
+        self, nml_file_module, helper_stand_in, mock_linuxcnc_module
+    ):
+        """Not the process's newest copy, which another servicer may have made."""
+        own_copy = nml_file_module.use_private_nml_file(
+            SimpleNamespace(nmlfile=str(STOCK_NML_FILE)), 0.2
+        )
+        newest_copy = nml_file_module.use_private_nml_file(
+            SimpleNamespace(nmlfile=str(STOCK_NML_FILE)), 0.3
+        )
+        assert nml_file_module.private_nml_file_path() == newest_copy != own_copy
+        servicer = SimpleNamespace(_nml_file_path=own_copy)
+        with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
+            sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+            linuxcnc_service = importlib.import_module("linuxcnc_grpc.linuxcnc_service")
+            try:
+                # The real child process, which imports the stand-in module.
+                reachable = linuxcnc_service.LinuxCNCServiceServicer._linuxcnc_is_reachable(servicer)
+            finally:
+                sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+
+        assert reachable is True
+        logged = (helper_stand_in.control_directory / "nml_files.log").read_text().split()
+        assert logged[1:3] == ["stat", own_copy]
+
+
+class TestChildProcessesUseTheCopy:
+    """The helper and the probe are told the copy's path; they make none of their own."""
+
+    def test_the_helper_opens_its_channels_with_the_copy(
+        self, nml_file_module, helper_stand_in, tmp_path
+    ):
+        from linuxcnc_grpc.command_helper import HelperCommandChannel
+
+        private_path = nml_file_module.use_private_nml_file(
+            SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+        )
+        channel = HelperCommandChannel(nml_file_path=private_path)
+        try:
+            channel.start()
+            channel.mode(1)
+        finally:
+            channel.close()
+
+        logged = (helper_stand_in.control_directory / "nml_files.log").read_text().split("\n")
+        opened_with = {line.split(" ", 2)[2] for line in logged if line}
+        assert opened_with == {private_path}
+
+    def test_a_helper_started_after_the_copy_disappeared_gets_a_fresh_one(
+        self, nml_file_module, helper_stand_in
+    ):
+        from linuxcnc_grpc.command_helper import HelperCommandChannel
+
+        private_path = nml_file_module.use_private_nml_file(
+            SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+        )
+        shutil.rmtree(os.path.dirname(private_path))
+        channel = HelperCommandChannel(nml_file_path=private_path)
+        try:
+            channel.start()
+        finally:
+            channel.close()
+
+        logged = (helper_stand_in.control_directory / "nml_files.log").read_text().split("\n")
+        opened_with = {line.split(" ", 2)[2] for line in logged if line}
+        assert len(opened_with) == 1
+        fresh_path = opened_with.pop()
+        assert fresh_path != private_path and os.path.isfile(fresh_path)
+        assert not os.path.exists(private_path)
+
+    def test_the_probe_opens_its_channel_with_the_copy(
+        self, nml_file_module, helper_stand_in, mock_linuxcnc_module, mock_linuxcnc_stat
+    ):
+        private_path = nml_file_module.use_private_nml_file(
+            SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
+        )
+        with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
+            sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+            linuxcnc_service = importlib.import_module("linuxcnc_grpc.linuxcnc_service")
+            try:
+                # The real child process, which imports the stand-in module.
+                reachable = linuxcnc_service.LinuxCNCServiceServicer._linuxcnc_is_reachable()
+            finally:
+                sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+
+        assert reachable is True
+        logged = (helper_stand_in.control_directory / "nml_files.log").read_text().split("\n")
+        assert [line.split(" ", 2)[1:] for line in logged if line] == [["stat", private_path]]
+
+    def test_without_a_copy_the_probe_uses_the_modules_default(
+        self, nml_file_module, helper_stand_in, mock_linuxcnc_module
+    ):
+        with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
+            sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+            linuxcnc_service = importlib.import_module("linuxcnc_grpc.linuxcnc_service")
+            try:
+                assert linuxcnc_service.LinuxCNCServiceServicer._linuxcnc_is_reachable()
+            finally:
+                sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+
+        logged = (helper_stand_in.control_directory / "nml_files.log").read_text()
+        assert logged.split()[2] == "/usr/share/linuxcnc/linuxcnc.nml"
+
+
+# ---------------------------------------------------------------------------
+# The status channel
+# ---------------------------------------------------------------------------
+
+
+class TestStatusStall:
+    def test_the_read_that_timed_out_is_not_served(self, make_service, model):
+        """It returns normally with the previous data; that must not be sent as fresh."""
+        service = make_service()
+        status_before, _ = get_status_or_abort(service)
+        assert status_before is not None
+        model.status_semaphore_held = True
+
+        status, context = get_status_or_abort(service)
+
+        assert status is None
+        context.abort.assert_called_once_with(
+            grpc.StatusCode.UNAVAILABLE, service_module_message(service)
+        )
+        assert trailing_reason(context) == "status-unreadable"
+
+    def test_every_status_rpc_answers_unavailable_with_the_reason(
+        self, make_service, model, tmp_path
+    ):
+        service = make_service(nc_files_dir=str(tmp_path))
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+
+        for rpc_name, request in [
+            ("GetStatus", linuxcnc_pb2.GetStatusRequest()),
+            ("GetMachineConfig", linuxcnc_pb2.GetMachineConfigRequest()),
+            ("ResolveFile", linuxcnc_pb2.ResolveFileRequest(filename="part.ngc")),
+        ]:
+            context = aborting_context()
+            with pytest.raises(AbortCalled):
+                getattr(service, rpc_name)(request, context)
+            context.abort.assert_called_once()
+            assert context.abort.call_args[0][0] == grpc.StatusCode.UNAVAILABLE, rpc_name
+            assert trailing_reason(context) == "status-unreadable", rpc_name
+
+    def test_a_new_channel_is_trusted_only_after_two_polls(self, make_service, model):
+        """Its first read timed out and left zeros; the second poll shows that."""
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        time.sleep(FAKE_FIRST_INTERVAL * 1.5)
+
+        status, context = get_status_or_abort(service)
+
+        assert status is None
+        assert trailing_reason(context) == "status-unreadable"
+        replacement = model.stats_created[-1]
+        assert replacement is not model.stats_created[0]
+        assert replacement.polls == 2
+        # Not published: the servicer still holds the one that failed first.
+        assert service._stat is model.stats_created[0]
+
+    def test_zeroed_data_is_never_served(self, make_service, model):
+        service = make_service()
+        model.status_semaphore_held = True
+        served_statuses = []
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            status, _ = get_status_or_abort(service)
+            if status is not None:
+                served_statuses.append(status)
+            time.sleep(0.005)
+
+        assert len(model.stats_created) >= 3
+        assert served_statuses == []
+
+    def test_the_status_is_served_again_once_the_task_lets_go(self, make_service, model):
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        model.echo_serial_number = 777
+        model.status_semaphore_held = False
+
+        status = None
+        deadline = time.monotonic() + 2
+        while status is None and time.monotonic() < deadline:
+            status, _ = get_status_or_abort(service)
+            time.sleep(0.005)
+
+        assert status is not None
+        assert status.task.echo_serial_number == 777
+        assert status.task.task_state != 0
+        assert service._stat is model.stats_created[-1]
+        assert not service._status_replacement.pending
+
+    def test_every_read_is_two_polls(self, make_service, model):
+        service = make_service()
+        polls_before = model.stats_created[0].polls
+
+        status, _ = get_status_or_abort(service)
+
+        assert status is not None
+        assert model.stats_created[0].polls == polls_before + 2
+
+    def test_a_first_poll_that_gave_up_early_is_caught_too(self, make_service, model):
+        """
+        However long the failed wait took (one cut short by a signal ends at
+        once), the second poll of the read shows it: the old data are not
+        served.
+        """
+        service = make_service()
+        trusted_stat = model.stats_created[0]
+
+        def poll_that_gives_up_at_once():
+            trusted_stat.polls += 1
+            if not trusted_stat._valid:
+                raise model.module.error("emcStatusBuffer invalid err=5")
+            trusted_stat._valid = False  # no wait, no new data
+
+        with patch.object(trusted_stat, "poll", side_effect=poll_that_gives_up_at_once):
+            status, context = get_status_or_abort(service)
+
+        assert status is None
+        assert trailing_reason(context) == "status-unreadable"
+
+    def test_replacing_changes_no_connection_state(self, make_service, model, mock_linuxcnc_module):
+        connection_changes = []
+        service = make_service(on_connection_change=connection_changes.append)
+        response = service.SendCommand(mdi_command(), aborting_context())
+        assert response.status == linuxcnc_pb2.RCS_DONE
+        record_before = service._latest_dispatch_record
+        issued_before = list(service._issued_linuxcnc_serials)
+        generation_before = service._connection_generation
+        command_channel_before = service._command_channel
+        error_channel_before = service._error_channel
+
+        with patch.object(service, "_reconnect", wraps=service._reconnect) as reconnect, \
+                patch.object(service, "_connect", wraps=service._connect) as connect:
+            model.status_semaphore_held = True
+            wait_for_unreadable_status(service)
+            time.sleep(FAKE_FIRST_INTERVAL * 1.5)
+            get_status_or_abort(service)
+            model.status_semaphore_held = False
+            wait_until(lambda: get_status_or_abort(service)[0] is not None)
+
+        reconnect.assert_not_called()
+        connect.assert_not_called()
+        assert service._latest_dispatch_record == record_before
+        assert list(service._issued_linuxcnc_serials) == issued_before
+        assert service._connection_generation == generation_before
+        assert service._command_channel is command_channel_before
+        assert service._error_channel is error_channel_before
+        assert service._connected is True
+        assert connection_changes == [True]
+        assert service.linuxcnc_is_gone is False
+
+    def test_every_status_channel_made_is_pinned(self, make_service, model, service_module):
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        time.sleep(FAKE_FIRST_INTERVAL * 1.5)
+        get_status_or_abort(service)
+        model.status_semaphore_held = False
+        wait_until(lambda: get_status_or_abort(service)[0] is not None)
+
+        assert len(model.stats_created) >= 3
+        for model_stat in model.stats_created:
+            assert any(
+                pinned is model_stat for pinned in service_module._CHANNELS_NEVER_DESTROYED
+            )
+
+    def test_attempts_are_rate_limited(self, make_service, model, service_module):
+        """One new channel per due attempt, however often the status is asked for."""
+        service = make_service()
+        model.status_semaphore_held = True
+        polling_started = time.monotonic()
+        while time.monotonic() - polling_started < 1.0:
+            get_status_or_abort(service)
+        polled_for = time.monotonic() - polling_started
+
+        replacements_made = len(model.stats_created) - 1
+        # Attempts come FIRST, 2 FIRST, 4 FIRST ... apart, at most MAX apart;
+        # each also takes one fake read timeout.
+        due_times, interval, due_time = [], FAKE_FIRST_INTERVAL, FAKE_FIRST_INTERVAL
+        while due_time < polled_for:
+            due_times.append(due_time)
+            interval = min(interval * 2, FAKE_MAX_INTERVAL)
+            due_time += interval + FAKE_READ_TIMEOUT
+        assert 3 <= replacements_made <= len(due_times) + 1
+
+    def test_the_gone_detection_does_not_count_a_stopped_task(
+        self, make_service, model, service_module
+    ):
+        """Many unreadable polls over more than the failure span: not "gone"."""
+        service = make_service()
+        model.status_semaphore_held = True
+        with patch.object(service_module, "MIN_STATUS_POLL_FAILURE_SPAN", 0.1):
+            started = time.monotonic()
+            while time.monotonic() - started < 0.5:
+                get_status_or_abort(service)
+                with service._lock:
+                    try:
+                        service._poll_status()
+                    except service_module.StatusUnreadable:
+                        pass
+
+        assert service.linuxcnc_is_gone is False
+        assert service._consecutive_status_poll_failures == 0
+
+    def test_failures_of_new_channels_still_count_towards_gone(
+        self, make_service, model, service_module
+    ):
+        """A replacement that fails with something else is a failed status poll."""
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        model.new_stat_poll_error = SystemError("error return without exception set")
+        with patch.object(service_module, "MIN_STATUS_POLL_FAILURE_SPAN", 0.0), \
+                patch.object(service_module, "CHANNEL_REPLACEMENT_FIRST_INTERVAL", 0.0), \
+                patch.object(service_module, "CHANNEL_REPLACEMENT_MAX_INTERVAL", 0.0):
+            service._status_replacement.next_attempt_time = 0.0
+            service._status_replacement.interval = 0.0
+            for _ in range(service_module.MAX_CONSECUTIVE_STATUS_POLL_FAILURES):
+                get_status_or_abort(service)
+
+        assert service.linuxcnc_is_gone is True
+
+    def test_a_new_channel_that_cannot_be_opened_takes_the_reconnect_path(
+        self, make_service, model, mock_linuxcnc_module
+    ):
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        model.new_stat_first_poll_error = mock_linuxcnc_module.error("emcStatusBuffer invalid err=3")
+        time.sleep(FAKE_FIRST_INTERVAL * 1.5)
+
+        with patch.object(service, "_reconnect", return_value=False) as reconnect:
+            status, context = get_status_or_abort(service)
+
+        reconnect.assert_called_once()
+        assert status is None
+        assert context.abort.call_args[0][0] == grpc.StatusCode.UNAVAILABLE
+
+    def test_other_status_errors_keep_the_reconnect_path(
+        self, make_service, model, mock_linuxcnc_module
+    ):
+        service = make_service()
+        model.stats_created[0].poll = MagicMock(
+            side_effect=mock_linuxcnc_module.error("emcStatusBuffer invalid err=3")
+        )
+
+        with patch.object(service, "_reconnect", return_value=False) as reconnect:
+            status, context = get_status_or_abort(service)
+
+        reconnect.assert_called_once()
+        assert not service._status_replacement.pending
+        assert len(model.stats_created) == 1
+
+    def test_a_reconnect_ends_the_replacement(self, make_service, model):
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        model.status_semaphore_held = False
+
+        assert service._connect() is True
+
+        assert not service._status_replacement.pending
+        status, _ = get_status_or_abort(service)
+        assert status is not None
+
+    def test_health_and_server_info_are_unchanged(self, make_service, model):
+        connection_changes = []
+        service = make_service(on_connection_change=connection_changes.append)
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+
+        info = service.GetServerInfo(linuxcnc_pb2.GetServerInfoRequest(), aborting_context())
+
+        assert info.linuxcnc_connected is True
+        assert connection_changes == [True]
+
+    def test_the_instance_watch_replaces_the_channel_of_an_idle_server(
+        self, make_service, model, service_module
+    ):
+        with patch.object(service_module, "LINUXCNC_INSTANCE_CHECK_INTERVAL", 0.02):
+            service = make_service()
+            model.status_semaphore_held = True
+            service.start_watching_linuxcnc_instance()
+            wait_until(lambda: service._status_replacement.pending)
+            model.status_semaphore_held = False
+            wait_until(lambda: not service._status_replacement.pending)
+
+        assert service._stat is model.stats_created[-1]
+        assert service.linuxcnc_is_gone is False
+
+
+def service_module_message(service):
+    return sys.modules[type(service).__module__].STATUS_UNREADABLE_MESSAGE
+
+
+class TestStatusUnreadableReasonOverGrpc:
+    """The reason reaches a real client as trailing metadata."""
+
+    def test_get_status(self, make_service, model):
+        service = make_service()
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+        linuxcnc_pb2_grpc.add_LinuxCNCServiceServicer_to_server(service, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+        try:
+            stub = linuxcnc_pb2_grpc.LinuxCNCServiceStub(channel)
+            model.status_semaphore_held = True
+            with pytest.raises(grpc.RpcError) as rpc_error:
+                stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=10)
+        finally:
+            channel.close()
+            server.stop(grace=None).wait(10)
+
+        assert rpc_error.value.code() == grpc.StatusCode.UNAVAILABLE
+        assert ("linuxcnc-grpc-reason", "status-unreadable") in rpc_error.value.trailing_metadata()
+        assert "cannot be read right now" in rpc_error.value.details()
+
+
+class TestCommandsDuringAStall:
+    def test_a_command_still_goes_out_and_acknowledged_stays_unset(self, make_service, model):
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+
+        response = service.SendCommand(mdi_command(), aborting_context())
+
+        assert response.status == linuxcnc_pb2.RCS_DONE
+        assert response.HasField("linuxcnc_serial")
+        assert not response.HasField("acknowledged")
+        # No echo-before-send check was made from a status it could not read.
+        assert service.linuxcnc_is_gone is False
+        assert response.linuxcnc_serial in service._issued_linuxcnc_serials
+
+    def test_a_stop_is_sent_with_the_fixed_index_bound(self, make_service, model):
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+
+        response = service.SendCommand(
+            linuxcnc_pb2.LinuxCNCCommand(
+                jog=linuxcnc_pb2.JogCommand(type=linuxcnc_pb2.JOG_STOP, index=0)
+            ),
+            aborting_context(),
+        )
+
+        assert response.status == linuxcnc_pb2.RCS_DONE
+
+
+    @pytest.mark.parametrize("command", [
+        linuxcnc_pb2.LinuxCNCCommand(jog=linuxcnc_pb2.JogCommand(
+            type=linuxcnc_pb2.JOG_CONTINUOUS, index=0, velocity=1.0)),
+        linuxcnc_pb2.LinuxCNCCommand(spindle=linuxcnc_pb2.SpindleControlCommand(
+            command=linuxcnc_pb2.SPINDLE_CMD_FORWARD, speed=100.0, spindle=0)),
+        linuxcnc_pb2.LinuxCNCCommand(home=linuxcnc_pb2.HomeCommand(joint=0)),
+    ], ids=["jog", "spindle-forward", "home"])
+    def test_a_command_whose_index_needs_the_status_is_refused_unsent(
+        self, make_service, model, command
+    ):
+        """Its index is checked against the machine's counts, which cannot be read."""
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        sent_before = len(service._command_channel.sent)
+
+        response = service.SendCommand(command, aborting_context())
+
+        assert response.status == linuxcnc_pb2.RCS_ERROR
+        assert response.not_sent is True
+        assert "cannot be read right now" in response.error_message
+        assert len(service._command_channel.sent) == sent_before
+
+
+class TestIniNmlFileComparison:
+    def test_warns_once_when_the_ini_names_another_file(
+        self, nml_file_module, make_service, mock_linuxcnc_module, mock_linuxcnc_stat,
+        tmp_path, caplog,
+    ):
+        ini_file = tmp_path / "machine.ini"
+        ini_file.write_text("[EMC]\nNML_FILE = custom.nml\n")
+        mock_linuxcnc_stat.ini_filename = str(ini_file)
+        mock_linuxcnc_module.nmlfile = str(STOCK_NML_FILE)
+
+        with caplog.at_level(logging.WARNING):
+            service = make_service()
+            service._connect()
+
+        warnings = [
+            record.getMessage() for record in caplog.records
+            if "names the NML file" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert str(tmp_path / "custom.nml") in warnings[0]
+        assert str(STOCK_NML_FILE) in warnings[0]
+
+    def test_says_nothing_when_the_ini_names_the_same_file(
+        self, nml_file_module, make_service, mock_linuxcnc_module, mock_linuxcnc_stat,
+        tmp_path, caplog,
+    ):
+        ini_file = tmp_path / "machine.ini"
+        ini_file.write_text(f"[EMC]\nNML_FILE = {STOCK_NML_FILE}\n")
+        mock_linuxcnc_stat.ini_filename = str(ini_file)
+        mock_linuxcnc_module.nmlfile = str(STOCK_NML_FILE)
+
+        with caplog.at_level(logging.WARNING):
+            make_service()
+
+        assert not [
+            record for record in caplog.records if "names the NML file" in record.getMessage()
+        ]
+
+
+class TestWaitCompleteDuringAStall:
+    def send_a_long_move(self, service, model):
+        model.complete_commands = False
+        response = service.SendCommand(mdi_command(), aborting_context())
+        assert response.status == linuxcnc_pb2.RCS_DONE
+        return response.linuxcnc_serial
+
+    def test_a_wait_in_progress_keeps_its_command_and_answers_after(self, make_service, model):
+        service = make_service()
+        serial = self.send_a_long_move(service, model)
+        answers = {}
+
+        def wait(name, request):
+            answers[name] = service.WaitComplete(request, aborting_context())
+
+        waits = [
+            threading.Thread(target=wait, args=("untargeted", linuxcnc_pb2.WaitCompleteRequest(timeout=5))),
+            threading.Thread(target=wait, args=("targeted", linuxcnc_pb2.WaitCompleteRequest(
+                linuxcnc_serial=serial, timeout=5))),
+        ]
+        for waiting_thread in waits:
+            waiting_thread.start()
+        time.sleep(0.1)
+        model.status_semaphore_held = True
+        time.sleep(0.5)
+        assert answers == {}
+        # The task runs again and the move finishes.
+        model.status_semaphore_held = False
+        model.state = model.module.RCS_DONE
+        for waiting_thread in waits:
+            waiting_thread.join(10)
+
+        assert answers["untargeted"].status == linuxcnc_pb2.RCS_DONE
+        assert answers["targeted"].status == linuxcnc_pb2.RCS_DONE
+
+    def test_a_wait_that_times_out_during_the_stall_says_still_executing(
+        self, make_service, model
+    ):
+        service = make_service()
+        self.send_a_long_move(service, model)
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+
+        answer = service.WaitComplete(linuxcnc_pb2.WaitCompleteRequest(timeout=0.3), aborting_context())
+
+        assert answer.status == linuxcnc_pb2.RCS_EXEC
+        assert answer.error_message == ""
+
+    def test_waits_started_after_the_stall_are_not_answered_done_mid_move(
+        self, make_service, model
+    ):
+        service = make_service()
+        serial = self.send_a_long_move(service, model)
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        model.status_semaphore_held = False
+        wait_until(lambda: get_status_or_abort(service)[0] is not None)
+
+        untargeted = service.WaitComplete(linuxcnc_pb2.WaitCompleteRequest(timeout=0.3), aborting_context())
+        targeted = service.WaitComplete(
+            linuxcnc_pb2.WaitCompleteRequest(linuxcnc_serial=serial, timeout=0.3), aborting_context()
+        )
+
+        # Still moving: neither may say done, and the serial is still known.
+        assert untargeted.status == linuxcnc_pb2.RCS_EXEC
+        assert targeted.status == linuxcnc_pb2.RCS_EXEC
+        model.state = model.module.RCS_DONE
+        targeted = service.WaitComplete(
+            linuxcnc_pb2.WaitCompleteRequest(linuxcnc_serial=serial, timeout=2), aborting_context()
+        )
+        assert targeted.status == linuxcnc_pb2.RCS_DONE
+
+
+class TestStreamStatusDuringAStall:
+    def test_the_stream_skips_updates_and_resumes(self, make_service, model):
+        service = make_service()
+        context = aborting_context()
+        context.add_callback.return_value = True
+        stream = service.StreamStatus(linuxcnc_pb2.StreamStatusRequest(interval_ms=10), context)
+        received = []
+
+        def read_stream():
+            for status in stream:
+                received.append((time.monotonic(), status.task.echo_serial_number, status.task.task_state))
+
+        reader = threading.Thread(target=read_stream, daemon=True)
+        reader.start()
+        wait_until(lambda: len(received) >= 2)
+        model.status_semaphore_held = True
+        time.sleep(0.1)
+        received_before_stall = len(received)
+        time.sleep(0.4)
+        received_during_stall = len(received) - received_before_stall
+        model.echo_serial_number = 888
+        model.status_semaphore_held = False
+        wait_until(lambda: received and received[-1][1] == 888)
+        context.is_active.return_value = False
+        reader.join(5)
+
+        assert received_during_stall == 0
+        assert all(task_state != 0 for _, _, task_state in received)
+        context.abort.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# The schedule
+# ---------------------------------------------------------------------------
+
+
+class TestReplacementSchedule:
+    @staticmethod
+    def attempt_times(service_module, semaphore_value, seconds):
+        replacement = service_module._ChannelReplacement("status", "0.1 s")
+        replacement.begin(0.0, "test")
+        times = []
+        now = 0.0
+        while now <= seconds:
+            if replacement.attempt_is_due(now, semaphore_value):
+                times.append(now)
+                replacement.record_attempt(now)
+            now = round(now + 0.1, 1)
+        return times
+
+    def test_bound_when_the_semaphore_cannot_be_read(self, service_module):
+        with patch.object(service_module, "CHANNEL_REPLACEMENT_FIRST_INTERVAL", 0.1), \
+                patch.object(service_module, "CHANNEL_REPLACEMENT_MAX_INTERVAL", 600.0):
+            times = self.attempt_times(service_module, None, 24 * 3600)
+
+        assert times[0] == pytest.approx(0.1)
+        assert len([t for t in times if t <= 14 * 60]) == 13
+        assert len([t for t in times if t <= 3600]) == 17
+        assert max(later - earlier for earlier, later in zip(times, times[1:])) == pytest.approx(600.0)
+        # The 100th channel, at which a stall is taken as LinuxCNC gone, after about 15 hours.
+        assert 14 * 3600 < times[99] < 16 * 3600
+
+    def test_bound_while_the_semaphore_reads_held(self, service_module):
+        with patch.object(service_module, "CHANNEL_REPLACEMENT_FIRST_INTERVAL", 0.1), \
+                patch.object(service_module, "CHANNEL_REPLACEMENT_MAX_INTERVAL", 600.0), \
+                patch.object(service_module, "MIN_ATTEMPT_SPACING_WHILE_SEMAPHORE_HELD", 60.0):
+            times = self.attempt_times(service_module, 0, 24 * 3600)
+
+        assert times[0] >= 59.9
+        assert min(later - earlier for earlier, later in zip(times, times[1:])) >= 59.9
+        assert len([t for t in times if t <= 3600]) == 16
+        assert 14 * 3600 < times[99] < 16 * 3600
+
+    def test_an_attempt_at_once_when_the_semaphore_reads_free(self, service_module):
+        replacement = service_module._ChannelReplacement("status", "0.1 s")
+        replacement.begin(10.0, "test")
+
+        assert replacement.attempt_is_due(10.0, semaphore_value=1)
+        assert not replacement.attempt_is_due(10.0, semaphore_value=None)
+        assert not replacement.attempt_is_due(10.0, semaphore_value=0)
+
+    def test_the_documented_values(self, mock_linuxcnc_module):
+        """The numbers the documentation states (the fixture above patches them)."""
+        from linuxcnc_grpc import nml_file
+
+        with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
+            sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+            linuxcnc_service = importlib.import_module("linuxcnc_grpc.linuxcnc_service")
+            try:
+                assert nml_file.DEFAULT_STATUS_READ_TIMEOUT == 0.1
+                assert linuxcnc_service.CHANNEL_REPLACEMENT_FIRST_INTERVAL == 0.1
+                assert linuxcnc_service.CHANNEL_REPLACEMENT_MAX_INTERVAL == 600.0
+                assert linuxcnc_service.MIN_ATTEMPT_SPACING_WHILE_SEMAPHORE_HELD == 60.0
+                assert linuxcnc_service.MAX_CHANNELS_PER_STALL == 100
+                assert linuxcnc_service.SEMAPHORE_HOLDER_CHECK_INTERVAL == 1.0
+                assert linuxcnc_service.REASON_STATUS_UNREADABLE == "status-unreadable"
+                assert linuxcnc_service.STATUS_READ_TIMED_OUT_ERROR == (
+                    "emcStatusBuffer invalid err=5"
+                )
+            finally:
+                sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+
+
+# ---------------------------------------------------------------------------
+# The error channel
+# ---------------------------------------------------------------------------
+
+
+class TestErrorChannelStall:
+    @pytest.fixture
+    def service(self, make_service):
+        # "always": reading is allowed without a subscriber (the default on a
+        # machine without a GUI), and the broker's own reader thread reads
+        # through the same path as these tests.
+        return make_service(error_channel_mode="always")
+
+    def read_into_broker(self, service):
+        return service._error_broker.read_available()
+
+    def test_the_timed_out_read_is_not_delivered(self, service, model):
+        model.error_semaphore_held = True
+
+        self.read_into_broker(service)
+        self.read_into_broker(service)
+
+        assert service._error_broker.recent(10) == []
+
+    def test_the_channel_is_replaced_and_a_later_message_delivered(self, service, model):
+        error_channel_before = service._error_channel
+        model.error_semaphore_held = True
+        self.read_into_broker(service)
+        model.error_semaphore_held = False
+        model.queued_error_messages.append((11, "posted after the stall"))
+
+        wait_until(lambda: self.read_into_broker(service) or service._error_broker.recent(10))
+
+        assert [buffered.message for buffered in service._error_broker.recent(10)] == [
+            "posted after the stall"
+        ]
+        assert service._error_channel is not error_channel_before
+        assert service._error_channel is model.error_channels_created[-1]
+        assert not service._error_channel_replacement.pending
+
+    def test_a_message_read_by_the_first_poll_of_a_new_channel_is_kept(self, service, model):
+        model.error_semaphore_held = True
+        self.read_into_broker(service)
+        model.error_semaphore_held = False
+        model.queued_error_messages.extend([(11, "first"), (13, "second")])
+        time.sleep(FAKE_FIRST_INTERVAL * 1.5)
+
+        self.read_into_broker(service)
+
+        assert [buffered.message for buffered in service._error_broker.recent(10)] == [
+            "first", "second"
+        ]
+
+    def test_a_channel_found_invalid_is_replaced(self, service, model, mock_linuxcnc_module):
+        service._error_channel.poll = MagicMock(
+            side_effect=mock_linuxcnc_module.error("Error buffer invalid")
+        )
+        model.queued_error_messages.append((11, "after"))
+
+        self.read_into_broker(service)
+        wait_until(lambda: self.read_into_broker(service) or service._error_broker.recent(10))
+
+        assert [buffered.message for buffered in service._error_broker.recent(10)] == ["after"]
+
+    def test_replacements_are_rate_limited_and_pinned(self, service, model, service_module):
+        model.error_semaphore_held = True
+        started = time.monotonic()
+        while time.monotonic() - started < 0.6:
+            self.read_into_broker(service)
+
+        new_channels = len(model.error_channels_created) - 1
+        assert 2 <= new_channels <= 6
+        for error_channel in model.error_channels_created:
+            assert any(pinned is error_channel for pinned in service_module._CHANNELS_NEVER_DESTROYED)
+        assert service._error_broker.recent(10) == []
+
+    def test_no_new_channel_is_tried_while_reading_is_not_allowed(self, make_service, model):
+        """A new channel's first poll takes a message, so it waits for the same decision."""
+        service = make_service(error_channel_mode="on-demand")
+        with service._lock:
+            service._error_channel_replacement.begin(time.monotonic() - 1.0, "test")
+            service._error_channel_replacement.next_attempt_time = 0.0
+        model.queued_error_messages.append((11, "for the GUI"))
+
+        assert service._poll_error_channel() is None
+
+        assert len(model.error_channels_created) == 1
+        assert model.queued_error_messages == [(11, "for the GUI")]
+
+    def test_status_errors_never_carry_the_fake_message(self, service, model):
+        model.error_semaphore_held = True
+        self.read_into_broker(service)
+
+        status, _ = get_status_or_abort(service)
+
+        assert status is not None
+        assert list(status.errors) == []
+
+
+# ---------------------------------------------------------------------------
+# The semaphore gate
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def readable_semaphores(service_module, model):
+    """Make the servicer see the buffers' semaphores as the model holds them."""
+    keys = {"emcStatus": 1002, "emcError": 1003}
+
+    def value_of(semaphore_key):
+        if semaphore_key == keys["emcStatus"]:
+            return 0 if model.status_semaphore_held else 1
+        if semaphore_key == keys["emcError"]:
+            return 0 if model.error_semaphore_held else 1
+        return None
+
+    with patch.object(service_module.linuxcnc_instance, "semaphore_value", side_effect=value_of):
+        yield keys
+
+
+class TestSemaphoreGate:
+    def test_no_channel_is_made_while_the_semaphore_reads_held(
+        self, make_service, model, readable_semaphores
+    ):
+        service = make_service()
+        service._buffer_keys = dict(readable_semaphores)
+        model.status_semaphore_held = True
+        started = time.monotonic()
+        while time.monotonic() - started < 0.6:
+            get_status_or_abort(service)
+
+        assert len(model.stats_created) == 1
+        assert service._status_replacement.pending
+
+    def test_the_status_is_read_at_the_first_look_after_the_task_lets_go(
+        self, make_service, model, readable_semaphores
+    ):
+        service = make_service()
+        service._buffer_keys = dict(readable_semaphores)
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        time.sleep(FAKE_MAX_INTERVAL * 3)
+        model.status_semaphore_held = False
+
+        status, _ = get_status_or_abort(service)
+
+        assert status is not None
+        assert len(model.stats_created) == 2
+
+    def test_attempts_while_held_are_spaced_by_the_minimum(
+        self, make_service, model, readable_semaphores, service_module
+    ):
+        """A semaphore value misread as held cannot keep the status unreadable."""
+        service = make_service()
+        service._buffer_keys = dict(readable_semaphores)
+        with patch.object(service_module, "MIN_ATTEMPT_SPACING_WHILE_SEMAPHORE_HELD", 0.2):
+            model.status_semaphore_held = True
+            started = time.monotonic()
+            while time.monotonic() - started < 0.7:
+                get_status_or_abort(service)
+
+        assert 2 <= len(model.stats_created) - 1 <= 4
+
+    def test_a_short_hold_costs_no_new_attempt_delay(
+        self, make_service, model, readable_semaphores
+    ):
+        """
+        A hold that is over by the time it is noticed: the new channel is
+        tried at once, so the caller gets the status, not UNAVAILABLE.
+        """
+        service = make_service()
+        service._buffer_keys = dict(readable_semaphores)
+        trusted_stat = model.stats_created[0]
+        original_poll = ModelStat.poll
+
+        def poll_that_times_out_once(model_stat):
+            if model_stat is trusted_stat and model_stat._valid:
+                time.sleep(FAKE_READ_TIMEOUT)
+                model_stat._valid = False  # the hold ends during this read
+                return None
+            return original_poll(model_stat)
+
+        with patch.object(ModelStat, "poll", poll_that_times_out_once):
+            status, context = get_status_or_abort(service)
+
+        assert status is not None
+        context.abort.assert_not_called()
+        assert service._stat is model.stats_created[1]
+        assert not service._status_replacement.pending
+
+    def test_the_error_channel_waits_for_its_semaphore_too(
+        self, make_service, model, readable_semaphores
+    ):
+        service = make_service(error_channel_mode="always")
+        service._buffer_keys = dict(readable_semaphores)
+        model.error_semaphore_held = True
+        started = time.monotonic()
+        while time.monotonic() - started < 0.5:
+            service._error_broker.read_available()
+        assert len(model.error_channels_created) == 1
+        model.error_semaphore_held = False
+        model.queued_error_messages.append((11, "after"))
+
+        service._error_broker.read_available()
+
+        assert [buffered.message for buffered in service._error_broker.recent(5)] == ["after"]
+
+    def test_the_schedule_alone_when_the_semaphore_cannot_be_read(self, service_module):
+        replacement = service_module._ChannelReplacement("status", "0.1 s")
+        replacement.begin(0.0, "test")
+
+        assert replacement.attempt_is_due(FAKE_FIRST_INTERVAL, semaphore_value=None)
+        assert replacement.attempt_is_due(FAKE_FIRST_INTERVAL, semaphore_value=1)
+        assert not replacement.attempt_is_due(FAKE_FIRST_INTERVAL, semaphore_value=0)
+        assert replacement.attempt_is_due(
+            service_module.MIN_ATTEMPT_SPACING_WHILE_SEMAPHORE_HELD, semaphore_value=0
+        )
+
+
+class TestAStallThatCannotEnd:
+    """
+    LinuxCNC takes its semaphores without SEM_UNDO: a task killed while it
+    holds one leaves it taken until LinuxCNC is restarted.
+    """
+
+    @pytest.fixture
+    def holder(self, service_module):
+        """The semaphore's last operator, as GETPID reports it, and whether it has ended."""
+        state = SimpleNamespace(process_id=4321, start_time="1000", ended=False)
+
+        def identity(process_id, proc_directory="/proc"):
+            return service_module.linuxcnc_instance.ProcessIdentity(process_id, state.start_time)
+
+        with patch.object(service_module.linuxcnc_instance, "semaphore_holder",
+                          side_effect=lambda key: state.process_id), \
+                patch.object(service_module.linuxcnc_instance, "process_identity", side_effect=identity), \
+                patch.object(service_module.linuxcnc_instance, "process_has_ended",
+                             side_effect=lambda recorded: state.ended), \
+                patch.object(service_module, "SEMAPHORE_HOLDER_CHECK_INTERVAL", 0.0):
+            yield state
+
+    def test_a_holder_that_has_exited_makes_linuxcnc_gone(
+        self, make_service, model, readable_semaphores, holder
+    ):
+        unrecoverable = []
+        service = make_service(on_unrecoverable=unrecoverable.append)
+        service._buffer_keys = dict(readable_semaphores)
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        assert service.linuxcnc_is_gone is False
+
+        holder.ended = True
+        get_status_or_abort(service)
+        status, context = get_status_or_abort(service)
+
+        assert service.linuxcnc_is_gone is True
+        assert trailing_reason(context) == "linuxcnc-gone"
+        assert "pid 4321" in service._linuxcnc_gone_reason
+        wait_until(lambda: unrecoverable)
+
+    def test_a_holder_that_is_only_stopped_keeps_the_server_waiting(
+        self, make_service, model, readable_semaphores, holder
+    ):
+        service = make_service()
+        service._buffer_keys = dict(readable_semaphores)
+        model.status_semaphore_held = True
+        for _ in range(20):
+            get_status_or_abort(service)
+
+        assert service.linuxcnc_is_gone is False
+        model.status_semaphore_held = False
+        status, _ = get_status_or_abort(service)
+        assert status is not None
+
+    def test_an_error_buffer_holder_that_has_exited_makes_linuxcnc_gone(
+        self, make_service, model, readable_semaphores, holder
+    ):
+        service = make_service(error_channel_mode="off")
+        service._buffer_keys = dict(readable_semaphores)
+        with service._lock:
+            service._error_channel_replacement.begin(time.monotonic(), "test")
+        model.error_semaphore_held = True
+        holder.ended = True
+
+        with service._lock:
+            assert service._replace_error_channel() is None
+
+        assert service.linuxcnc_is_gone is True
+
+    def test_the_cap_on_channels_per_stall_makes_linuxcnc_gone(
+        self, make_service, model, service_module
+    ):
+        """Where the holder cannot be checked, a stall that never ends is still bounded."""
+        service = make_service()
+        model.status_semaphore_held = True
+        with patch.object(service_module, "MAX_CHANNELS_PER_STALL", 3), \
+                patch.object(service_module, "CHANNEL_REPLACEMENT_MAX_INTERVAL", 0.0), \
+                patch.object(service_module, "CHANNEL_REPLACEMENT_FIRST_INTERVAL", 0.0):
+            deadline = time.monotonic() + 5
+            while not service.linuxcnc_is_gone and time.monotonic() < deadline:
+                get_status_or_abort(service)
+
+        assert service.linuxcnc_is_gone is True
+        assert len(model.stats_created) - 1 == 3
+        assert "3 new channels" in service._linuxcnc_gone_reason
+
+
+class TestProcessIdentity:
+    def test_a_process_that_no_longer_exists_has_ended(self):
+        from linuxcnc_grpc import linuxcnc_instance
+
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        identity = linuxcnc_instance.ProcessIdentity(child.pid, None)
+
+        assert linuxcnc_instance.process_has_ended(identity) is True
+
+    def test_this_process_has_not_ended(self):
+        from linuxcnc_grpc import linuxcnc_instance
+
+        assert linuxcnc_instance.process_has_ended(
+            linuxcnc_instance.process_identity(os.getpid())
+        ) is False
+
+    def test_a_reused_process_id_counts_as_ended(self, tmp_path):
+        from linuxcnc_grpc import linuxcnc_instance
+
+        fake_proc = tmp_path / "proc" / str(os.getpid())
+        fake_proc.mkdir(parents=True)
+        fields = " ".join(["S"] + ["0"] * 18 + ["5555"] + ["0"] * 10)
+        (fake_proc / "stat").write_text(f"{os.getpid()} (some name) {fields}\n")
+        recorded = linuxcnc_instance.ProcessIdentity(os.getpid(), "4444")
+
+        assert linuxcnc_instance.process_start_time(os.getpid(), str(tmp_path / "proc")) == "5555"
+        assert linuxcnc_instance.process_has_ended(recorded, str(tmp_path / "proc")) is True
+
+    def test_without_a_start_time_an_existing_process_counts_as_alive(self, tmp_path):
+        from linuxcnc_grpc import linuxcnc_instance
+
+        recorded = linuxcnc_instance.ProcessIdentity(os.getpid(), None)
+
+        assert linuxcnc_instance.process_has_ended(recorded, str(tmp_path / "no-proc")) is False
+
+
+class TestHomeAllDuringAStall:
+    @pytest.mark.parametrize("command", [
+        linuxcnc_pb2.LinuxCNCCommand(home=linuxcnc_pb2.HomeCommand(joint=-1)),
+        linuxcnc_pb2.LinuxCNCCommand(unhome=linuxcnc_pb2.UnhomeCommand(joint=-1)),
+    ], ids=["home-all", "unhome-all"])
+    def test_refused_unsent_while_the_status_cannot_be_read(self, make_service, model, command):
+        """Not a stop, and the client cannot see the machine meanwhile."""
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        sent_before = len(service._command_channel.sent)
+
+        response = service.SendCommand(command, aborting_context())
+
+        assert response.status == linuxcnc_pb2.RCS_ERROR
+        assert response.not_sent is True
+        assert "cannot be read right now" in response.error_message
+        assert len(service._command_channel.sent) == sent_before
+
+    def test_sent_when_the_status_can_be_read(self, make_service, model):
+        service = make_service()
+
+        response = service.SendCommand(
+            linuxcnc_pb2.LinuxCNCCommand(home=linuxcnc_pb2.HomeCommand(joint=-1)), aborting_context()
+        )
+
+        assert response.status == linuxcnc_pb2.RCS_DONE
+        assert service._command_channel.sent[-1][0] == "home"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="System V semaphores read through Linux's semctl")
+class TestSemaphoreValue:
+    def test_reads_a_real_semaphore(self):
+        import ctypes
+        import random
+        from linuxcnc_grpc import linuxcnc_instance
+
+        c_library = ctypes.CDLL(None, use_errno=True)
+        ipc_create, ipc_remove, set_value = 0o1000, 0, 16
+        semaphore_key = random.randint(0x10000000, 0x7FFFFFFF)
+        semaphore_id = c_library.semget(semaphore_key, 1, ipc_create | 0o600)
+        assert semaphore_id >= 0
+        try:
+            assert c_library.semctl(semaphore_id, 0, set_value, 1) == 0
+            assert linuxcnc_instance.semaphore_value(semaphore_key) == 1
+            assert c_library.semctl(semaphore_id, 0, set_value, 0) == 0
+            assert linuxcnc_instance.semaphore_value(semaphore_key) == 0
+        finally:
+            c_library.semctl(semaphore_id, 0, ipc_remove)
+
+    def test_no_such_semaphore(self):
+        from linuxcnc_grpc import linuxcnc_instance
+
+        assert linuxcnc_instance.semaphore_value(0x7EADBEEF) is None
+
+
+def test_semaphore_value_is_unknown_outside_linux(monkeypatch):
+    from linuxcnc_grpc import linuxcnc_instance
+
+    monkeypatch.setattr(linuxcnc_instance.sys, "platform", "darwin")
+
+    assert linuxcnc_instance.semaphore_value(1002) is None

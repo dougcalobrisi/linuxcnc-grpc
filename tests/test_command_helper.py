@@ -1108,14 +1108,17 @@ class TestWaitCompleteDuringASend:
 
 def echo_serials_on_successive_polls(stat, *echo_serials):
     """
-    Make each status poll read the next of these echo serials; the last one
-    stays. A command's first poll is the one made before its send.
+    Make each status read see the next of these echo serials; the last one
+    stays. A command's first read is the one made before its send. A read
+    is two polls (see _poll_status), so each value serves two polls.
     """
     remaining_echo_serials = list(echo_serials)
+    polls_made = [0]
 
     def poll_reading_the_next_echo_serial():
         stat.echo_serial_number = remaining_echo_serials[0]
-        if len(remaining_echo_serials) > 1:
+        polls_made[0] += 1
+        if polls_made[0] % 2 == 0 and len(remaining_echo_serials) > 1:
             remaining_echo_serials.pop(0)
 
     stat.poll.side_effect = poll_reading_the_next_echo_serial

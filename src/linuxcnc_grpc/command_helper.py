@@ -29,10 +29,14 @@ import threading
 import time
 from pathlib import Path
 
+from . import nml_file
+
 logger = logging.getLogger(__name__)
 
 # The helper's program, run as a script with the server's own interpreter.
 HELPER_SCRIPT_PATH = str(Path(__file__).with_name("command_helper_process.py"))
+# How the helper is told which NML file to use (command_helper_process.py).
+NML_FILE_OPTION = "--nml-file"
 # Longest wait for the helper's first line. Starting took 14 to 23 ms on
 # the simulator; this only bounds a helper that hangs. A command (a stop
 # included) that needs a new helper can wait this long for it.
@@ -248,12 +252,17 @@ class HelperCommandChannel:
         self,
         linuxcnc_error_type: type = RuntimeError,
         helper_argv: list[str] | None = None,
+        nml_file_path: str | None = None,
     ):
         self._linuxcnc_error_type = linuxcnc_error_type
         self._helper_argv = (
             list(helper_argv) if helper_argv is not None
             else [sys.executable, HELPER_SCRIPT_PATH]
         )
+        # The server's private copy of the NML file, passed to every helper
+        # (it does not make one of its own; see nml_file). None: the
+        # linuxcnc module's default file.
+        self._nml_file_path = nml_file_path
         self._process: _HelperProcess | None = None
         self._serial: int | None = None
         self._next_request_id = 1
@@ -299,8 +308,14 @@ class HelperCommandChannel:
     def _start_process(self) -> None:
         """Start a helper and wait until it is ready. Caller holds _process_lock."""
         started = time.monotonic()
+        # LinuxCNC reads the file when the helper opens its channels; a copy
+        # that is no longer safe to use is replaced by a fresh one first.
+        self._nml_file_path = nml_file.ensure_present(self._nml_file_path)
+        helper_argv = list(self._helper_argv)
+        if self._nml_file_path is not None:
+            helper_argv += [NML_FILE_OPTION, self._nml_file_path]
         try:
-            process = _HelperProcess(self._helper_argv)
+            process = _HelperProcess(helper_argv)
         except OSError as spawn_error:
             raise CommandNotHandedOver(
                 f"The command helper process could not be started: {spawn_error}"

@@ -26,6 +26,9 @@ to steer and observe the helper:
   whenever such an object is destroyed. The real ones' destructors can
   remove a semaphore LinuxCNC needs, so no process of this software may let
   them run (see command_helper_process).
+* ``nml_files.log``: one line ``<process id> <kind> <nmlfile>`` for every
+  stat and command object created, with the module's ``nmlfile`` at that
+  moment, so a test can see which NML file a child process used.
 * ``serial``: the last serial handed out. Like LinuxCNC's, the counter is
   shared by every command object, so it goes on across helper restarts.
 * ``entered`` and ``release``: two FIFOs for ``block``. The call writes its
@@ -38,6 +41,9 @@ import os
 
 CONTROL_DIRECTORY = os.environ["STAND_IN_LINUXCNC_DIRECTORY"]
 FIRST_SERIAL = 101
+# As in LinuxCNC's module: the file every channel is opened with, which a
+# program may change before it creates one.
+nmlfile = "/usr/share/linuxcnc/linuxcnc.nml"
 
 
 class error(Exception):
@@ -73,7 +79,15 @@ def _log_destroyed(kind: str) -> None:
         destroyed_log.write(f"{os.getpid()} {kind}\n")
 
 
+def _log_nml_file(kind: str) -> None:
+    with open(os.path.join(CONTROL_DIRECTORY, "nml_files.log"), "a") as nml_file_log:
+        nml_file_log.write(f"{os.getpid()} {kind} {nmlfile}\n")
+
+
 class stat:
+    def __init__(self):
+        _log_nml_file("stat")
+
     def __del__(self):
         _log_destroyed("stat")
 
@@ -89,6 +103,7 @@ class stat:
 
 class command:
     def __init__(self):
+        _log_nml_file("command")
         if _behaviour_of("command") != "no_serial":
             self.serial = 0
 

@@ -60,6 +60,27 @@ supervisor starts a new one. Treat it like `not-connected`: try again later.
 Only a command that only stops something is still sent then (see
 [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)).
 
+**While LinuxCNC's status cannot be read** because its task was stopped
+while it held the status buffer, `GetStatus`, `GetMachineConfig` and
+`ResolveFile` fail with `UNAVAILABLE`, the message "LinuxCNC's status cannot
+be read right now: LinuxCNC's task holds the status buffer and is not
+running (stopped, for example). The server keeps trying; try again later",
+and the entry `linuxcnc-grpc-reason: status-unreadable`. LinuxCNC is still
+connected: health stays `SERVING`, `GetServerInfo` reports
+`linuxcnc_connected = true`, and `SendCommand` still sends, except a command
+whose joint or spindle number is checked against the machine's counts (jog,
+home, unhome, spindle, spindle override, brake, `set_limit`,
+`override_config`; not a jog stop or spindle off) and home or unhome of all
+joints (`-1`), which get `RCS_ERROR` with `not_sent` true and the same
+message. If the task died while it held the buffer, the server notices and
+answers `linuxcnc-gone` instead (see below). It lasts as long
+as the task holds the buffer; on Linux the first read after the task runs
+again succeeds, elsewhere a later one, up to 10 minutes later after a long stop (see
+[A task stopped while it holds the status](server.md#a-task-stopped-while-it-holds-the-status)).
+Try again after a short pause. `StreamStatus` does not end: it sends nothing
+meanwhile. `WaitComplete` keeps waiting (see [WaitComplete](#waitcomplete)).
+A 1.0 server sends no such entry.
+
 ```python
 try:
     status = stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=5)
@@ -69,6 +90,8 @@ except grpc.RpcError as error:
         ...  # the server is up and waiting for LinuxCNC
     elif error.code() == grpc.StatusCode.UNAVAILABLE and reason == "linuxcnc-gone":
         ...  # the server is stopping; a new one will take over
+    elif error.code() == grpc.StatusCode.UNAVAILABLE and reason == "status-unreadable":
+        ...  # LinuxCNC's task is stopped; ask again shortly
 ```
 
 ### GetStatus
@@ -407,6 +430,13 @@ sent (its `SendCommand` waiting for a task that does not respond, say) waits
 for that command: once its send is over the rules below apply to it, and
 while it lasts the answer at the timeout is `RCS_EXEC`.
 
+While the status cannot be read (a task stopped while it held the status
+buffer; see the `status-unreadable` reason above), a wait neither answers
+nor gives up its command: it goes on waiting on the same command and answers
+from the first status the server can read again, or `RCS_EXEC` at its
+timeout. A wait started meanwhile is accepted the same way, with or without
+`linuxcnc_serial`, because the server does not reconnect.
+
 If LinuxCNC has already moved on to a later command, or the server has no
 command to wait for (nothing sent yet, or it reconnected to LinuxCNC), the
 result is `RCS_DONE` immediately. A wait that names a `linuxcnc_serial` is
@@ -481,7 +511,12 @@ The stream ends as soon as the client cancels or disconnects; the server does
 not wait for the current interval to pass. It ends with `UNAVAILABLE` when
 LinuxCNC can no longer be read, and with `INTERNAL` (after the statuses
 already sent) when reading or mapping the status fails in a way the server
-does not expect; the message names the error.
+does not expect; the message names the error. While the status cannot be
+read because LinuxCNC's task is stopped holding the status buffer, the
+stream stays open and sends nothing: no update is made from the status as
+it was last read or from an empty one. Updates resume once the status can
+be read again; on Linux that is the first read after the task runs again, so
+the gap is as long as the task was stopped.
 
 **Example (Python):**
 

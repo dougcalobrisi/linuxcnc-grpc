@@ -7,6 +7,13 @@ and then waits, for up to 5 seconds and without releasing the interpreter
 lock, until LinuxCNC's task has echoed it. Here that wait happens in a
 process of its own, so it cannot stall the server's threads.
 
+Argument: ``--nml-file <path>`` names the server's private copy of LinuxCNC's
+NML file (see nml_file), which ``linuxcnc.nmlfile`` is set to before any
+channel is opened. In it, process xemc's status reads wait at most 0.1 s
+for the status buffer, so the wait for the task's echo after a write takes
+LinuxCNC's 5 s also when the task stopped while holding that buffer
+(measured: 5.1 s; with the stock file 10 to 14 s).
+
 Protocol: one JSON object per line.
 
 * First line written: ``{"ready": true, "pid": 123, "serial": 42}`` once
@@ -79,6 +86,13 @@ def main() -> None:
     try:
         import linuxcnc
 
+        # The server's private copy of the NML file (see nml_file), set
+        # before the first channel exists: LinuxCNC reads the file when a
+        # channel is created. Without the argument the module's own default.
+        nml_file_path = _nml_file_argument(sys.argv[1:])
+        if nml_file_path is not None:
+            linuxcnc.nmlfile = nml_file_path
+
         # The poll is the connection check. A process in which it failed
         # can never connect later, so this one ends and is replaced. The
         # stat object is kept for the life of the process, which ends with
@@ -119,6 +133,18 @@ def main() -> None:
         reply["id"] = request["id"]
         reply["serial"] = command_serial()
         send_reply(reply)
+
+
+NML_FILE_OPTION = "--nml-file"
+
+
+def _nml_file_argument(arguments: list[str]) -> str | None:
+    """The path given as ``--nml-file <path>``, or None."""
+    if NML_FILE_OPTION in arguments:
+        option_index = arguments.index(NML_FILE_OPTION)
+        if option_index + 1 < len(arguments):
+            return arguments[option_index + 1]
+    return None
 
 
 def _exit_without_destroying_channels(exit_status: int) -> None:

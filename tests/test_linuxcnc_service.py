@@ -1269,9 +1269,10 @@ class TestWaitComplete:
 
         assert response.status == linuxcnc_pb2.RCS_DONE
         assert response.error_message == ""
-        # At once: decided on the first poll, without ever sleeping.
+        # At once: decided on the first read (two polls, see _poll_status),
+        # without ever sleeping.
         sleep_between_polls.assert_not_called()
-        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait + 1
+        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait + 2
 
     def test_linuxcnc_error_reported_as_rcs_error(
         self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
@@ -1377,9 +1378,9 @@ class TestWaitComplete:
 
         assert response.status == linuxcnc_pb2.RCS_EXEC
         assert response.error_message == ""
-        # It polled once, saw the client gone and left without sleeping.
+        # It read once (two polls), saw the client gone and left without sleeping.
         sleep_between_polls.assert_not_called()
-        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait + 1
+        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait + 2
 
     @staticmethod
     def _hold_service_lock(service):
@@ -1556,8 +1557,8 @@ class TestWaitComplete:
         assert wait_returned_while_lock_was_held, "WaitComplete overran its timeout"
         assert wait_responses[0].status == linuxcnc_pb2.RCS_EXEC
         assert wait_responses[0].error_message == ""
-        # Only the first poll happened; the second never got the lock.
-        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait + 1
+        # Only the first read (two polls) happened; the second never got the lock.
+        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait + 2
 
     def test_free_lock_is_still_taken_with_a_tiny_timeout(
         self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
@@ -2459,8 +2460,8 @@ class TestWaitComplete:
         assert wait_returned_while_lock_was_held, "a cancelled wait kept its worker"
         assert wait_responses[0].status == linuxcnc_pb2.RCS_EXEC
         assert wait_responses[0].error_message == ""
-        # Only the first poll happened; the second never got the lock.
-        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait + 1
+        # Only the first read (two polls) happened; the second never got the lock.
+        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait + 2
 
     # LinuxCNC's serial is a C int. Around the wrap from INT32_MAX to
     # INT32_MIN the newer serial is the smaller number, and the comparison
@@ -4347,7 +4348,8 @@ class TestUnexpectedPollErrors:
 
         context = context_whose_abort_raises()
         service._reconnect.return_value = True
-        mock_linuxcnc_stat.poll.side_effect = [mock_linuxcnc_module.error("NML gone"), None]
+        # The read after the reconnect is two polls (see _poll_status).
+        mock_linuxcnc_stat.poll.side_effect = [mock_linuxcnc_module.error("NML gone"), None, None]
 
         status = service.GetStatus(linuxcnc_pb2.GetStatusRequest(), context)
 
@@ -4393,7 +4395,8 @@ class TestUnexpectedPollErrors:
         from linuxcnc_pb import linuxcnc_pb2
 
         context = context_whose_abort_raises()
-        mock_linuxcnc_stat.poll.side_effect = [None, SystemError(NULL_WITHOUT_EXCEPTION)]
+        # The first read is two polls; the second read fails at its first.
+        mock_linuxcnc_stat.poll.side_effect = [None, None, SystemError(NULL_WITHOUT_EXCEPTION)]
         stream = service.StreamStatus(linuxcnc_pb2.StreamStatusRequest(interval_ms=1), context)
 
         first_status = next(stream)

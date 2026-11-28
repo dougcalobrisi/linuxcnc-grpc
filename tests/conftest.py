@@ -92,6 +92,10 @@ def helper_stand_in(tmp_path_factory, monkeypatch):
     LinuxCNC by accident.
     """
     # Not under the test's own tmp_path: tests list what is in there.
+    # LinuxCNC's launcher sets this for the programs it starts; the server
+    # then copies the NML file that INI names. No test may depend on the
+    # environment it was started from.
+    monkeypatch.delenv("INI_FILE_NAME", raising=False)
     control_directory = tmp_path_factory.mktemp("helper-stand-in")
     monkeypatch.setenv("STAND_IN_LINUXCNC_DIRECTORY", str(control_directory))
     inherited_module_path = os.environ.get("PYTHONPATH")

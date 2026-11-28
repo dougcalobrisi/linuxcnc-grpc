@@ -2051,6 +2051,21 @@ PROBE_DEADLINE_SECONDS = 3.0
 # How long to wait for the queued command, and the state put back, after
 # the task runs again.
 SETTLE_SECONDS = 15.0
+# LinuxCNC's buffers whose semaphores a stop of the task can land on.
+LINUXCNC_BUFFER_NAMES = ("emcCommand", "emcStatus", "emcError")
+# semctl's commands on Linux (linux/sem.h): the process that last changed the
+# semaphore, and its value.
+SEMCTL_GETPID = 11
+SEMCTL_GETVAL = 12
+# Longest hunt for a stop of the task that lands while it holds a buffer's
+# semaphore. Measured on the 2.9.4 simulator, 1.5 to 2.0 % of stops do, and
+# one try takes 2 to 25 ms, so a hunt finds one within a few seconds.
+HUNT_SECONDS = 60.0
+# How long the stopped task holds the status buffer in the stall test.
+STALL_HOLD_SECONDS = 3.0
+# Longest any call may take while the status buffer is held: the server
+# reads the status with a 0.1 s timeout, and nothing else waits for it.
+STALL_CALL_DEADLINE_SECONDS = 1.0
 
 
 def task_process_ids():
@@ -2146,6 +2161,84 @@ def task_of_this_linuxcnc(ini_filename):
     return target
 
 
+def linuxcnc_buffer_keys():
+    """
+    The keys of LinuxCNC's buffers (and of their semaphores), from the NML
+    file the linuxcnc module names, else LinuxCNC's stock keys.
+    """
+    from linuxcnc_grpc import linuxcnc_instance
+
+    try:
+        import linuxcnc
+
+        keys = linuxcnc_instance.nml_buffer_keys(linuxcnc.nmlfile)
+    except Exception:
+        keys = {}
+    return {name: keys.get(name, linuxcnc_instance.DEFAULT_NML_BUFFER_KEYS[name]) for name in LINUXCNC_BUFFER_NAMES}
+
+
+def semaphore_reader():
+    """semctl(key, command) for LinuxCNC's semaphores, or None where it cannot be used."""
+    import ctypes
+
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        c_library = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        return None
+
+    def read(semaphore_key, command):
+        semaphore_id = c_library.semget(ctypes.c_int(semaphore_key).value, 0, 0)
+        return None if semaphore_id < 0 else c_library.semctl(semaphore_id, 0, command)
+
+    return read
+
+
+def buffers_held_by(read_semaphore, buffer_keys, process_id):
+    """
+    Which buffers the (stopped) process holds: value 0 twice, 3 ms apart,
+    and the process is the last one that changed the semaphore.
+    """
+    first_values = {name: read_semaphore(key, SEMCTL_GETVAL) for name, key in buffer_keys.items()}
+    time.sleep(0.003)
+    return {
+        name for name, key in buffer_keys.items()
+        if first_values[name] == 0
+        and read_semaphore(key, SEMCTL_GETVAL) == 0
+        and read_semaphore(key, SEMCTL_GETPID) == process_id
+    }
+
+
+def stop_task_holding_nothing(task):
+    """
+    SIGSTOP the task at a moment it holds none of LinuxCNC's buffers.
+
+    A stop that lands while the task holds the status buffer makes the
+    status unreadable for as long as the task is stopped (see
+    TestE2EStatusBufferHeldByStoppedTask), which is not what a test of a
+    task that does not answer is about. Where the semaphores cannot be
+    read, the task is simply stopped.
+    """
+    import random
+
+    read_semaphore = semaphore_reader()
+    buffer_keys = linuxcnc_buffer_keys()
+    if read_semaphore is None or read_semaphore(buffer_keys["emcStatus"], SEMCTL_GETVAL) is None:
+        task.send(signal.SIGSTOP)
+        return
+    deadline = time.monotonic() + HUNT_SECONDS
+    while True:
+        task.send(signal.SIGSTOP)
+        time.sleep(0.002)
+        if not buffers_held_by(read_semaphore, buffer_keys, task.process_id):
+            return
+        task.send(signal.SIGCONT)
+        if time.monotonic() > deadline:
+            pytest.fail("Every stop of LinuxCNC's task landed while it held a buffer")
+        time.sleep(random.uniform(0, 0.02))
+
+
 def serial_reached(echo_serial_number, linuxcnc_serial):
     """Whether the echo serial is at or past the serial, as LinuxCNC compares them."""
     difference = (echo_serial_number - linuxcnc_serial + 2**31) % 2**32 - 2**31
@@ -2208,7 +2301,7 @@ class TestE2EUnresponsiveTask:
             return result, finished - started, finished
 
         try:
-            task.send(signal.SIGSTOP)
+            stop_task_holding_nothing(task)
         except PermissionError:
             task.close()
             pytest.skip(
@@ -2295,3 +2388,129 @@ class TestE2EUnresponsiveTask:
         # The command stayed queued and ran once the task ran again.
         assert outcome.get("took_effect"), f"the queued mode change did not take effect: {outcome}"
         assert outcome["mode_back"].acknowledged is True, outcome
+
+
+@pytest.mark.e2e
+class TestE2EStatusBufferHeldByStoppedTask:
+    """
+    The task stopped while it holds the status buffer's semaphore (a natural
+    stop, found by stopping and checking, as on the simulator 1.5 to 2.0 % of
+    stops land there). The status cannot be read meanwhile; nothing else may
+    wait for it, nothing may be answered from it, and the server must not
+    reconnect.
+    """
+
+    def test_status_unreadable_without_stall_or_reconnect(self, linuxcnc_stub, grpc_channel):
+        import random
+
+        from grpc_health.v1 import health_pb2, health_pb2_grpc
+
+        status_before = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=10)
+        read_semaphore = semaphore_reader()
+        buffer_keys = linuxcnc_buffer_keys()
+        if read_semaphore is None or read_semaphore(buffer_keys["emcStatus"], SEMCTL_GETVAL) is None:
+            pytest.skip("Cannot read LinuxCNC's status semaphore on this host")
+        health_stub = health_pb2_grpc.HealthStub(grpc_channel)
+        sent = linuxcnc_stub.SendCommand(
+            linuxcnc_pb2.LinuxCNCCommand(feedrate=linuxcnc_pb2.FeedrateCommand(scale=1.0)),
+            timeout=30,
+        )
+        assert sent.status == linuxcnc_pb2.RCS_DONE and sent.HasField("linuxcnc_serial")
+        wait_for_condition(
+            linuxcnc_stub,
+            lambda s: serial_reached(s.task.echo_serial_number, sent.linuxcnc_serial),
+            description="the feed override taken",
+        )
+        task = task_of_this_linuxcnc(status_before.task.ini_filename)
+        hit = False
+        observed = {}
+        try:
+            deadline = time.monotonic() + HUNT_SECONDS
+            tries = 0
+            while time.monotonic() < deadline:
+                try:
+                    task.send(signal.SIGSTOP)
+                except PermissionError:
+                    pytest.skip(
+                        f"Cannot freeze LinuxCNC's task: no permission to signal pid {task.process_id}"
+                    )
+                tries += 1
+                time.sleep(0.002)
+                if "emcStatus" in buffers_held_by(read_semaphore, buffer_keys, task.process_id):
+                    hit = True
+                    break
+                task.send(signal.SIGCONT)
+                time.sleep(random.uniform(0, 0.02))
+            if not hit:
+                pytest.skip(
+                    f"No stop of LinuxCNC's task out of {tries} in {HUNT_SECONDS:.0f} s landed "
+                    "while it held the status buffer"
+                )
+            stopped = time.monotonic()
+
+            def timed(call):
+                started = time.monotonic()
+                try:
+                    return call(), None, time.monotonic() - started
+                except grpc.RpcError as rpc_error:
+                    return None, rpc_error, time.monotonic() - started
+
+            observed["info"] = timed(lambda: linuxcnc_stub.GetServerInfo(
+                linuxcnc_pb2.GetServerInfoRequest(), timeout=STALL_CALL_DEADLINE_SECONDS))
+            observed["status"] = timed(lambda: linuxcnc_stub.GetStatus(
+                linuxcnc_pb2.GetStatusRequest(), timeout=STALL_CALL_DEADLINE_SECONDS))
+            observed["health"] = timed(lambda: health_stub.Check(
+                health_pb2.HealthCheckRequest(service="linuxcnc.LinuxCNCService"),
+                timeout=STALL_CALL_DEADLINE_SECONDS))
+            observed["wait"] = timed(lambda: linuxcnc_stub.WaitComplete(
+                linuxcnc_pb2.WaitCompleteRequest(linuxcnc_serial=sent.linuxcnc_serial, timeout=0.5),
+                timeout=STALL_CALL_DEADLINE_SECONDS + 0.5))
+            observed["still_held"] = "emcStatus" in buffers_held_by(
+                read_semaphore, buffer_keys, task.process_id
+            )
+            time.sleep(max(0.0, stopped + STALL_HOLD_SECONDS - time.monotonic()))
+        finally:
+            try:
+                task.continue_if_alive()
+            finally:
+                task.close()
+        status_after = first_status_within(linuxcnc_stub, seconds=5.0)
+        wait_after = linuxcnc_stub.WaitComplete(
+            linuxcnc_pb2.WaitCompleteRequest(linuxcnc_serial=sent.linuxcnc_serial, timeout=5),
+            timeout=10,
+        )
+        info_after = linuxcnc_stub.GetServerInfo(linuxcnc_pb2.GetServerInfoRequest(), timeout=5)
+
+        assert observed["still_held"], "the task let go of the status buffer during the test"
+        info, info_error, info_seconds = observed["info"]
+        assert info_error is None and info.linuxcnc_connected, observed["info"]
+        assert info_seconds < STALL_CALL_DEADLINE_SECONDS
+        status, status_error, status_seconds = observed["status"]
+        assert status is None, "a status was served while it could not be read"
+        assert status_error.code() == grpc.StatusCode.UNAVAILABLE, status_error
+        assert ("linuxcnc-grpc-reason", "status-unreadable") in (status_error.trailing_metadata() or ())
+        assert status_seconds < STALL_CALL_DEADLINE_SECONDS
+        health, health_error, _ = observed["health"]
+        assert health_error is None
+        assert health.status == health_pb2.HealthCheckResponse.SERVING
+        wait, wait_error, _ = observed["wait"]
+        assert wait_error is None, wait_error
+        # Not answered from a status that could not be read.
+        assert wait.status == linuxcnc_pb2.RCS_EXEC, wait
+        # Afterwards: readable again, the serial still known (no reconnect).
+        assert status_after is not None, "the status was not readable 5 s after the task ran again"
+        assert status_after.task.task_state != 0
+        assert serial_reached(status_after.task.echo_serial_number, sent.linuxcnc_serial)
+        assert wait_after.status == linuxcnc_pb2.RCS_DONE, wait_after
+        assert info_after.linuxcnc_connected
+
+
+def first_status_within(stub, seconds):
+    """The first status GetStatus returns within so many seconds, or None."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            return stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=2)
+        except grpc.RpcError:
+            time.sleep(0.05)
+    return None
