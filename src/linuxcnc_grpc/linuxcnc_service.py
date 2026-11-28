@@ -147,20 +147,36 @@ CHANNEL_REPLACEMENT_MAX_INTERVAL = 600.0  # seconds
 # was misread, so a misread value cannot keep the status unreadable for
 # good.
 MIN_ATTEMPT_SPACING_WHILE_SEMAPHORE_HELD = 60.0  # seconds
-# A stall that has made this many new channels of one kind without one
-# that could be read (about 15 hours of the backoff) is taken as LinuxCNC
-# being gone (_declare_linuxcnc_gone): the server stops, and a supervisor
-# starts a fresh process, which waits disconnected until the status can be
-# read. Without the limit a task that never lets go (one killed while it
-# held the buffer where its holder cannot be checked) would keep the server
-# making channels for good.
+# Where the process holding the buffer cannot be checked (the semaphore or
+# its holder cannot be read), a stall that has made this many new channels
+# of one kind under the backoff without one that could be read (about 15
+# hours) is taken as LinuxCNC being gone (_declare_linuxcnc_gone): the
+# server stops, and a supervisor starts a fresh process, which waits
+# disconnected until the status can be read. Without the limit a task killed
+# while it held the buffer would keep the server making channels for good.
+# Where the holder is checked and alive (a task stopped in a debugger), the
+# limit only ends the backoff attempts; the server never stops on its own
+# then. Attempts made because the semaphore reads free do not count.
 MAX_CHANNELS_PER_STALL = 100
 # While the semaphore reads held, how often its holder is checked: the
 # process that took it (GETPID) must still exist. LinuxCNC's semaphores are
 # taken without SEM_UNDO, so a task killed or crashed while it held one
 # leaves it taken until LinuxCNC is restarted, and the status can never be
-# read again from this LinuxCNC: LinuxCNC is declared gone.
+# read again from this LinuxCNC: LinuxCNC is declared gone, once the same
+# holder has been found ended on two checks at least
+# SEMAPHORE_HOLDER_CONFIRM_INTERVAL apart with the semaphore held both times
+# (a dead holder keeps it held for good, so that costs about a second).
 SEMAPHORE_HOLDER_CHECK_INTERVAL = 1.0  # seconds
+SEMAPHORE_HOLDER_CONFIRM_INTERVAL = 1.0  # seconds
+# Channels made for stalls stay pinned until the process exits (about 56 KiB
+# per status channel, 16 KiB per error channel, measured), and nothing bounds
+# their total over the life of the process: a machine whose task often
+# holds a buffer past the read timeout keeps adding some. Every this many,
+# of either kind, a warning gives the total and the advice to raise
+# --status-read-timeout.
+STALL_CHANNELS_WARNING_STEP = 100
+STATUS_CHANNEL_KIB = 56
+ERROR_CHANNEL_KIB = 16
 
 # What the servicer keeps as LinuxCNC's version when the linuxcnc module does
 # not give one. LinuxCNCStatus.version reports it as it is (1.0 behaviour);
@@ -293,6 +309,13 @@ class _ChannelReplacement:
     read: since when, when the next new channel may be made, how many were
     made, and who holds the buffer (see CHANNEL_REPLACEMENT_FIRST_INTERVAL).
     Guarded by the servicer's state lock.
+
+    Two kinds of attempt. One made because the semaphore reads free has its
+    own spacing, which starts at CHANNEL_REPLACEMENT_FIRST_INTERVAL and
+    doubles after each such attempt that still times out (a holder that
+    takes the semaphore again in the instant after each look), up to the
+    maximum; it does not count towards MAX_CHANNELS_PER_STALL. Any other
+    attempt follows the backoff schedule and counts.
     """
 
     def __init__(self, channel_description: str, read_timeout_description: str):
@@ -314,7 +337,7 @@ class _ChannelReplacement:
         self.next_attempt_time = now + self.interval
         # A semaphore that reads free allows an attempt at once.
         self.last_attempt_time = now - CHANNEL_REPLACEMENT_FIRST_INTERVAL
-        self.channels_created = 0
+        self.free_attempt_interval = CHANNEL_REPLACEMENT_FIRST_INTERVAL
         logger.warning(
             f"LinuxCNC's {self.channel_description} channel could not be read within "
             f"{self.read_timeout_description} ({failure_text}): LinuxCNC's task holds the "
@@ -328,7 +351,7 @@ class _ChannelReplacement:
         buffer semaphore's value if it could be read, else None.
         """
         if semaphore_value is not None and semaphore_value > 0:
-            return now - self.last_attempt_time >= CHANNEL_REPLACEMENT_FIRST_INTERVAL
+            return now - self.last_attempt_time >= self.free_attempt_interval
         if semaphore_value == 0:
             return (
                 now >= self.next_attempt_time
@@ -336,10 +359,17 @@ class _ChannelReplacement:
             )
         return now >= self.next_attempt_time
 
-    def record_attempt(self, now: float) -> None:
+    def record_attempt(self, now: float, semaphore_read_free: bool = False) -> None:
         """A new channel is about to be made; schedule the attempt after it."""
         self.channels_created += 1
         self.last_attempt_time = now
+        if semaphore_read_free:
+            # If this one times out too, the next such attempt waits longer.
+            self.free_attempt_interval = min(
+                self.free_attempt_interval * 2, CHANNEL_REPLACEMENT_MAX_INTERVAL
+            )
+            return
+        self.scheduled_attempts += 1
         self.interval = min(self.interval * 2, CHANNEL_REPLACEMENT_MAX_INTERVAL)
         self.next_attempt_time = now + self.interval
 
@@ -358,10 +388,19 @@ class _ChannelReplacement:
         self.interval = CHANNEL_REPLACEMENT_FIRST_INTERVAL
         self.next_attempt_time = 0.0
         self.last_attempt_time = 0.0
+        self.free_attempt_interval = CHANNEL_REPLACEMENT_FIRST_INTERVAL
+        # Every new channel made in this stall, and those made under the
+        # backoff schedule (the ones MAX_CHANNELS_PER_STALL counts).
         self.channels_created = 0
-        # The process seen holding the buffer, and when it was last checked.
+        self.scheduled_attempts = 0
+        # The process seen holding the buffer, when it was last checked,
+        # when it was first found to have exited (a second finding at least
+        # SEMAPHORE_HOLDER_CONFIRM_INTERVAL later confirms it), and whether
+        # the holder could be checked at all.
         self.holder: "linuxcnc_instance.ProcessIdentity | None" = None
         self.last_holder_check_time = 0.0
+        self.holder_found_ended_at: float | None = None
+        self.holder_checkable = False
 
 
 # linuxcnc channel objects this process must never destroy (see
@@ -590,6 +629,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         # replaced under a command. A send can wait seconds for LinuxCNC's
         # task; nothing that only needs the state lock waits with it.
         # Order: command lock first, then state lock, never the reverse.
+        # Refused before anything is started (see nml_file for the range).
+        status_read_timeout = nml_file.checked_status_read_timeout(status_read_timeout)
         self._lock = threading.RLock()
         self._command_lock = threading.RLock()
         # Before any channel exists in this process or a child: the private
@@ -619,6 +660,9 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         # The NML buffers' keys, which are also their semaphores' keys, read
         # from the NML file at connect; empty if it could not be read.
         self._buffer_keys: dict[str, int] = {}
+        # Channels made for stalls over the life of the process, by kind
+        # (guarded by self._lock; see STALL_CHANNELS_WARNING_STEP).
+        self._stall_channels_made = {"status": 0, "error": 0}
         self._uses_command_helper = command_helper
         self._command_serial = 0
         self._connected = False
@@ -1115,59 +1159,111 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
 
     def _replacement_attempt_allowed(
         self, replacement: _ChannelReplacement, buffer_name: str, now: float
-    ) -> bool:
+    ) -> tuple[bool, bool]:
         """
         Whether a new channel may be tried now for a buffer that cannot be
-        read. Caller holds self._lock.
+        read, and whether that attempt is one made because the semaphore
+        reads free. Caller holds self._lock.
 
-        Also ends a stall that cannot end: LinuxCNC is declared gone when
-        the process holding the buffer's semaphore has exited (it was taken
-        without SEM_UNDO, so it stays taken until LinuxCNC is restarted),
-        or when MAX_CHANNELS_PER_STALL channels were made without one that
-        could be read. Returns False then.
+        Also ends a stall that cannot end: LinuxCNC is declared gone when the
+        process holding the buffer's semaphore has exited (confirmed twice;
+        see _check_semaphore_holder), or, only where the holder cannot be
+        checked at all, when MAX_CHANNELS_PER_STALL channels were made under
+        the backoff without one that could be read. With a holder that is
+        known to be alive (a task stopped in a debugger), the cap only stops
+        the backoff attempts: the server keeps answering status-unreadable
+        and tries again when the semaphore reads free.
         """
         semaphore_value = self._buffer_semaphore_value(buffer_name)
         if semaphore_value == 0:
             self._check_semaphore_holder(replacement, buffer_name, now)
+        else:
+            # Free or unreadable: nothing is held, or nothing can be said.
+            replacement.holder_found_ended_at = None
+            replacement.holder_checkable = False
         if self._linuxcnc_gone_reason is not None:
-            return False
-        if replacement.channels_created >= MAX_CHANNELS_PER_STALL:
+            return False, False
+        semaphore_reads_free = semaphore_value is not None and semaphore_value > 0
+        if not semaphore_reads_free and replacement.scheduled_attempts >= MAX_CHANNELS_PER_STALL:
+            if replacement.holder_checkable:
+                return False, False
             self._declare_linuxcnc_gone(
                 f"LinuxCNC's {buffer_name} buffer has not been readable for "
-                f"{now - replacement.unreadable_since:.0f} s; {replacement.channels_created} "
-                "new channels were made without one that could be read"
+                f"{now - replacement.unreadable_since:.0f} s; {replacement.scheduled_attempts} "
+                "new channels were made without one that could be read, and the process "
+                "holding the buffer cannot be checked"
             )
-            return False
-        return replacement.attempt_is_due(now, semaphore_value)
+            return False, False
+        return replacement.attempt_is_due(now, semaphore_value), semaphore_reads_free
+
+    def _count_channel_made_for_a_stall(self, channel_kind: str) -> None:
+        """
+        One more channel made for a stall, kept for the life of the process;
+        a warning every STALL_CHANNELS_WARNING_STEP of a kind. Caller holds
+        self._lock.
+        """
+        self._stall_channels_made[channel_kind] += 1
+        made = self._stall_channels_made[channel_kind]
+        if made % STALL_CHANNELS_WARNING_STEP:
+            return
+        kept_kib = (
+            self._stall_channels_made["status"] * STATUS_CHANNEL_KIB
+            + self._stall_channels_made["error"] * ERROR_CHANNEL_KIB
+        )
+        logger.warning(
+            f"{made} {channel_kind} channels have been made since the server started because "
+            f"LinuxCNC's {channel_kind} buffer could not be read in time ({self._stall_channels_made['status']} "
+            f"status and {self._stall_channels_made['error']} error channels, about "
+            f"{kept_kib / 1024:.1f} MiB kept until the server exits). If LinuxCNC's task is "
+            "running normally, raise --status-read-timeout"
+        )
 
     def _check_semaphore_holder(
         self, replacement: _ChannelReplacement, buffer_name: str, now: float
     ) -> None:
         """
         While the buffer's semaphore reads held: whether the process that took
-        it still exists, at most every SEMAPHORE_HOLDER_CHECK_INTERVAL; if it
-        has exited, declare LinuxCNC gone. The holder is the process of the
-        last operation on the semaphore (GETPID); its start time, where /proc
-        tells it, guards against a reused process id. Anything that cannot be
-        told counts as alive. Caller holds self._lock.
+        it still exists, at most every SEMAPHORE_HOLDER_CHECK_INTERVAL. The
+        holder is the process of the last operation on the semaphore
+        (GETPID); its start time, where /proc tells it, guards against a
+        reused process id, and a zombie counts as ended (it will never let
+        go). LinuxCNC is declared gone only on evidence found twice, at least
+        SEMAPHORE_HOLDER_CONFIRM_INTERVAL apart, with the semaphore reading
+        held and the same process recorded as holder both times: a short-lived
+        reader that held it at one look, then let go and exited, must not
+        stop a healthy server. Anything that cannot be told counts as alive:
+        a holder id of 0 (GETPID gives 0 for a process outside this PID
+        namespace) means the holder cannot be checked. Caller holds
+        self._lock, and has just read the value as 0.
         """
         if now - replacement.last_holder_check_time < SEMAPHORE_HOLDER_CHECK_INTERVAL:
             return
         replacement.last_holder_check_time = now
         buffer_key = self._buffer_keys.get(buffer_name)
-        if buffer_key is None:
-            return
-        holder_process_id = linuxcnc_instance.semaphore_holder(buffer_key)
+        holder_process_id = (
+            linuxcnc_instance.semaphore_holder(buffer_key) if buffer_key is not None else None
+        )
         if holder_process_id is None:
+            replacement.holder_checkable = False
+            replacement.holder_found_ended_at = None
             return
+        replacement.holder_checkable = True
         if replacement.holder is None or replacement.holder.process_id != holder_process_id:
             replacement.holder = linuxcnc_instance.process_identity(holder_process_id)
-        if linuxcnc_instance.process_has_ended(replacement.holder):
-            self._declare_linuxcnc_gone(
-                f"the process that holds LinuxCNC's {buffer_name} buffer (pid "
-                f"{holder_process_id}) has exited without letting go of it, so it cannot be "
-                "read again from this LinuxCNC"
-            )
+            replacement.holder_found_ended_at = None
+        if not linuxcnc_instance.process_has_ended(replacement.holder):
+            replacement.holder_found_ended_at = None
+            return
+        if replacement.holder_found_ended_at is None:
+            replacement.holder_found_ended_at = now
+            return
+        if now - replacement.holder_found_ended_at < SEMAPHORE_HOLDER_CONFIRM_INTERVAL:
+            return
+        self._declare_linuxcnc_gone(
+            f"the process that holds LinuxCNC's {buffer_name} buffer (pid "
+            f"{holder_process_id}) has exited without letting go of it, so it cannot be "
+            "read again from this LinuxCNC"
+        )
 
     def _replace_status_channel(self) -> None:
         """
@@ -1187,9 +1283,13 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         """
         replacement = self._status_replacement
         now = time.monotonic()
-        if not self._replacement_attempt_allowed(replacement, "emcStatus", now):
+        attempt_allowed, semaphore_read_free = self._replacement_attempt_allowed(
+            replacement, "emcStatus", now
+        )
+        if not attempt_allowed:
             raise StatusUnreadable(STATUS_UNREADABLE_MESSAGE)
-        replacement.record_attempt(now)
+        replacement.record_attempt(now, semaphore_read_free)
+        self._count_channel_made_for_a_stall("status")
         self._nml_file_path = nml_file.ensure_present(self._nml_file_path)
         new_stat = linuxcnc.stat()
         _never_destroy(new_stat)
@@ -1764,9 +1864,13 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         """
         replacement = self._error_channel_replacement
         now = time.monotonic()
-        if not self._replacement_attempt_allowed(replacement, "emcError", now):
+        attempt_allowed, semaphore_read_free = self._replacement_attempt_allowed(
+            replacement, "emcError", now
+        )
+        if not attempt_allowed:
             return None
-        replacement.record_attempt(now)
+        replacement.record_attempt(now, semaphore_read_free)
+        self._count_channel_made_for_a_stall("error")
         self._nml_file_path = nml_file.ensure_present(self._nml_file_path)
         new_error_channel = linuxcnc.error_channel()
         _never_destroy(new_error_channel)

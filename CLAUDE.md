@@ -657,7 +657,11 @@ change anything here without measuring again.
   at all but allows torn reads, so it is not used.
 - **Rule 1: the private NML file** (`nml_file.use_private_nml_file`, called first thing in
   the servicer's constructor, before the probe or any channel; `status_read_timeout`,
-  `--status-read-timeout`, default `DEFAULT_STATUS_READ_TIMEOUT` 0.1 s; `off`/None makes no
+  `--status-read-timeout`, default `DEFAULT_STATUS_READ_TIMEOUT` 0.1 s, accepted from
+  `MIN_STATUS_READ_TIMEOUT` 0.01 to `MAX_STATUS_READ_TIMEOUT` 3600 s by
+  `checked_status_read_timeout` in the CLI, `create_server`, `serve` and the servicer,
+  before anything is built: LinuxCNC splits it into a C `long` of seconds and a fraction
+  for `semtimedop`, so a huge value overflows and a tiny one is no wait; `off`/None makes no
   copy, the 1.0 behaviour with its 10 s stalls). Which file: the NML file named by the INI in
   `INI_FILE_NAME` (LinuxCNC's launcher exports it to everything it starts, `export
   INI_FILE_NAME="$INIFILE"` in `scripts/linuxcnc`, line 818 of the 2.9.4 package; resolved as
@@ -730,10 +734,14 @@ change anything here without measuring again.
   (one for the status, one for the error channel) with `_replacement_attempt_allowed`:
   - Semaphore reads free (`linuxcnc_instance.semaphore_value`, `semget` + `semctl(GETVAL)`
     through ctypes, Linux only, keys from the NML file at connect, `_buffer_keys`): attempt
-    now, at most once per `CHANNEL_REPLACEMENT_FIRST_INTERVAL` (0.1 s), also right when the
-    stall is found (`_poll_status` calls `_replace_status_channel` after `begin`, the error
-    channel likewise), so a hold already over costs only the read that timed out (tested:
-    `test_a_short_hold_costs_no_new_attempt_delay`).
+    now, also right when the stall is found (`_poll_status` calls `_replace_status_channel`
+    after `begin`, the error channel likewise), so a hold already over costs only the read
+    that timed out (tested: `test_a_short_hold_costs_no_new_attempt_delay`). These attempts
+    have their own spacing, `free_attempt_interval`: from 0.1 s, doubling after each one
+    that still times out, to 600 s. A holder that takes the semaphore again in the instant
+    after each look made a new object every 0.1 s before that spacing grew, and reached the
+    cap within seconds when they counted towards it: they do not count
+    (`test_a_holder_that_takes_it_again_after_every_look_does_not_reach_the_cap`).
   - Semaphore cannot be read: a backoff from 0.1 s doubling to `CHANNEL_REPLACEMENT_MAX_INTERVAL`
     (600 s): 13 attempts in the first 14 minutes, 17 in the first hour, then 6 an hour.
   - Semaphore reads held: the same backoff, and no closer together than
@@ -742,19 +750,32 @@ change anything here without measuring again.
     the two polls.
   - The holder: while the value reads 0, every `SEMAPHORE_HOLDER_CHECK_INTERVAL` (1 s)
     `semctl(GETPID)` gives the process of the last operation, which is the one that took
-    it; `process_has_ended` (`kill(pid, 0)` says ESRCH, or `/proc/<pid>/stat` field 22, the
-    start time recorded when it was first seen, differs: a reused pid; anything that cannot
-    be told is "alive"). LinuxCNC never uses SEM_UNDO (`_sem.c`, `sem_flg = 0`), so a task
-    killed or crashed while holding the status or error semaphore leaves it at 0 until
-    LinuxCNC is restarted: then `_declare_linuxcnc_gone` (health NOT_SERVING, `linuxcnc-gone`,
-    `on_unrecoverable`, `serve()` exits 1; stops still go out through a fresh helper).
-    Measured: gone and NOT_SERVING 0.2 s after the stopped task was killed, exit status 1.
-  - The cap: `MAX_CHANNELS_PER_STALL` (100) channels of one kind without one that could be
-    read (about 15 hours of the backoff) also declare LinuxCNC gone: the safer of "stop
-    trying" (a server SERVING for good with a status it can never read) and "exit" (a
-    supervisor starts a fresh process, which waits disconnected until the status can be
-    read). Before this, a dead holder made one pinned object a minute for good (1438 a day,
-    79 MiB) and an unreadable semaphore 17,076 a day.
+    it; `process_has_ended` (`kill(pid, 0)` says ESRCH, the `/proc/<pid>/stat` start time,
+    field 22, recorded when it was first seen, differs (a reused pid), or field 3 is `Z`, a
+    zombie, which never lets go; anything that cannot be told is "alive"). LinuxCNC never
+    uses SEM_UNDO (`_sem.c`, `sem_flg = 0`), so a task killed or crashed while holding the
+    status or error semaphore leaves it at 0 until LinuxCNC is restarted. **Gone needs two
+    findings**: the same recorded holder found ended on two checks at least
+    `SEMAPHORE_HOLDER_CONFIRM_INTERVAL` (1 s) apart, with the value reading 0 at both (a
+    free value or another pid in between starts over). One finding is not enough: a
+    short-lived reader can hold the semaphore at GETVAL and be exited and reaped by the
+    GETPID/kill (`test_a_holder_that_let_go_before_the_second_look_is_not_gone`). Then
+    `_declare_linuxcnc_gone` (health NOT_SERVING, `linuxcnc-gone`, `on_unrecoverable`,
+    `serve()` exits 1; stops still go out through a fresh helper). GETPID gives 0 for a
+    process outside this PID namespace (a server in a container sharing IPC but not PIDs):
+    `semaphore_holder` returns None, i.e. "cannot check".
+  - The cap: `MAX_CHANNELS_PER_STALL` (100) counts only attempts made under the backoff
+    (`scheduled_attempts`). It declares LinuxCNC gone only where the holder cannot be
+    checked (`holder_checkable` false: no semaphore value, or no holder pid), about 15
+    hours: the safer of "stop trying" and "exit" there. With a holder checked and alive (a
+    task stopped in a debugger) it only ends the backoff attempts; the server never stops on
+    its own and keeps answering `status-unreadable`, trying again when the value reads free
+    (`test_an_alive_holder_never_makes_linuxcnc_gone_through_the_cap`).
+  - Over the process's life nothing bounds the objects pinned for stalls (one per stall at
+    least; one short hold a second would be about 197 MiB an hour), by decision no "gone"
+    trigger for that: `_count_channel_made_for_a_stall` logs a warning every
+    `STALL_CHANNELS_WARNING_STEP` (100) of a kind with the total and the advice to raise
+    `--status-read-timeout`; nothing on the wire.
   - Each object is about 56 KiB (status) or 16 KiB (error), pinned; each attempt made while
     held costs one read timeout under the state lock, and LinuxCNC prints `SHMEM: Can't take
     semaphore` to standard error for it (documented for operators).
@@ -788,8 +809,10 @@ change anything here without measuring again.
   status 4 to 31 ms after `SIGCONT`, so the outage is the hold itself; one channel per hit.
   `--status-read-timeout off`, one 15 s hold: GetStatus 10.0 s and health 9.99 s late, the
   object still replaced (no reconnect). The task killed while stopped holding the status
-  semaphore (it stays at 0 with the dead pid): `linuxcnc-gone` and `NOT_SERVING` 0.2 s after
-  the kill, exit status 1. Healthy 10 minutes with 16 CPU hogs again: 443,784 GetStatus
+  semaphore (it stays at 0 with the dead pid): `linuxcnc-gone` 1.24 s and `NOT_SERVING`
+  1.22 s after the kill (the second, confirming look a second after the first), exit
+  status 1 at 1.39 s; 3 more stopped-then-continued hits recovered 31 to 37 ms after
+  `SIGCONT`, no gone. Healthy 10 minutes with 16 CPU hogs again: 443,784 GetStatus
   calls, no `UNAVAILABLE`, no replacement. The command
   buffer held 12 s (synthetic): the send during it took 10.006 s, `RCS_ERROR` with `not_sent`
   true, the other RPCs at most 16 ms, and the next send 30 ms with `acknowledged` true.

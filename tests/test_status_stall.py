@@ -39,6 +39,8 @@ FAKE_READ_TIMEOUT = 0.02  # seconds
 # Shortened replacement intervals, so a test sees several attempts quickly.
 FAKE_FIRST_INTERVAL = 0.05  # seconds
 FAKE_MAX_INTERVAL = 0.2  # seconds
+# The second look that confirms a holder has exited.
+HOLDER_CONFIRM_INTERVAL = 0.05  # seconds
 FIRST_COMMAND_SERIAL = 500
 
 
@@ -740,6 +742,18 @@ class TestStatusReadTimeoutSetting:
         assert service._nml_file_path is None
         assert nml_file_module.private_nml_file_path() is None
         assert any("stalls the whole server" in record.getMessage() for record in caplog.records)
+
+    @pytest.mark.parametrize("timeout", [0.001, 3601.0, 0.0])
+    def test_a_timeout_outside_the_range_is_refused_before_anything_starts(
+        self, nml_file_module, service_module, mock_linuxcnc_module, model, timeout
+    ):
+        mock_linuxcnc_module.nmlfile = str(STOCK_NML_FILE)
+
+        with pytest.raises(ValueError, match="from 0.01 to 3600 seconds"):
+            service_module.LinuxCNCServiceServicer(status_read_timeout=timeout)
+
+        assert model.stats_created == []
+        assert nml_file_module.private_nml_file_path() is None
 
     def test_two_timeouts_in_one_process_get_their_own_copies(self, nml_file_module):
         linuxcnc_module = SimpleNamespace(nmlfile=str(STOCK_NML_FILE))
@@ -1682,7 +1696,8 @@ class TestAStallThatCannotEnd:
                 patch.object(service_module.linuxcnc_instance, "process_identity", side_effect=identity), \
                 patch.object(service_module.linuxcnc_instance, "process_has_ended",
                              side_effect=lambda recorded: state.ended), \
-                patch.object(service_module, "SEMAPHORE_HOLDER_CHECK_INTERVAL", 0.0):
+                patch.object(service_module, "SEMAPHORE_HOLDER_CHECK_INTERVAL", 0.0), \
+                patch.object(service_module, "SEMAPHORE_HOLDER_CONFIRM_INTERVAL", HOLDER_CONFIRM_INTERVAL):
             yield state
 
     def test_a_holder_that_has_exited_makes_linuxcnc_gone(
@@ -1696,6 +1711,10 @@ class TestAStallThatCannotEnd:
         assert service.linuxcnc_is_gone is False
 
         holder.ended = True
+        get_status_or_abort(service)
+        # One finding is not enough.
+        assert service.linuxcnc_is_gone is False
+        time.sleep(HOLDER_CONFIRM_INTERVAL * 1.5)
         get_status_or_abort(service)
         status, context = get_status_or_abort(service)
 
@@ -1730,8 +1749,91 @@ class TestAStallThatCannotEnd:
 
         with service._lock:
             assert service._replace_error_channel() is None
+        assert service.linuxcnc_is_gone is False
+        time.sleep(HOLDER_CONFIRM_INTERVAL * 1.5)
+        with service._lock:
+            assert service._replace_error_channel() is None
 
         assert service.linuxcnc_is_gone is True
+
+    def test_a_holder_that_let_go_before_the_second_look_is_not_gone(
+        self, make_service, model, readable_semaphores, holder
+    ):
+        """A short-lived reader held it at one look, then let go and exited."""
+        service = make_service()
+        service._buffer_keys = dict(readable_semaphores)
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        holder.ended = True
+        get_status_or_abort(service)
+        time.sleep(HOLDER_CONFIRM_INTERVAL * 1.5)
+        # At the second look the semaphore reads free.
+        model.status_semaphore_held = False
+        status, _ = get_status_or_abort(service)
+
+        assert status is not None
+        assert service.linuxcnc_is_gone is False
+
+    def test_another_holder_at_the_second_look_is_not_gone(
+        self, make_service, model, readable_semaphores, holder
+    ):
+        service = make_service()
+        service._buffer_keys = dict(readable_semaphores)
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        holder.ended = True
+        get_status_or_abort(service)
+        time.sleep(HOLDER_CONFIRM_INTERVAL * 1.5)
+        holder.process_id = 9876  # someone else took it meanwhile
+        get_status_or_abort(service)
+
+        assert service.linuxcnc_is_gone is False
+
+    def test_an_alive_holder_never_makes_linuxcnc_gone_through_the_cap(
+        self, make_service, model, readable_semaphores, holder, service_module
+    ):
+        """A task stopped in a debugger: the server keeps answering status-unreadable."""
+        service = make_service()
+        service._buffer_keys = dict(readable_semaphores)
+        model.status_semaphore_held = True
+        with patch.object(service_module, "MAX_CHANNELS_PER_STALL", 3), \
+                patch.object(service_module, "CHANNEL_REPLACEMENT_MAX_INTERVAL", 0.0), \
+                patch.object(service_module, "CHANNEL_REPLACEMENT_FIRST_INTERVAL", 0.0), \
+                patch.object(service_module, "MIN_ATTEMPT_SPACING_WHILE_SEMAPHORE_HELD", 0.0):
+            started = time.monotonic()
+            while time.monotonic() - started < 0.5:
+                status, context = get_status_or_abort(service)
+
+            assert service.linuxcnc_is_gone is False
+            assert trailing_reason(context) == "status-unreadable"
+            # After the cap no more channels while it reads held ...
+            assert len(model.stats_created) - 1 == 3
+            # ... and the status is read as soon as the semaphore reads free.
+            model.status_semaphore_held = False
+            status, _ = get_status_or_abort(service)
+        assert status is not None
+
+    def test_a_holder_that_takes_it_again_after_every_look_does_not_reach_the_cap(
+        self, make_service, model, service_module
+    ):
+        """The semaphore reads free, yet every new channel's read times out."""
+        unrecoverable = []
+        service = make_service(on_unrecoverable=unrecoverable.append)
+        service._buffer_keys = {"emcStatus": 1002, "emcError": 1003}
+        model.status_semaphore_held = True
+        with patch.object(service_module, "MAX_CHANNELS_PER_STALL", 3), \
+                patch.object(service_module, "CHANNEL_REPLACEMENT_MAX_INTERVAL", 0.4), \
+                patch.object(service_module.linuxcnc_instance, "semaphore_value", return_value=1):
+            started = time.monotonic()
+            while time.monotonic() - started < 2.0:
+                get_status_or_abort(service)
+                time.sleep(0.01)
+
+        assert service.linuxcnc_is_gone is False
+        assert service._status_replacement.scheduled_attempts == 0
+        # Those attempts back off (0.05, 0.1, 0.2, 0.4, 0.4 ... s apart here):
+        # about 8 in 2 s, where every 0.05 s would make about 28.
+        assert len(model.stats_created) - 1 <= 10
 
     def test_the_cap_on_channels_per_stall_makes_linuxcnc_gone(
         self, make_service, model, service_module
@@ -1780,12 +1882,76 @@ class TestProcessIdentity:
         assert linuxcnc_instance.process_start_time(os.getpid(), str(tmp_path / "proc")) == "5555"
         assert linuxcnc_instance.process_has_ended(recorded, str(tmp_path / "proc")) is True
 
+    @staticmethod
+    def fake_proc_stat(tmp_path, process_id, state, start_time="5555"):
+        fake_proc = tmp_path / "proc" / str(process_id)
+        fake_proc.mkdir(parents=True, exist_ok=True)
+        fields = " ".join([state] + ["0"] * 18 + [start_time] + ["0"] * 10)
+        (fake_proc / "stat").write_text(f"{process_id} (milltask) {fields}\n")
+        return str(tmp_path / "proc")
+
+    def test_a_zombie_holder_counts_as_ended(self, tmp_path):
+        """It has exited and will never let go of the semaphore."""
+        from linuxcnc_grpc import linuxcnc_instance
+
+        proc_directory = self.fake_proc_stat(tmp_path, os.getpid(), "Z", "5555")
+        recorded = linuxcnc_instance.ProcessIdentity(os.getpid(), "5555")
+
+        assert linuxcnc_instance.process_is_zombie(os.getpid(), proc_directory) is True
+        assert linuxcnc_instance.process_has_ended(recorded, proc_directory) is True
+
+    def test_a_stopped_holder_does_not_count_as_ended(self, tmp_path):
+        from linuxcnc_grpc import linuxcnc_instance
+
+        proc_directory = self.fake_proc_stat(tmp_path, os.getpid(), "T", "5555")
+        recorded = linuxcnc_instance.ProcessIdentity(os.getpid(), "5555")
+
+        assert linuxcnc_instance.process_is_zombie(os.getpid(), proc_directory) is False
+        assert linuxcnc_instance.process_has_ended(recorded, proc_directory) is False
+
+    def test_a_holder_outside_this_pid_namespace_cannot_be_checked(self, service_module):
+        """GETPID gives 0 for a process this namespace cannot see: "cannot tell", not gone."""
+        with patch.object(service_module.linuxcnc_instance, "_semctl", return_value=0):
+            assert service_module.linuxcnc_instance.semaphore_holder(1002) is None
+
     def test_without_a_start_time_an_existing_process_counts_as_alive(self, tmp_path):
         from linuxcnc_grpc import linuxcnc_instance
 
         recorded = linuxcnc_instance.ProcessIdentity(os.getpid(), None)
 
         assert linuxcnc_instance.process_has_ended(recorded, str(tmp_path / "no-proc")) is False
+
+
+class TestStallChannelsOverTheProcessLife:
+    def test_a_warning_every_step_with_the_total(self, make_service, service_module, caplog):
+        service = make_service()
+        with patch.object(service_module, "STALL_CHANNELS_WARNING_STEP", 3), \
+                caplog.at_level(logging.WARNING):
+            with service._lock:
+                for _ in range(7):
+                    service._count_channel_made_for_a_stall("status")
+                service._count_channel_made_for_a_stall("error")
+
+        warnings = [
+            record.getMessage() for record in caplog.records
+            if "channels have been made since the server started" in record.getMessage()
+        ]
+        assert len(warnings) == 2
+        assert warnings[0].startswith("3 status channels")
+        assert warnings[1].startswith("6 status channels")
+        assert "raise --status-read-timeout" in warnings[1]
+        assert service._stall_channels_made == {"status": 7, "error": 1}
+
+    def test_every_channel_made_for_a_stall_is_counted(self, make_service, model):
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        time.sleep(FAKE_FIRST_INTERVAL * 1.5)
+        get_status_or_abort(service)
+        model.status_semaphore_held = False
+        wait_until(lambda: get_status_or_abort(service)[0] is not None)
+
+        assert service._stall_channels_made["status"] == len(model.stats_created) - 1 >= 2
 
 
 class TestHomeAllDuringAStall:

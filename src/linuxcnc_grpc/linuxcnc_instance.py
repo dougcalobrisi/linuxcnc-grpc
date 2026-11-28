@@ -335,17 +335,28 @@ class ProcessIdentity(NamedTuple):
     start_time: str | None  # field 22 of /proc/<pid>/stat, in clock ticks
 
 
-def process_start_time(process_id: int, proc_directory: str = "/proc") -> str | None:
-    """Field 22 of /proc/<pid>/stat (the start time), or None if it cannot be read."""
+def _process_stat_fields(process_id: int, proc_directory: str) -> list[str] | None:
+    """The fields of /proc/<pid>/stat after the command name (field 3 on), or None."""
     try:
         with open(os.path.join(proc_directory, str(process_id), "stat")) as stat_file:
             stat_line = stat_file.read()
     except OSError:
         return None
     # The command name (field 2) is in parentheses and may contain spaces.
-    fields_after_name = stat_line[stat_line.rfind(")") + 2:].split()
+    return stat_line[stat_line.rfind(")") + 2:].split()
+
+
+def process_start_time(process_id: int, proc_directory: str = "/proc") -> str | None:
+    """Field 22 of /proc/<pid>/stat (the start time), or None if it cannot be read."""
+    fields_after_name = _process_stat_fields(process_id, proc_directory)
     # Field 3 is the first after the name, so field 22 is index 19.
-    return fields_after_name[19] if len(fields_after_name) > 19 else None
+    return fields_after_name[19] if fields_after_name and len(fields_after_name) > 19 else None
+
+
+def process_is_zombie(process_id: int, proc_directory: str = "/proc") -> bool:
+    """Whether field 3 of /proc/<pid>/stat (the state) is Z; False if it cannot be read."""
+    fields_after_name = _process_stat_fields(process_id, proc_directory)
+    return bool(fields_after_name) and fields_after_name[0] == "Z"
 
 
 def process_identity(process_id: int, proc_directory: str = "/proc") -> ProcessIdentity:
@@ -355,8 +366,9 @@ def process_identity(process_id: int, proc_directory: str = "/proc") -> ProcessI
 def process_has_ended(identity: ProcessIdentity, proc_directory: str = "/proc") -> bool:
     """
     Whether the process is certainly gone: kill(pid, 0) says no such
-    process, or a process with that id now has another start time (the id
-    was reused). Anything that cannot be told counts as "still there".
+    process, a process with that id now has another start time (the id was
+    reused), or it is a zombie (it has exited and will never let go of a
+    semaphore). Anything that cannot be told counts as "still there".
     """
     try:
         os.kill(identity.process_id, 0)
@@ -364,6 +376,8 @@ def process_has_ended(identity: ProcessIdentity, proc_directory: str = "/proc") 
         return True
     except OSError:
         return False  # it exists (no permission to signal it), or cannot tell
+    if process_is_zombie(identity.process_id, proc_directory):
+        return True
     if identity.start_time is None:
         return False
     current_start_time = process_start_time(identity.process_id, proc_directory)

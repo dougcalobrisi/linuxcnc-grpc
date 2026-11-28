@@ -14,7 +14,6 @@ Example:
 
 import argparse
 import logging
-import math
 import signal
 import time
 import sys
@@ -29,7 +28,12 @@ from .health_service import HealthServicer, health_watcher_limit
 from .linuxcnc_service import MAX_UPLOAD_SIZE, LinuxCNCServiceServicer
 from .error_broker import ERROR_CHANNEL_AUTO, ERROR_CHANNEL_MODES
 from .hal_service import HalServiceServicer
-from .nml_file import DEFAULT_STATUS_READ_TIMEOUT
+from .nml_file import (
+    DEFAULT_STATUS_READ_TIMEOUT,
+    MAX_STATUS_READ_TIMEOUT,
+    MIN_STATUS_READ_TIMEOUT,
+    checked_status_read_timeout,
+)
 
 # The --status-read-timeout value that leaves LinuxCNC's own NML file alone.
 STATUS_READ_TIMEOUT_OFF = "off"
@@ -136,6 +140,8 @@ def create_server(
     server keeps its port until the process exits or the object is
     collected.
     """
+    # Refused before anything is built (see nml_file for the range).
+    status_read_timeout = checked_status_read_timeout(status_read_timeout)
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=max_workers),
         interceptors=[_RequestLoggingInterceptor()],
@@ -312,6 +318,8 @@ def serve(
             process can no longer connect to LinuxCNC, or the LinuxCNC it
             was attached to is gone, and it has to be restarted.
     """
+    # Refused before anything is built (see nml_file for the range).
+    status_read_timeout = checked_status_read_timeout(status_read_timeout)
     # Handle shutdown signals gracefully. The handler only records the
     # request: it runs in the main thread between two instructions of whatever
     # that thread was doing, so anything that takes a lock there (stopping the
@@ -426,16 +434,17 @@ def serve(
 
 
 def parse_status_read_timeout(value: str) -> float | None:
-    """--status-read-timeout: a positive number of seconds, or "off" (None)."""
+    """--status-read-timeout: seconds from 0.01 to 3600, or "off" (None)."""
     if value.strip().lower() == STATUS_READ_TIMEOUT_OFF:
         return None
     try:
         seconds = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError(f"not a number of seconds or 'off': {value!r}") from None
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise argparse.ArgumentTypeError(f"must be a positive number of seconds, got {value!r}")
-    return seconds
+    try:
+        return checked_status_read_timeout(seconds)
+    except ValueError as range_error:
+        raise argparse.ArgumentTypeError(str(range_error)) from None
 
 
 def main():
@@ -501,7 +510,8 @@ def main():
         metavar="SECONDS|off",
         help=(
             "How long a read of LinuxCNC's status or error buffer waits for the "
-            f"buffer's lock (default {DEFAULT_STATUS_READ_TIMEOUT:g}; set in a private copy "
+            f"buffer's lock, {MIN_STATUS_READ_TIMEOUT:g} to {MAX_STATUS_READ_TIMEOUT:g} s "
+            f"(default {DEFAULT_STATUS_READ_TIMEOUT:g}; set in a private copy "
             "of LinuxCNC's NML file). Raise it if 'status-unreadable' appears while "
             "LinuxCNC's task is running: the default was chosen against a 36 ms maximum "
             "measured on a simulator. 'off' uses LinuxCNC's own NML file unchanged, as "

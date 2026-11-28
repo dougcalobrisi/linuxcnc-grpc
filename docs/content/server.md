@@ -533,8 +533,19 @@ less and less often, down to once every 10 minutes, in case the lock's state
 was misread. Where the state cannot be read (not Linux, no permission), it
 tries after 0.1 s and then at doubling intervals up to 10 minutes: 13 tries
 in the first 14 minutes, 17 in the first hour, then 6 an hour, and a
-readable status can be noticed that much later. Each try made while the
-lock is still held keeps about 56 KiB until the server exits, and each one
+readable status can be noticed that much later. If the lock reads free but a
+read still gives up (another process took it again at once), those tries back
+off the same way.
+
+**What a stop costs.** Every stop that the server notices makes at least one
+new status object (an error-channel stop, one error-channel object), and each
+try made while the lock is still held makes one more. They are kept until the
+server exits: about 56 KiB per status object and 16 KiB per error-channel
+object. Nothing limits the total over the life of the server, so a machine
+whose task often holds the lock longer than the wait (one short hold a second
+would add about 197 MiB an hour) needs a longer `--status-read-timeout`. The
+server logs a warning each time another 100 objects of a kind have been made,
+with the total and that advice. Each try made while the lock is held also
 makes LinuxCNC's library print `SHMEM: Can't take semaphore` and the buffer
 name to the server's standard error (as does the read that noticed the stop);
 those lines are expected.
@@ -543,16 +554,25 @@ those lines are expected.
 the process holding one ends. If the task is killed or crashes while it holds
 the status lock, the lock stays taken until LinuxCNC is restarted, and the
 status can never be read again. The server checks, while the lock is held,
-whether the process that took it still exists. If it has exited, the server
-treats LinuxCNC as gone (see
+whether the process that took it still exists (a zombie counts as exited). If
+the same process is found exited on two checks at least a second apart, with
+the lock held both times, the server treats LinuxCNC as gone (see
 [When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone)):
 measured, `GetStatus` answered `linuxcnc-gone` and health turned
-`NOT_SERVING` 0.2 s after the stopped task was killed, and the server exited
-with status 1. Where the holder cannot be checked, a stop that has made 100
-new status objects without one that could be read (about 15 hours) is taken
-the same way, so the server never keeps trying for good. A supervisor then
+`NOT_SERVING` 1.2 s after the stopped task was killed, and the server
+exited with status 1. A process the server cannot see (one in another PID
+namespace, for a server in a container that shares LinuxCNC's IPC but not its
+processes) cannot be checked and counts as alive.
+
+Only where the holder cannot be checked at all (the lock's state or its
+holder cannot be read) is a stop that has made 100 new status objects under
+the schedule above without one that could be read (about 15 hours) taken as
+LinuxCNC gone, so the server never keeps trying for good. A supervisor then
 starts a fresh process, which waits disconnected until LinuxCNC's status can
-be read.
+be read. With a holder that is checked and alive (a task stopped in a
+debugger) the server never stops on its own: after those 100 tries it stops
+making objects and keeps answering `status-unreadable`, and reads the status
+again as soon as the lock is free.
 
 The error channel is handled the same way, and a read of it that gives up
 (which LinuxCNC's Python module returns as a message "unrecognized error -1")
@@ -600,7 +620,9 @@ old data and the next one raises `linuxcnc.error` ("emcStatusBuffer invalid
 err=5"), after which a new `linuxcnc.stat()` is needed.
 
 **Changing the wait.** `--status-read-timeout SECONDS` (`create_server(
-status_read_timeout=...)`, `serve(...)`) sets it; the default is 0.1. The
+status_read_timeout=...)`, `serve(...)`) sets it, from 0.01 to 3600 seconds
+(LinuxCNC splits the value into whole seconds and a fraction, so values
+outside that are refused); the default is 0.1. The
 default was chosen against the 36 ms measured on a simulator: if
 `status-unreadable` appears in a client or "could not be read within" in the
 log while LinuxCNC's task is running normally, raise it. `--status-read-timeout

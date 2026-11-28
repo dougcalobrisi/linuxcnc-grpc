@@ -45,6 +45,12 @@ logger = logging.getLogger(__name__)
 # after 0.10 s (measured).
 DEFAULT_STATUS_READ_TIMEOUT = 0.1  # seconds
 STATUS_READ_TIMEOUT = DEFAULT_STATUS_READ_TIMEOUT
+# The values accepted. LinuxCNC splits the timeout into whole seconds (a C
+# long) and a fraction for semtimedop (_sem.c), so a very large value
+# overflows and a tiny one becomes no wait at all; outside this range the
+# setting is refused.
+MIN_STATUS_READ_TIMEOUT = 0.01  # seconds
+MAX_STATUS_READ_TIMEOUT = 3600.0  # seconds
 # The process name the linuxcnc module opens its channels as (emcmodule.cc).
 LINUXCNC_MODULE_PROCESS_NAME = "xemc"
 # The name LinuxCNC's reader falls back to when a process has no line for a
@@ -75,6 +81,26 @@ PRIVATE_DIRECTORY_PREFIX = "linuxcnc-grpc-nml-"
 # The variable LinuxCNC's launcher exports to every program it starts with
 # the INI file it runs (scripts/linuxcnc: export INI_FILE_NAME="$INIFILE").
 INI_FILE_ENVIRONMENT_VARIABLE = "INI_FILE_NAME"
+
+
+def checked_status_read_timeout(timeout):
+    """
+    The timeout if it is None ("off": LinuxCNC's own NML file) or a number of
+    seconds from MIN_STATUS_READ_TIMEOUT to MAX_STATUS_READ_TIMEOUT; raises
+    ValueError otherwise.
+    """
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError(f"the status read timeout must be a number of seconds, got {timeout!r}")
+    if not math.isfinite(timeout) or not (
+        MIN_STATUS_READ_TIMEOUT <= timeout <= MAX_STATUS_READ_TIMEOUT
+    ):
+        raise ValueError(
+            f"the status read timeout must be from {MIN_STATUS_READ_TIMEOUT:g} to "
+            f"{MAX_STATUS_READ_TIMEOUT:g} seconds, got {timeout!r}"
+        )
+    return float(timeout)
 
 
 class ConfigLine(NamedTuple):
@@ -336,8 +362,9 @@ def use_private_nml_file(
     its timeouts are used.
     """
     global _private_file, _fallback_warning_logged, _linuxcnc_module
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError(f"the status read timeout must be a positive number, got {timeout}")
+    timeout = checked_status_read_timeout(timeout)
+    if timeout is None:
+        raise ValueError("no copy is made without a status read timeout")
     with _private_file_lock:
         configured_path = getattr(linuxcnc_module, "nmlfile", None)
         existing_private_file = (
