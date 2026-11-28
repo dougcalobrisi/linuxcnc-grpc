@@ -634,7 +634,12 @@ needs the `websocket` extra.
   `TimeoutError`, `websockets.exceptions.InvalidURI`, and
   `websockets.exceptions.InvalidStatus` for a refused handshake (403 for an
   origin the server does not allow, 400 for a missing subprotocol, 503 when
-  the bridge has as many connections as it takes).
+  the bridge has as many connections as it takes). If the client cannot
+  start its own threads once the connection is open (or is interrupted
+  while it does), the constructor closes the connection and ends the
+  threads it started before it raises. A thread whose start was
+  interrupted is waited for up to one second; one that only begins to run
+  after that returns at once without doing anything.
 - The client is a context manager: leaving the `with` block calls
   `close()`, which returns within about 5 seconds whatever the server does.
   After `close()`, or after the connection is lost, running and new calls
@@ -656,7 +661,10 @@ needs the `websocket` extra.
   milliseconds, and the server enforces it. A timeout longer than a frame
   can carry (2^32 - 1 ms, about 49.7 days) is sent as that. If no answer has
   arrived one second after the timeout, the client ends the call itself with
-  `DEADLINE_EXCEEDED` and sends a `cancel`.
+  `DEADLINE_EXCEEDED` and sends a `cancel`. The caller gets the error at
+  that moment; the `cancel` goes out from a thread of its own, so a server
+  that holds the connection's closing handshake open does not hold up the
+  caller.
 - The timeout also bounds the wait to send the request. While the server is
   behind with reading, requests wait in the client before they are sent:
   first until the connection has room for them (up to 1 MiB waiting to be
@@ -679,7 +687,8 @@ needs the `websocket` extra.
   `cancel()` asks the server to cancel the call, after which the iteration
   raises `WebSocketRpcError` with `CANCELLED`. As a context manager it
   cancels the call on exit, and a stream that is dropped before it ended is
-  cancelled too.
+  cancelled too. The responses a dropped stream kept unread are let go at
+  once, without waiting for the server's `end`.
 - `wait_for_headers(timeout=None)` returns `True` once the `headers` frame
   has arrived, and `False` if `timeout` seconds pass first or the stream
   ended normally without headers. If the stream failed before any headers it
@@ -691,6 +700,10 @@ needs the `websocket` extra.
   (`max_buffered_stream_messages` for the client, `max_buffered_messages` for
   one call). When one more arrives, the call is cancelled and the iteration
   raises `RESOURCE_EXHAUSTED` after the responses it kept.
+- A unary call that ends OK with no response message, or with more than
+  one, fails with `INTERNAL` ("A unary call ended with N response messages
+  instead of one"), as in the browser client. The bridge never sends more
+  than one; this guards against a faulty server.
 - A call that ends with a status other than OK raises `WebSocketRpcError`,
   with the attributes `code` (a `grpc.StatusCode`) and `details`. It is not a
   `grpc.RpcError`, so code that catches `grpc.RpcError` does not catch it,

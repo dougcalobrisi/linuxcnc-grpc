@@ -17,6 +17,7 @@ needs the optional `websockets` package (`pip install linuxcnc-grpc[websocket]`)
 """
 
 import collections
+import contextlib
 import inspect
 import ipaddress
 import itertools
@@ -69,6 +70,12 @@ CLOSE_HANDSHAKE_TIMEOUT_SECONDS = 2.0
 # How long close() waits for that handshake to return before it shuts the
 # socket down instead.
 CLOSE_TIMEOUT_SECONDS = 5.0
+
+# When the constructor fails while starting the client's threads, how long
+# it waits for a thread whose start was interrupted to show that it runs.
+# One that was launched shows it at once; one that was not never does. A
+# thread that shows up later still does nothing (see `_run_worker`).
+WORKER_LAUNCH_WAIT_SECONDS = 1.0
 
 _STATUS_CODE_BY_NUMBER = {status_code.value[0]: status_code for status_code in grpc.StatusCode}
 
@@ -211,9 +218,14 @@ class _PendingCall:
     under the client's `_lock`.
     """
 
-    def __init__(self, call_id: int, max_buffered_messages: int):
+    def __init__(self, call_id: int, max_buffered_messages: int, is_unary: bool = False):
         self.call_id = call_id
         self._max_buffered_messages = max_buffered_messages
+        # A unary call keeps its first response message and counts every
+        # one (`response_message_count`), so that the caller can tell one
+        # from several however fast they arrive. It never overflows.
+        self._is_unary = is_unary
+        self.response_message_count = 0
         self._state = threading.Condition()
         self._buffered_messages = collections.deque()
         self._headers_received = False
@@ -225,6 +237,12 @@ class _PendingCall:
         # discarded. A plain attribute, so a finalizer can set it from any
         # thread without taking a lock.
         self.abandoned = False
+        # True once nobody will read the call's messages at all: its stream
+        # was dropped, or its caller was interrupted. Unlike `abandoned`
+        # (also set when a stream overflows, whose caller still reads the
+        # messages kept), the kept messages are then let go. A plain
+        # attribute, set without a lock for the same reason.
+        self.reader_gone = False
         # True once the sender thread has begun to hand the `start` frame to
         # the connection. From then on the server may have the call, so its
         # id stays taken until the call's `end` or the end of the connection.
@@ -292,6 +310,15 @@ class _PendingCall:
         with self._state:
             if self.abandoned or self._final_status is not None:
                 return True
+            if self._is_unary:
+                self.response_message_count += 1
+                if self.response_message_count == 1:
+                    self._buffered_messages.append(payload)
+                    if self.reader_gone:
+                        # As for a stream, below.
+                        self._buffered_messages.clear()
+                    self._state.notify_all()
+                return True
             if len(self._buffered_messages) >= self._max_buffered_messages:
                 self.abandoned = True
                 self._final_status = (
@@ -302,8 +329,23 @@ class _PendingCall:
                 self._state.notify_all()
                 return False
             self._buffered_messages.append(payload)
+            if self.reader_gone:
+                # `let_go_of_unread_messages` ran between the check above
+                # and the append; it takes no lock (see there).
+                self._buffered_messages.clear()
             self._state.notify_all()
             return True
+
+    def let_go_of_unread_messages(self) -> None:
+        """
+        Nobody will read the call's messages: drop those kept and keep no
+        more. Takes no lock, so a finalizer can call it from any thread. A
+        message being added at the same moment is dropped by
+        `deliver_message`, which looks at `reader_gone` after adding it.
+        """
+        self.reader_gone = True
+        self.abandoned = True
+        self._buffered_messages.clear()
 
     def finish(self, status_code: grpc.StatusCode, status_message: str) -> None:
         """Set the final status, unless the call already has one."""
@@ -374,10 +416,115 @@ def _cancel_dropped_stream(pending_call: _PendingCall, calls_to_cancel) -> None:
 
     Runs in whatever thread dropped the last reference, possibly in the
     middle of something else, so it takes no lock and sends nothing itself.
+    The messages nobody read are let go at once, also those of a stream
+    that had already ended (one that overflowed, say), so they are not kept
+    until the server's `end` arrives.
     """
-    if not pending_call.is_over:
-        pending_call.abandoned = True
+    call_was_running = not pending_call.is_over
+    pending_call.let_go_of_unread_messages()
+    if call_was_running:
         calls_to_cancel.put(pending_call)
+
+
+def _client_connection_recorded_in(built_connections: list):
+    """
+    A `ClientConnection` class whose instances add themselves to
+    `built_connections` before they start their receiving thread, and mark
+    when that thread begins to run (`recv_events_has_begun`), so that a
+    failed constructor finds and ends a connection however far it got.
+    """
+
+    class ClientConnectionRecordedFromItsStart(ClientConnection):
+        def __init__(self, *connection_arguments, **connection_options):
+            self.recv_events_has_begun = threading.Event()
+            built_connections.append(self)
+            super().__init__(*connection_arguments, **connection_options)
+
+        def recv_events(self) -> None:
+            self.recv_events_has_begun.set()
+            super().recv_events()
+
+    return ClientConnectionRecordedFromItsStart
+
+
+def _close_connection_being_built(built_connection) -> None:
+    """
+    Close a connection recorded by `_client_connection_recorded_in` and end
+    its receiving thread, however far its construction got. Its socket is
+    a `QueuedWriteSocket`, which the factory closes itself (ending its
+    writer) when the construction raises.
+    """
+    if hasattr(built_connection, "recv_events_thread"):
+        built_connection.close_socket()
+        receiving_thread_runs = built_connection.recv_events_has_begun.wait(
+            WORKER_LAUNCH_WAIT_SECONDS
+        )
+        if receiving_thread_runs:
+            built_connection.recv_events_thread.join()
+        else:
+            # Never launched, or not yet running: its end-of-thread clean-up
+            # will not close this.
+            with contextlib.suppress(OSError, AttributeError):
+                built_connection.shutdown_watcher.close()
+        return
+    for part_name in ("shutdown_watcher", "shutdown_notifier", "socket"):
+        connection_part = getattr(built_connection, part_name, None)
+        if connection_part is not None:
+            with contextlib.suppress(OSError):
+                connection_part.close()
+
+
+class _CancelQueue:
+    """
+    The canceller thread's queue. `put` takes no lock, so a finalizer can
+    use it from any thread. Once the canceller has ended (`stop`), nothing
+    stays in the queue: a call put after that is dropped again at once, so
+    the queue does not keep it (and its messages) alive.
+
+    `stop` sets the flag and then empties the queue; `put` puts and then
+    looks at the flag. Whatever the order, one of them removes the item.
+    """
+
+    def __init__(self):
+        self._queue = queue.SimpleQueue()
+        self._stopped = False
+
+    def put(self, queued_item) -> None:
+        self._queue.put(queued_item)
+        if self._stopped:
+            self._drop_everything_queued()
+
+    def get(self):
+        return self._queue.get()
+
+    def stop(self) -> None:
+        """Called once nothing takes items from the queue any more."""
+        self._stopped = True
+        self._drop_everything_queued()
+
+    def _drop_everything_queued(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                return
+
+
+class _WorkerStart:
+    """
+    One client thread and how far the constructor got with starting it,
+    for the constructor's rollback. `has_begun_to_run` is set by the thread
+    itself, first thing.
+    """
+
+    NOT_LAUNCHED = "not launched"
+    MAY_HAVE_BEEN_LAUNCHED = "may have been launched"
+    LAUNCHED = "launched"
+
+    def __init__(self, thread: threading.Thread, has_begun_to_run: threading.Event):
+        self.thread = thread
+        self.has_begun_to_run = has_begun_to_run
+        self.state = self.NOT_LAUNCHED
 
 
 class WebSocketStream:
@@ -517,22 +664,18 @@ class WebSocketClient:
         if max_buffered_stream_messages is None:
             max_buffered_stream_messages = DEFAULT_MAX_BUFFERED_STREAM_MESSAGES
         self._max_buffered_stream_messages = max_buffered_stream_messages
-        build_queued_connection = connection_with_queued_writes(
-            ClientConnection,
+        # Every connection `websockets` begins to build, recorded by the
+        # connection itself before it starts its receiving thread, so that a
+        # failed constructor can close it whenever the failure comes. Its
+        # writer and receiving threads run from then on, before the opening
+        # handshake.
+        built_connections = []
+        build_connection = connection_with_queued_writes(
+            _client_connection_recorded_in(built_connections),
             WRITE_STALL_TIMEOUT_SECONDS,
             thread_name="websocket-client-writer",
             max_pending_bytes=SEND_BUFFER_BYTES + max_message_bytes + UNWAITED_WRITE_BUFFER_BYTES,
         )
-        # The connection, once `websockets` has built it: its writer and
-        # receiving threads run from then on, before the opening handshake.
-        built_connections = []
-
-        def build_connection(*connection_arguments, **connection_options):
-            built_connection = build_queued_connection(
-                *connection_arguments, **connection_options
-            )
-            built_connections.append(built_connection)
-            return built_connection
 
         connect_options = dict(
             origin=origin,
@@ -554,30 +697,42 @@ class WebSocketClient:
             if proxy is True and _is_loopback_url(url):
                 proxy = None
             connect_options["proxy"] = proxy
+        # Made before the connection, so that a construction that fails at
+        # any point after it can tell the client's threads to end.
+        # (pending call, send deadline) for the sender thread, which waits
+        # for room and sends the `start` frames in order. Callers wait for
+        # their own start only as long as its timeout allows.
+        self._starts_to_send = queue.SimpleQueue()
+        # Calls to cancel from a thread of its own: streams that were dropped
+        # (their finalizer may run anywhere), streams that overflowed
+        # (noticed by the reader thread, which must not wait), calls whose
+        # caller was interrupted and calls given up at their local deadline.
+        # The call objects, not their ids: an id may belong to a newer call
+        # by the time the cancel goes out.
+        self._calls_to_cancel = _CancelQueue()
+        # Set when the constructor fails; a client thread that only starts
+        # running afterwards then does nothing.
+        self._construction_failed = False
+        # One `_WorkerStart` for each client thread whose start was begun.
+        self._worker_starts = []
         try:
             self._websocket = connect_websocket(url, **connect_options)
+            self._writer = self._websocket.socket
+            if not isinstance(self._writer, QueuedWriteSocket):
+                self._websocket.close()
+                raise RuntimeError(
+                    "This version of the websockets package did not build the connection "
+                    "on the client's socket; it cannot be used"
+                )
+            self._writer.on_stall = self._note_write_stall
+            self._set_up_and_start_threads()
         except BaseException:
-            # `websockets` closes the connection after an Exception in the
-            # opening handshake, not after an interrupt such as
-            # KeyboardInterrupt. Done here as `websockets` does it:
-            # `close_socket()` wakes the receiving thread (with `websockets`
-            # 17 it waits on the descriptor and on a socket pair, and only
-            # the pair wakes it once the descriptor is closed) and closes the
-            # socket, which ends its writer thread. Doing it twice does no
-            # harm.
-            for built_connection in built_connections:
-                built_connection.close_socket()
-                built_connection.recv_events_thread.join()
+            # Nothing the caller could close has been returned.
+            self._roll_back_construction(built_connections)
             raise
-        self._writer = self._websocket.socket
-        if not isinstance(self._writer, QueuedWriteSocket):
-            self._websocket.close()
-            raise RuntimeError(
-                "This version of the websockets package did not build the connection "
-                "on the client's socket; it cannot be used"
-            )
-        self._writer.on_stall = self._note_write_stall
 
+    def _set_up_and_start_threads(self) -> None:
+        """The rest of the constructor, once the connection is open."""
         self._lock = threading.Lock()
         self._pending_calls_by_id: dict[int, _PendingCall] = {}
         # Ids of calls whose `cancel` frame is being handed to the connection,
@@ -588,28 +743,78 @@ class WebSocketClient:
         self._connection_closed = False
         # Why calls fail once the connection has closed.
         self._closed_details = _CONNECTION_CLOSED
-        # (pending call, send deadline) for the sender thread, which waits
-        # for room and sends the `start` frames in order. Callers wait for
-        # their own start only as long as its timeout allows.
-        self._starts_to_send = queue.SimpleQueue()
-        # Calls to cancel from a thread of its own: streams that were dropped
-        # (their finalizer may run anywhere), streams that overflowed
-        # (noticed by the reader thread, which must not wait) and calls whose
-        # caller was interrupted. The call objects, not their ids: an id may
-        # belong to a newer call by the time the cancel goes out.
-        self._calls_to_cancel = queue.SimpleQueue()
-        self._reader_thread = threading.Thread(
-            target=self._read_frames, name="websocket-client-reader", daemon=True
+        self._reader_thread = self._new_worker(self._read_frames, "websocket-client-reader")
+        self._canceller_thread = self._new_worker(
+            self._send_queued_cancels, "websocket-client-canceller"
         )
-        self._canceller_thread = threading.Thread(
-            target=self._send_queued_cancels, name="websocket-client-canceller", daemon=True
+        self._sender_thread = self._new_worker(self._send_queued_starts, "websocket-client-sender")
+        for worker_start in self._worker_starts:
+            # From here until `start()` has returned, the thread may or may
+            # not have been launched.
+            worker_start.state = _WorkerStart.MAY_HAVE_BEEN_LAUNCHED
+            try:
+                worker_start.thread.start()
+            except Exception:
+                # `Thread.start` raises an Exception only before it has
+                # launched the thread.
+                worker_start.state = _WorkerStart.NOT_LAUNCHED
+                raise
+            worker_start.state = _WorkerStart.LAUNCHED
+
+    def _new_worker(self, worker_target, thread_name: str) -> threading.Thread:
+        """A client thread, not started yet, recorded for `_roll_back_construction`."""
+        has_begun_to_run = threading.Event()
+        worker_thread = threading.Thread(
+            target=self._run_worker,
+            args=(worker_target, has_begun_to_run),
+            name=thread_name,
+            daemon=True,
         )
-        self._sender_thread = threading.Thread(
-            target=self._send_queued_starts, name="websocket-client-sender", daemon=True
-        )
-        self._reader_thread.start()
-        self._canceller_thread.start()
-        self._sender_thread.start()
+        self._worker_starts.append(_WorkerStart(worker_thread, has_begun_to_run))
+        return worker_thread
+
+    def _run_worker(self, worker_target, has_begun_to_run: threading.Event) -> None:
+        """Body of every client thread."""
+        has_begun_to_run.set()
+        if self._construction_failed:
+            return  # launched after the constructor gave up on it
+        worker_target()
+
+    def _roll_back_construction(self, built_connections: list) -> None:
+        """
+        The constructor is leaving with an exception (an error, or an
+        interrupt such as KeyboardInterrupt) after the connection was built:
+        close it and end every client thread that may have been launched.
+        """
+        self._construction_failed = True
+        # Tells the sender and the canceller to end.
+        self._starts_to_send.put(None)
+        self._calls_to_cancel.put(None)
+        # `websockets` closes the connection after an Exception in the
+        # opening handshake, not after an interrupt, and not at all once the
+        # handshake is done. Done here as `websockets` does it:
+        # `close_socket()` wakes the receiving thread (with `websockets` 17
+        # it waits on the descriptor and on a socket pair, and only the pair
+        # wakes it once the descriptor is closed) and closes the socket,
+        # which ends its writer thread and makes the reader thread's
+        # `recv()` raise. Doing it twice does no harm.
+        for built_connection in built_connections:
+            _close_connection_being_built(built_connection)
+        for worker_start in self._worker_starts:
+            if worker_start.state is _WorkerStart.NOT_LAUNCHED:
+                continue
+            if worker_start.state is _WorkerStart.MAY_HAVE_BEEN_LAUNCHED:
+                # Interrupted inside `Thread.start`, before or after the
+                # thread was launched: nothing tells which. `join()` raises
+                # for one that has not shown yet that it runs. A thread that
+                # was launched but has not run by the end of this wait is
+                # left behind: it returns as soon as it runs (see
+                # `_run_worker`), having touched nothing.
+                if not worker_start.has_begun_to_run.wait(WORKER_LAUNCH_WAIT_SECONDS):
+                    continue
+            worker_start.thread.join()
+        # No canceller takes calls any more (one that never ran included).
+        self._calls_to_cancel.stop()
 
     def __enter__(self):
         return self
@@ -681,7 +886,9 @@ class WebSocketClient:
         """
         sent_calls = []
         try:
-            pending_call = self._start_call(method, request, timeout, 1, sent_calls)
+            pending_call = self._start_call(
+                method, request, timeout, 1, sent_calls, is_unary=True
+            )
             response_bytes = None
             while True:
                 received_frame = pending_call.next_frame(pending_call.wait_deadline)
@@ -695,9 +902,14 @@ class WebSocketClient:
                 status_code, status_message = payload
                 if status_code is not grpc.StatusCode.OK:
                     raise WebSocketRpcError(status_code, status_message)
-                if response_bytes is None:
+                # Counted as they arrived, not as they were read: a second
+                # message is an error whether or not the first was read.
+                response_message_count = pending_call.response_message_count
+                if response_message_count != 1 or response_bytes is None:
                     raise WebSocketRpcError(
-                        grpc.StatusCode.INTERNAL, "The call ended OK without a response"
+                        grpc.StatusCode.INTERNAL,
+                        f"A unary call ended with {response_message_count} response "
+                        f"messages instead of one",
                     )
                 return response_type.FromString(response_bytes)
         except BaseException:
@@ -744,7 +956,7 @@ class WebSocketClient:
             raise
 
     def _start_call(self, method: str, request, timeout, max_buffered_messages: int,
-                    sent_calls: list):
+                    sent_calls: list, is_unary: bool = False):
         """
         Register the call, have the sender thread send its `start` frame and
         wait until it has. Returns the pending call.
@@ -776,7 +988,7 @@ class WebSocketClient:
                 if self._connection_closed:
                     raise WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, self._closed_details)
                 call_id = self._unused_call_id()
-                pending_call = _PendingCall(call_id, max_buffered_messages)
+                pending_call = _PendingCall(call_id, max_buffered_messages, is_unary)
                 pending_call.send_deadline = send_deadline
                 pending_call.local_deadline = local_deadline
                 self._pending_calls_by_id[call_id] = pending_call
@@ -877,7 +1089,9 @@ class WebSocketClient:
             if start_outcome is None:
                 pending_call.cancel_after_start = True
         if start_outcome is None or start_outcome is _START_SENT:
-            pending_call.abandoned = True
+            # No stream object exists that could let go of the messages the
+            # reader may have kept for the call already.
+            pending_call.let_go_of_unread_messages()
             pending_call.finish(
                 grpc.StatusCode.CANCELLED, "The call was interrupted while it was being sent"
             )
@@ -891,55 +1105,64 @@ class WebSocketClient:
         Sender thread: send each queued `start`, in order, each once there is
         room for it, unless its caller has withdrawn it or its timeout has
         passed by then.
+
+        Each `start` is dealt with in a function of its own, so that this
+        thread, idle, keeps no reference to the last call or its encoded
+        frame while it waits for the next.
         """
-        while True:
-            queued_start = self._starts_to_send.get()
-            if queued_start is None:
-                return
-            pending_call, send_deadline = queued_start
+        while self._send_next_queued_start():
+            pass
+
+    def _send_next_queued_start(self) -> bool:
+        """Sender thread: wait for a `start` and send it. False once told to end."""
+        queued_start = self._starts_to_send.get()
+        if queued_start is None:
+            return False
+        pending_call, send_deadline = queued_start
+        with self._lock:
+            start_is_wanted = self._start_is_wanted(pending_call)
+        if not start_is_wanted:
+            return True
+        try:
+            # While the server is behind with reading, wait here rather
+            # than queue without limit. The reader thread is not held up,
+            # and callers wait only as long as their timeouts allow. Nor
+            # does this thread wait for a call beyond its timeout: the
+            # next one in the queue may be content with less room later.
+            room_available = self._writer.wait_for_room(
+                SEND_BUFFER_BYTES,
+                None if send_deadline is None
+                else max(0.0, send_deadline - time.monotonic()),
+            )
+            writer_is_stopped = self._writer.is_stopped
+        except Exception as room_error:
+            self._end_start_unsent(pending_call, room_error)
+            return True
+        if not room_available and not writer_is_stopped:
+            self._end_start_unsent(pending_call, _deadline_passed_before_sending())
+            return True
+        if not room_available:
             with self._lock:
-                start_is_wanted = self._start_is_wanted(pending_call)
-            if not start_is_wanted:
-                continue
-            try:
-                # While the server is behind with reading, wait here rather
-                # than queue without limit. The reader thread is not held up,
-                # and callers wait only as long as their timeouts allow. Nor
-                # does this thread wait for a call beyond its timeout: the
-                # next one in the queue may be content with less room later.
-                room_available = self._writer.wait_for_room(
-                    SEND_BUFFER_BYTES,
-                    None if send_deadline is None
-                    else max(0.0, send_deadline - time.monotonic()),
-                )
-                writer_is_stopped = self._writer.is_stopped
-            except Exception as room_error:
-                self._end_start_unsent(pending_call, room_error)
-                continue
-            if not room_available and not writer_is_stopped:
-                self._end_start_unsent(pending_call, _deadline_passed_before_sending())
-                continue
-            if not room_available:
-                with self._lock:
-                    closed_details = self._closed_details
-                self._end_start_unsent(
-                    pending_call, WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, closed_details)
-                )
-                continue
-            with self._lock:
-                if not self._start_is_wanted(pending_call):
-                    continue
-                if send_deadline is not None and time.monotonic() >= send_deadline:
-                    self._withdraw_start(pending_call)
-                    pending_call.set_start_outcome(_deadline_passed_before_sending())
-                    continue
-                pending_call.start_handed_over = True
-                encoded_frame = pending_call.encoded_start_frame
-                pending_call.encoded_start_frame = None
-                # The writer drops the frame by itself if it has not begun
-                # on it when the timeout passes.
-                pending_call.write_ticket = WriteTicket(expires_at=send_deadline)
-            self._hand_over_start(pending_call, encoded_frame)
+                closed_details = self._closed_details
+            self._end_start_unsent(
+                pending_call, WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, closed_details)
+            )
+            return True
+        with self._lock:
+            if not self._start_is_wanted(pending_call):
+                return True
+            if send_deadline is not None and time.monotonic() >= send_deadline:
+                self._withdraw_start(pending_call)
+                pending_call.set_start_outcome(_deadline_passed_before_sending())
+                return True
+            pending_call.start_handed_over = True
+            encoded_frame = pending_call.encoded_start_frame
+            pending_call.encoded_start_frame = None
+            # The writer drops the frame by itself if it has not begun
+            # on it when the timeout passes.
+            pending_call.write_ticket = WriteTicket(expires_at=send_deadline)
+        self._hand_over_start(pending_call, encoded_frame)
+        return True
 
     def _start_is_wanted(self, pending_call: _PendingCall) -> bool:
         """Needs `_lock`."""
@@ -986,7 +1209,8 @@ class WebSocketClient:
             pending_call.set_start_outcome(start_outcome)
         try:
             if start_may_have_gone_out and start_outcome is not _START_SENT:
-                pending_call.abandoned = True
+                # The caller's `_start_call` raises this: nobody reads the call.
+                pending_call.let_go_of_unread_messages()
                 pending_call.finish(
                     grpc.StatusCode.CANCELLED, "The call was interrupted while it was being sent"
                 )
@@ -1062,21 +1286,26 @@ class WebSocketClient:
         the caller with DEADLINE_EXCEEDED and tell the server to cancel it.
 
         The call id stays taken until the server sends the call's `end`.
+        The cancel goes out from the canceller thread, not from the caller's:
+        a send can wait for a closing handshake the server holds open (up to
+        `CLOSE_HANDSHAKE_TIMEOUT_SECONDS`), and the caller is told at its
+        local deadline, not after that.
         """
         pending_call.finish(
             grpc.StatusCode.DEADLINE_EXCEEDED,
             "No answer from the WebSocket bridge within the timeout",
         )
         pending_call.abandoned = True
-        self._send_cancel(pending_call)
+        self._calls_to_cancel.put(pending_call)
 
     def _abandon_call(self, pending_call: _PendingCall, details: str) -> None:
         """
         The caller left a call that was sent (an interrupt, say): end it for
         the caller with CANCELLED and have the canceller thread cancel it.
-        Takes no lock and sends nothing in the interrupted thread.
+        Takes no lock and sends nothing in the interrupted thread. Nobody
+        reads the call's messages any more, so they are let go.
         """
-        pending_call.abandoned = True
+        pending_call.let_go_of_unread_messages()
         pending_call.finish(grpc.StatusCode.CANCELLED, details)
         self._calls_to_cancel.put(pending_call)
 
@@ -1124,15 +1353,29 @@ class WebSocketClient:
                     del self._call_ids_with_cancel_on_its_way[call_id]
 
     def _send_queued_cancels(self) -> None:
-        """Canceller thread: send a cancel for each call handed to it."""
-        while True:
-            pending_call = self._calls_to_cancel.get()
-            if pending_call is None:
-                return
-            try:
-                self._send_cancel(pending_call)
-            except Exception:
-                pass  # the reader thread ends the call when the connection ends
+        """
+        Canceller thread: send a cancel for each call handed to it.
+
+        Each call is dealt with in a function of its own, so that this
+        thread, idle, keeps no reference to the last one (and its unread
+        messages) while it waits for the next.
+        """
+        while self._send_next_queued_cancel():
+            pass
+        # A call given up after this (at its local deadline, say) is not
+        # kept in the queue for a canceller that is gone.
+        self._calls_to_cancel.stop()
+
+    def _send_next_queued_cancel(self) -> bool:
+        """Canceller thread: wait for a call and cancel it. False once told to end."""
+        pending_call = self._calls_to_cancel.get()
+        if pending_call is None:
+            return False
+        try:
+            self._send_cancel(pending_call)
+        except Exception:
+            pass  # the reader thread ends the call when the connection ends
+        return True
 
     def _unavailable_error(self, connection_closed: ConnectionClosed) -> WebSocketRpcError:
         with self._lock:
@@ -1150,25 +1393,17 @@ class WebSocketClient:
                 self._closed_details = f"{_CONNECTION_CLOSED}: the server {what_the_server_did}"
 
     def _read_frames(self) -> None:
-        """Reader thread: hand each server frame to the call it belongs to."""
+        """
+        Reader thread: hand each server frame to the call it belongs to.
+
+        Each frame is read in a function of its own, so that this thread,
+        idle, keeps no reference to the last frame while it waits for the
+        next.
+        """
         closed_details = None
         try:
-            while True:
-                websocket_message = self._websocket.recv()
-                if isinstance(websocket_message, str):
-                    closed_details = f"{_CONNECTION_CLOSED}: the server sent a text frame"
-                    self._close_after_unreadable_frame(CloseCode.UNSUPPORTED_DATA)
-                    break
-                server_frame = websocket_pb2.ServerFrame()
-                try:
-                    server_frame.ParseFromString(websocket_message)
-                except DecodeError:
-                    closed_details = (
-                        f"{_CONNECTION_CLOSED}: the server sent a frame that is not a ServerFrame"
-                    )
-                    self._close_after_unreadable_frame(CloseCode.INVALID_DATA)
-                    break
-                self._route_frame(server_frame)
+            while closed_details is None:
+                closed_details = self._read_next_frame()
         except ConnectionClosed as connection_closed:
             closed_details = _describe_close(connection_closed)
         finally:
@@ -1176,6 +1411,24 @@ class WebSocketClient:
             # Nothing can be sent or cancelled any more: let those threads end.
             self._calls_to_cancel.put(None)
             self._starts_to_send.put(None)
+
+    def _read_next_frame(self) -> str | None:
+        """
+        Reader thread: read one server frame and route it. Returns None, or
+        why the connection was closed after a frame that cannot be read.
+        """
+        websocket_message = self._websocket.recv()
+        if isinstance(websocket_message, str):
+            self._close_after_unreadable_frame(CloseCode.UNSUPPORTED_DATA)
+            return f"{_CONNECTION_CLOSED}: the server sent a text frame"
+        server_frame = websocket_pb2.ServerFrame()
+        try:
+            server_frame.ParseFromString(websocket_message)
+        except DecodeError:
+            self._close_after_unreadable_frame(CloseCode.INVALID_DATA)
+            return f"{_CONNECTION_CLOSED}: the server sent a frame that is not a ServerFrame"
+        self._route_frame(server_frame)
+        return None
 
     def _close_after_unreadable_frame(self, close_code) -> None:
         try:

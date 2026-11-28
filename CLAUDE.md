@@ -2925,10 +2925,43 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   writer), waiting at most the time left on that call's timeout (without a timeout, until
   there is room or the writer stops), so one call cannot hold up the next beyond its own
   deadline; `websocket-client-canceller` sends the cancels
-  of dropped and overflowed streams and of interrupted calls, because a finalizer may run on
-  any thread and the reader must not wait; `websocket-client-closer` runs the closing
-  handshake.
+  of dropped and overflowed streams, of interrupted calls and of calls given up at their
+  local deadline, because a finalizer may run on any thread, the reader must not wait, and
+  a caller must not wait either (a send can wait for a closing handshake the server holds
+  open); `websocket-client-closer` runs the closing handshake. **The reader, sender and
+  canceller deal with each item in a function of their own** (`_read_next_frame`,
+  `_send_next_queued_start`, `_send_next_queued_cancel`, each doing its own `get()`/`recv()`),
+  so an idle thread holds no reference to the last call, its encoded frame or its unread
+  messages while it waits for the next (`test_dropped_stream_is_freed_once_its_end_arrives`).
   - Opening raises `websockets` exceptions or `OSError`, not `WebSocketRpcError`.
+  - **A failed constructor leaves nothing behind.** Everything after the connection is built
+    runs in one `try`; on any `BaseException` `_roll_back_construction` sets
+    `_construction_failed`, puts `None` on both queues (made before the connection), closes
+    every connection built (`_close_connection_being_built`), then joins each client thread
+    that may have been launched, and stops the cancel queue. A connection is known from the
+    start of its construction: the factory builds `_client_connection_recorded_in(list)`, a
+    `ClientConnection` subclass that adds itself to the list before `super().__init__()`
+    starts its receiving thread and sets `recv_events_has_begun` when that thread runs, so an
+    interrupt right after the factory returned (or inside it) still finds it
+    (`test_interrupt_right_after_the_connection_was_built_closes_it`). Each client thread is
+    recorded in a `_WorkerStart` before its `start()`: an `Exception` from `start()` means not
+    launched; an interrupt inside it means "may have been launched", so the rollback waits up
+    to `WORKER_LAUNCH_WAIT_SECONDS` (1.0) for the thread's own `has_begun_to_run` event (set
+    first thing in `_run_worker`) and joins it only then (the receiving thread likewise).
+    **Known bound, not resolved:** nothing tells "interrupted before launch" from "launched
+    but not yet running", so a thread that runs only after that wait is left behind when the
+    constructor raises; it returns at once when it runs (`_construction_failed`), having
+    touched nothing (`test_thread_that_runs_only_after_the_wait_does_no_work`; the window
+    within the wait: `test_interrupt_after_launch_waits_for_a_thread_that_has_not_run_yet`,
+    both with a gated worker). Not `thread.ident` or `is_alive()`, which do not tell an
+    interrupted start apart. It cannot use `close()`, which starts a thread of its own.
+    `TestFailedConstruction`, `TestInterruptedOpen`. The window inside the bridge's factory,
+    between `QueuedWriteSocket` construction and its `try`, is the bridge module's.
+  - **The cancel queue (`_CancelQueue`) keeps nothing once the canceller has ended.** The
+    canceller calls `stop()` when it ends (so does the rollback): it sets a flag, then empties
+    the queue; `put()` puts, then checks the flag and empties the queue if it is set, so a
+    call given up after the shutdown sentinel was taken is not kept alive by the queue. No
+    lock, since the stream finalizer puts too (`TestCancelAfterTheCancellerEnded`).
   - `close()` returns within about `CLOSE_TIMEOUT_SECONDS` (5.0): the closing handshake runs
     in `websocket-client-closer` with `CLOSE_HANDSHAKE_TIMEOUT_SECONDS` (2.0), and the socket
     is shut down if it has not returned by then (`TestCloseFallback`).
@@ -2941,8 +2974,10 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     ms and clamped at `MAX_TIMEOUT_MILLISECONDS` (2^32 - 1, 49.7 days); the local deadlines
     are computed from the number sent, so a huge timeout never makes a wait no thread can
     do (`TestLargeTimeout`). With a timeout the call is given up locally
-    `LOCAL_DEADLINE_MARGIN_SECONDS` (1.0) after it (`DEADLINE_EXCEEDED`, and a cancel is
-    sent), so the server's own `DEADLINE_EXCEEDED` normally arrives first. The id stays taken
+    `LOCAL_DEADLINE_MARGIN_SECONDS` (1.0) after it (`DEADLINE_EXCEEDED`, and the call is
+    handed to the canceller, as `_abandon_call` does; `_give_up_locally` sends nothing in the
+    caller's thread, `TestLocalDeadlineDuringAClosingHandshake`), so the server's own
+    `DEADLINE_EXCEEDED` normally arrives first. The id stays taken
     until the server's `end`. `wait_for_headers` ends at the same local deadline and gives
     up the call the same way (`TestWaitForHeadersDeadline`).
   - **The timeout bounds the send.** `_start_call` queues the start for the sender and waits
@@ -2977,7 +3012,21 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     `max_buffered_stream_messages`, per call `max_buffered_messages`); one more ends the call
     locally with `RESOURCE_EXHAUSTED` after the kept messages and cancels it. A
     `WebSocketStream` that is garbage-collected before it ended cancels itself
-    (`weakref.finalize`, `atexit = False`). `wait_for_headers(timeout)` returns `True` on
+    (`weakref.finalize`, `atexit = False`). Its finalizer, `_abandon_call` and a start given
+    up after it was handed over (`_give_up_on_start`, `_hand_over_start`: no stream object
+    exists then, `test_stream_interrupted_as_its_start_returns_lets_go_of_its_messages`) also let go
+    of the kept messages at once (`let_go_of_unread_messages`: sets `reader_gone`, takes no
+    lock; `deliver_message` checks `reader_gone` after appending, so a message added at the
+    same moment is dropped too), also for a stream that had already ended (an overflowed
+    one). An overflowed stream that is still being read keeps its backlog: overflow sets
+    `abandoned`, not `reader_gone`. `TestDroppedStreamMemory`.
+  - **A unary call must end OK with exactly one message**, as in the browser client.
+    `_PendingCall(is_unary=True)` counts every message in `response_message_count` as it
+    arrives, keeps the first and drops the rest, and never overflows; `call_unary` raises
+    `INTERNAL` "A unary call ended with N response messages instead of one" for any count
+    but one. A non-OK status wins over the count. `TestUnaryResponseCount` (messages
+    buffered before the caller reads, and read one at a time).
+  - `wait_for_headers(timeout)` returns `True` on
     headers, `False` on timeout or a normal end without headers, and raises the call's error
     if it failed before any headers.
   - `proxy=True` lets `websockets` follow the environment's proxy settings, except that a
