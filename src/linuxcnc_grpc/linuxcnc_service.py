@@ -29,7 +29,14 @@ import linuxcnc_grpc
 from linuxcnc_pb import linuxcnc_pb2, linuxcnc_pb2_grpc
 from .linuxcnc_mapper import LinuxCNCMapper
 from .machine_config import build_machine_config
-from .error_broker import BufferedError, ErrorBroker, ERROR_CHANNEL_ON_DEMAND
+from .error_broker import (
+    ERROR_CHANNEL_ALWAYS,
+    ERROR_CHANNEL_AUTO,
+    ERROR_CHANNEL_ON_DEMAND,
+    BufferedError,
+    ErrorBroker,
+    auto_mode_for_display,
+)
 from .command_helper import (
     ADMIT_THROUGH_CURRENT_HELPER,
     ADMIT_THROUGH_FRESH_HELPER,
@@ -374,7 +381,11 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 to LINUXCNC_NC_FILES env var, then DEFAULT_NC_FILES_DIR.
             error_channel_mode: When the server reads LinuxCNC's error
                 channel: "on-demand" (only while a StreamErrors client is
-                connected), "always" or "off". See error_broker.
+                connected; the default here, so a servicer built directly
+                reads nothing on its own), "always", "off", or "auto"
+                (create_server's default: decided on every connect from the
+                INI file's [DISPLAY]DISPLAY, see _decide_auto_error_mode).
+                See error_broker.
             require_linuxcnc: If True (the default), raise when LinuxCNC is
                 not running. If False, start disconnected and leave
                 connecting to start_waiting_for_linuxcnc().
@@ -653,6 +664,12 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     self._issued_linuxcnc_serials.clear()
                     self._connection_generation += 1
                     connection_published = True
+                    # In the same lock hold. The reader checks the mode
+                    # once more under this lock right before it polls
+                    # (_poll_error_channel), so no poll made after this
+                    # point follows the previous connection's decision.
+                    if self._error_broker.mode == ERROR_CHANNEL_AUTO:
+                        self._decide_auto_error_mode(new_stat)
                     self._set_connected(True)
             finally:
                 if not connection_published and new_helper_channel is not None:
@@ -675,6 +692,63 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             # finds out here, before it answers anything.
             self._check_linuxcnc_instance()
             return True
+
+    def _decide_auto_error_mode(self, connected_stat) -> None:
+        """
+        Decide what "auto" mode reads like on this connection, and log it.
+
+        A display that reads LinuxCNC's error channel itself (one of
+        DISPLAYS_THAT_READ_ERRORS) gets on-demand, so the server does not
+        race it for its messages. Anything else gets always: without a
+        reader the task waits 5 seconds for each message once the 25-message
+        queue is full, and takes no command meanwhile. An INI file that names
+        no display or cannot be read counts as anything else, because then
+        nothing says a reader exists. Never raises: a connect must not fail
+        over this. Caller holds self._lock.
+        """
+        display_value, reason_unknown = self._read_display_setting(connected_stat)
+        effective_mode = auto_mode_for_display(display_value)
+        self._error_broker.decide_auto_mode(effective_mode)
+        if reason_unknown is not None:
+            described_display = f"[DISPLAY]DISPLAY unknown ({reason_unknown})"
+        else:
+            described_display = f"[DISPLAY]DISPLAY = {display_value!r}"
+        if effective_mode == ERROR_CHANNEL_ON_DEMAND:
+            logger.info(
+                f"Error channel auto: {described_display}, a display that reads LinuxCNC's "
+                f"error messages; reading them as on-demand (only while a StreamErrors "
+                f"client is connected)"
+            )
+        else:
+            logger.info(
+                f"Error channel auto: {described_display}, not a display known to read "
+                f"LinuxCNC's error messages; reading them as {ERROR_CHANNEL_ALWAYS} (pass "
+                f"--error-channel on-demand if this display reads LinuxCNC's error "
+                f"messages itself)"
+            )
+
+    @staticmethod
+    def _read_display_setting(connected_stat) -> "tuple[str | None, str | None]":
+        """
+        [DISPLAY]DISPLAY from the INI file the status names, as
+        ``(value, None)``, or ``(None, why it could not be read)``. A missing
+        entry is ``("", None)``: the file says nothing about a display.
+        """
+        # LinuxCNC 2.8's status has no ini_filename.
+        ini_filename = getattr(connected_stat, "ini_filename", "")
+        if not isinstance(ini_filename, str) or not ini_filename:
+            return None, "LinuxCNC's status names no INI file"
+        try:
+            display_value = linuxcnc.ini(ini_filename).find("DISPLAY", "DISPLAY")
+        except Exception as e:
+            # linuxcnc.error when the file cannot be opened, for example by a
+            # server that runs as a user who cannot read the config directory.
+            return None, f"cannot read INI file {ini_filename!r}: {e}"
+        if display_value is None:
+            return "", None
+        if not isinstance(display_value, str):
+            return None, f"INI file {ini_filename!r} gave {type(display_value).__name__}"
+        return display_value, None
 
     def _set_connected(self, connected: bool) -> None:
         """
@@ -1230,6 +1304,12 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 or self._stop_requested.is_set()
                 or self._linuxcnc_gone_reason is not None
             ):
+                return None
+            # The reader checked the mode before it waited for this lock;
+            # a connect may have changed it meanwhile (auto deciding
+            # on-demand where it read always). Only this check, made under
+            # the lock the connect holds while it decides, is current.
+            if not self._error_broker.may_read_now():
                 return None
             return self._error_channel.poll()
 
@@ -3340,12 +3420,16 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             linuxcnc_version = cached_version
         else:
             linuxcnc_version = ""
+        # One attribute read in the broker, no lock: the mode the reader
+        # follows, or "auto" while auto mode has not decided yet.
+        error_channel_mode = self._error_broker.effective_mode or self._error_broker.mode
         return linuxcnc_pb2.ServerInfo(
             # Read on every call from the package, the one place the release
             # script writes the version.
             server_version=linuxcnc_grpc.__version__,
             linuxcnc_connected=linuxcnc_connected,
             linuxcnc_version=linuxcnc_version,
+            error_channel_mode=error_channel_mode,
         )
 
     # =========================================================================
@@ -3378,8 +3462,10 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         stream starts with the messages already in the broker's buffer.
 
         Reading the channel takes messages away from the machine's GUI. In
-        "on-demand" mode (the default) the server reads only while at least
-        one subscriber is connected; in "off" mode this call is refused.
+        "on-demand" mode the server reads only while at least one
+        subscriber is connected; "auto" (create_server's default) reads
+        like on-demand or always as decided at connect; in "off" mode this
+        call is refused.
         """
         if not self._error_broker.reads_error_channel:
             context.abort(

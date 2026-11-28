@@ -247,6 +247,7 @@ describe('LinuxCNCService', () => {
     expect(serverInfo.serverVersion).toBe('0.0.0-mock');
     expect(serverInfo.linuxcncConnected).toBe(true);
     expect(serverInfo.linuxcncVersion).toBe('2.9.0-mock');
+    expect(serverInfo.errorChannelMode).toBe('always');
   });
 
   it('StreamStatus returns multiple updates', async () => {

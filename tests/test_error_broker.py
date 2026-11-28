@@ -3,6 +3,7 @@ Unit tests for the error broker, StreamErrors and LinuxCNCStatus.errors.
 """
 
 import importlib
+import logging
 import sys
 import threading
 import time
@@ -12,10 +13,14 @@ import grpc
 import pytest
 
 from linuxcnc_grpc.error_broker import (
+    DISPLAYS_THAT_READ_ERRORS,
     ERROR_CHANNEL_ALWAYS,
+    ERROR_CHANNEL_AUTO,
     ERROR_CHANNEL_OFF,
     ERROR_CHANNEL_ON_DEMAND,
     ErrorBroker,
+    auto_mode_for_display,
+    display_program_name,
 )
 
 OPERATOR_ERROR_KIND = 11
@@ -721,7 +726,8 @@ class TestServerErrorChannelOption:
     """The --error-channel option reaches the servicer."""
 
     @pytest.mark.parametrize(
-        "error_channel_mode", [ERROR_CHANNEL_ON_DEMAND, ERROR_CHANNEL_ALWAYS, ERROR_CHANNEL_OFF]
+        "error_channel_mode",
+        [ERROR_CHANNEL_AUTO, ERROR_CHANNEL_ON_DEMAND, ERROR_CHANNEL_ALWAYS, ERROR_CHANNEL_OFF],
     )
     def test_create_server_passes_the_mode_on(self, error_channel_mode):
         mock_linuxcnc = MagicMock()
@@ -746,7 +752,7 @@ class TestServerErrorChannelOption:
 
             assert servicer_class.call_args.kwargs["error_channel_mode"] == error_channel_mode
 
-    def test_command_line_default_is_on_demand(self):
+    def test_command_line_default_is_auto(self):
         mock_linuxcnc = MagicMock()
         mock_hal = MagicMock()
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc, "hal": mock_hal}):
@@ -758,12 +764,28 @@ class TestServerErrorChannelOption:
             with patch.object(server_module, "serve") as serve, \
                     patch.object(sys, "argv", ["linuxcnc-grpc"]):
                 server_module.main()
-            assert serve.call_args.kwargs["error_channel_mode"] == ERROR_CHANNEL_ON_DEMAND
+            assert serve.call_args.kwargs["error_channel_mode"] == ERROR_CHANNEL_AUTO
 
-            with patch.object(server_module, "serve") as serve, \
-                    patch.object(sys, "argv", ["linuxcnc-grpc", "--error-channel", "always"]):
-                server_module.main()
-            assert serve.call_args.kwargs["error_channel_mode"] == ERROR_CHANNEL_ALWAYS
+            for explicit_mode in (ERROR_CHANNEL_ON_DEMAND, ERROR_CHANNEL_ALWAYS, ERROR_CHANNEL_OFF):
+                with patch.object(server_module, "serve") as serve, patch.object(
+                    sys, "argv", ["linuxcnc-grpc", "--error-channel", explicit_mode]
+                ):
+                    server_module.main()
+                assert serve.call_args.kwargs["error_channel_mode"] == explicit_mode
+
+    def test_create_server_and_serve_default_to_auto(self):
+        import inspect
+
+        mock_linuxcnc = MagicMock()
+        mock_hal = MagicMock()
+        with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc, "hal": mock_hal}):
+            for module_name in ("linuxcnc_grpc.server", "linuxcnc_grpc.linuxcnc_service",
+                                "linuxcnc_grpc.hal_service"):
+                sys.modules.pop(module_name, None)
+            server_module = importlib.import_module("linuxcnc_grpc.server")
+            for function in (server_module.create_server, server_module.serve):
+                default = inspect.signature(function).parameters["error_channel_mode"].default
+                assert default == ERROR_CHANNEL_AUTO
 
 
 SERVER_MODULE_NAMES = (
@@ -907,3 +929,363 @@ class TestServicerClose:
         service.close()
 
         assert not reader_thread.is_alive()
+
+
+# What "auto" makes of each [DISPLAY]DISPLAY value. The GUIs that ship with
+# LinuxCNC read the error channel themselves; everything else does not.
+DISPLAY_VALUES_AND_AUTO_MODES = [
+    ("axis", ERROR_CHANNEL_ON_DEMAND),
+    ("axis ", ERROR_CHANNEL_ON_DEMAND),
+    ("\t\taxis", ERROR_CHANNEL_ON_DEMAND),
+    ("/usr/bin/axis", ERROR_CHANNEL_ON_DEMAND),
+    ("AXIS", ERROR_CHANNEL_ON_DEMAND),
+    ("profile_axis", ERROR_CHANNEL_ON_DEMAND),
+    ("qtvcp qtdragon", ERROR_CHANNEL_ON_DEMAND),
+    ("qtvcp -d qtdragon_hd", ERROR_CHANNEL_ON_DEMAND),
+    ("gmoccapy -c x", ERROR_CHANNEL_ON_DEMAND),
+    ("gscreen -c x", ERROR_CHANNEL_ON_DEMAND),
+    ("touchy", ERROR_CHANNEL_ON_DEMAND),
+    ("tklinuxcnc", ERROR_CHANNEL_ON_DEMAND),
+    ("tkemc", ERROR_CHANNEL_ON_DEMAND),
+    ("qtpyvcp probe_basic", ERROR_CHANNEL_ON_DEMAND),
+    ("probe_basic", ERROR_CHANNEL_ON_DEMAND),
+    ("probe_basic_lathe", ERROR_CHANNEL_ON_DEMAND),
+    ("tnc", ERROR_CHANNEL_ON_DEMAND),
+    ("monokrom_mill", ERROR_CHANNEL_ON_DEMAND),
+    ("monokrom_plasma", ERROR_CHANNEL_ON_DEMAND),
+    ("flexgui", ERROR_CHANNEL_ON_DEMAND),
+    ("mdro", ERROR_CHANNEL_ALWAYS),
+    ("dummy", ERROR_CHANNEL_ALWAYS),
+    ("linuxcncrsh", ERROR_CHANNEL_ALWAYS),
+    ("halui", ERROR_CHANNEL_ALWAYS),
+    ("headless", ERROR_CHANNEL_ALWAYS),
+    ("my_own_panel --fullscreen", ERROR_CHANNEL_ALWAYS),
+    ("axis_like_but_not_axis", ERROR_CHANNEL_ALWAYS),
+    ("", ERROR_CHANNEL_ALWAYS),
+    ("   ", ERROR_CHANNEL_ALWAYS),
+    (None, ERROR_CHANNEL_ALWAYS),
+]
+
+
+class TestAutoModeForDisplay:
+    """The pure rule: first word, file name, lower case, then the list."""
+
+    @pytest.mark.parametrize("display_value,expected_mode", DISPLAY_VALUES_AND_AUTO_MODES)
+    def test_display_value_gives_mode(self, display_value, expected_mode):
+        assert auto_mode_for_display(display_value) == expected_mode
+
+    def test_program_name_is_the_first_word_without_directory_in_lower_case(self):
+        assert display_program_name("/usr/bin/AXIS -x") == "axis"
+        assert display_program_name("qtvcp qtdragon") == "qtvcp"
+        assert display_program_name(42) == ""
+
+    def test_every_gui_shipped_with_linuxcnc_that_reads_errors_is_listed(self):
+        assert {"axis", "gmoccapy", "gscreen", "touchy", "qtvcp", "tklinuxcnc"} <= (
+            DISPLAYS_THAT_READ_ERRORS
+        )
+        assert {"qtpyvcp", "probe_basic", "probe_basic_lathe", "tnc", "monokrom_mill",
+                "monokrom_plasma", "flexgui"} <= DISPLAYS_THAT_READ_ERRORS
+        assert not {"halui", "linuxcncrsh", "dummy", "mdro"} & DISPLAYS_THAT_READ_ERRORS
+
+
+HEADLESS_DISPLAY = "headless"
+GUI_DISPLAY = "axis"
+
+
+def set_display(mock_linuxcnc_module, display_value):
+    """Make linuxcnc.ini(...).find("DISPLAY", "DISPLAY") answer display_value."""
+    mock_linuxcnc_module.ini.side_effect = None
+
+    def find(section, option):
+        if (section, option) == ("DISPLAY", "DISPLAY"):
+            return display_value
+        return None
+
+    mock_linuxcnc_module.ini.return_value.find.side_effect = find
+
+
+class TestAutoModeOnConnect:
+    """The servicer decides what "auto" reads like when it connects."""
+
+    @pytest.mark.parametrize("display_value,expected_mode", DISPLAY_VALUES_AND_AUTO_MODES)
+    def test_display_in_the_ini_gives_mode(
+        self, make_service, mock_linuxcnc_module, mock_linuxcnc_stat, display_value,
+        expected_mode,
+    ):
+        set_display(mock_linuxcnc_module, display_value)
+        service = make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+
+        assert service._error_broker.effective_mode == expected_mode
+        mock_linuxcnc_module.ini.assert_called_with(mock_linuxcnc_stat.ini_filename)
+
+    def test_ini_without_display_section_reads_always(self, make_service, mock_linuxcnc_module):
+        mock_linuxcnc_module.ini.return_value.find.side_effect = lambda section, option: None
+        service = make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        assert service._error_broker.effective_mode == ERROR_CHANNEL_ALWAYS
+
+    def test_unreadable_ini_reads_always(self, make_service, mock_linuxcnc_module):
+        mock_linuxcnc_module.ini.side_effect = mock_linuxcnc_module.error("cannot open")
+        service = make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        assert service._error_broker.effective_mode == ERROR_CHANNEL_ALWAYS
+        assert service._connected
+
+    def test_status_without_ini_filename_reads_always(
+        self, make_service, mock_linuxcnc_module, mock_linuxcnc_stat
+    ):
+        """LinuxCNC 2.8's status has no ini_filename."""
+        del mock_linuxcnc_stat.ini_filename
+        set_display(mock_linuxcnc_module, GUI_DISPLAY)
+        service = make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        assert service._error_broker.effective_mode == ERROR_CHANNEL_ALWAYS
+        mock_linuxcnc_module.ini.assert_not_called()
+
+    def test_find_that_returns_no_string_reads_always(self, make_service, mock_linuxcnc_module):
+        mock_linuxcnc_module.ini.return_value.find.side_effect = lambda section, option: 7
+        service = make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        assert service._error_broker.effective_mode == ERROR_CHANNEL_ALWAYS
+
+    def test_headless_machine_is_read_without_a_subscriber(
+        self, make_service, mock_linuxcnc_module, mock_grpc_context
+    ):
+        from linuxcnc_pb import linuxcnc_pb2
+
+        set_display(mock_linuxcnc_module, HEADLESS_DISPLAY)
+        channel = FakeErrorChannel()
+        service = make_service(channel, error_channel_mode=ERROR_CHANNEL_AUTO)
+        channel.post(OPERATOR_ERROR_KIND, "nobody else reads this")
+
+        wait_until(lambda: channel.queued_count == 0)
+        assert service._error_broker.subscriber_count == 0
+        status = service.GetStatus(linuxcnc_pb2.GetStatusRequest(), mock_grpc_context)
+        assert [e.message for e in status.errors] == ["nobody else reads this"]
+
+    def test_gui_machine_is_read_only_while_subscribed(self, make_service, mock_linuxcnc_module):
+        set_display(mock_linuxcnc_module, "qtvcp qtdragon")
+        channel = FakeErrorChannel()
+        service = make_service(channel, error_channel_mode=ERROR_CHANNEL_AUTO)
+        channel.post(OPERATOR_ERROR_KIND, "for the GUI")
+        time.sleep(0.2)
+        assert channel.poll_count == 0
+        assert channel.queued_count == 1
+
+        with service._error_broker.subscribe(replay_buffered=True) as subscriber:
+            received = subscriber.wait_for_messages(timeout=5.0)
+        assert [m.message for m in received] == ["for the GUI"]
+
+        time.sleep(0.2)
+        polls_after_unsubscribe = channel.poll_count
+        channel.post(OPERATOR_ERROR_KIND, "for the GUI again")
+        time.sleep(0.2)
+        assert channel.poll_count == polls_after_unsubscribe
+        assert channel.queued_count == 1
+
+    def test_decision_is_made_again_on_reconnect(self, make_service, mock_linuxcnc_module):
+        set_display(mock_linuxcnc_module, GUI_DISPLAY)
+        channel = FakeErrorChannel()
+        service = make_service(channel, error_channel_mode=ERROR_CHANNEL_AUTO)
+        assert service._error_broker.effective_mode == ERROR_CHANNEL_ON_DEMAND
+
+        # LinuxCNC restarted with a configuration that has no GUI.
+        set_display(mock_linuxcnc_module, HEADLESS_DISPLAY)
+        assert service._connect()
+        assert service._error_broker.effective_mode == ERROR_CHANNEL_ALWAYS
+        channel.post(OPERATOR_ERROR_KIND, "read after the reconnect")
+        wait_until(lambda: channel.queued_count == 0)
+
+        # And back to a GUI: the reader leaves the channel alone again.
+        set_display(mock_linuxcnc_module, GUI_DISPLAY)
+        assert service._connect()
+        assert service._error_broker.effective_mode == ERROR_CHANNEL_ON_DEMAND
+        time.sleep(0.2)
+        polls_after_reconnect = channel.poll_count
+        channel.post(OPERATOR_ERROR_KIND, "for the GUI")
+        time.sleep(0.2)
+        assert channel.poll_count == polls_after_reconnect
+
+    def test_reader_waiting_for_the_lock_during_a_switch_to_on_demand_takes_nothing(
+        self, make_service, mock_linuxcnc_module
+    ):
+        """
+        The reader checks the mode, then waits for the servicer lock to poll.
+        A reconnect that switches auto from always to on-demand in between
+        must still keep that poll from taking a message.
+        """
+        set_display(mock_linuxcnc_module, HEADLESS_DISPLAY)
+        channel = FakeErrorChannel()
+        service = make_service(channel, error_channel_mode=ERROR_CHANNEL_AUTO)
+        assert service._error_broker.effective_mode == ERROR_CHANNEL_ALWAYS
+
+        with service._lock:
+            channel.post(OPERATOR_ERROR_KIND, "for the GUI")
+            # Long enough for the reader (50 ms between polls of an empty
+            # channel) to pass its own check and block on the lock held here.
+            time.sleep(0.3)
+            set_display(mock_linuxcnc_module, GUI_DISPLAY)
+            assert service._connect()
+            assert service._error_broker.effective_mode == ERROR_CHANNEL_ON_DEMAND
+        time.sleep(0.3)
+
+        assert channel.queued_count == 1
+        assert service._error_broker.recent(10) == []
+        assert service._error_broker.subscriber_count == 0
+
+    def test_decision_is_logged_with_the_display_and_the_mode(
+        self, make_service, mock_linuxcnc_module, caplog
+    ):
+        logger_name = "linuxcnc_grpc.linuxcnc_service"
+        set_display(mock_linuxcnc_module, HEADLESS_DISPLAY)
+        with caplog.at_level(logging.INFO, logger=logger_name):
+            make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        headless_lines = [
+            record.getMessage() for record in caplog.records
+            if record.getMessage().startswith("Error channel auto")
+        ]
+        assert len(headless_lines) == 1
+        assert "'headless'" in headless_lines[0]
+        assert "reading them as always" in headless_lines[0]
+        assert "pass --error-channel on-demand" in headless_lines[0]
+        assert "\n" not in headless_lines[0]
+
+        caplog.clear()
+        set_display(mock_linuxcnc_module, "gmoccapy -c x")
+        with caplog.at_level(logging.INFO, logger=logger_name):
+            make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        gui_lines = [
+            record.getMessage() for record in caplog.records
+            if record.getMessage().startswith("Error channel auto")
+        ]
+        assert len(gui_lines) == 1
+        assert "'gmoccapy -c x'" in gui_lines[0]
+        assert "as on-demand" in gui_lines[0]
+        assert "--error-channel" not in gui_lines[0]
+
+        caplog.clear()
+        mock_linuxcnc_module.ini.side_effect = mock_linuxcnc_module.error("cannot open")
+        with caplog.at_level(logging.INFO, logger=logger_name):
+            make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        unreadable_lines = [
+            record.getMessage() for record in caplog.records
+            if record.getMessage().startswith("Error channel auto")
+        ]
+        assert len(unreadable_lines) == 1
+        assert "cannot read INI file" in unreadable_lines[0]
+        assert "pass --error-channel on-demand" in unreadable_lines[0]
+
+    @pytest.mark.parametrize(
+        "explicit_mode", [ERROR_CHANNEL_ON_DEMAND, ERROR_CHANNEL_ALWAYS, ERROR_CHANNEL_OFF]
+    )
+    @pytest.mark.parametrize("display_value", [HEADLESS_DISPLAY, GUI_DISPLAY])
+    def test_explicit_modes_ignore_the_display(
+        self, make_service, mock_linuxcnc_module, explicit_mode, display_value
+    ):
+        set_display(mock_linuxcnc_module, display_value)
+        channel = FakeErrorChannel()
+        service = make_service(channel, error_channel_mode=explicit_mode)
+        assert service._connect()
+
+        assert service._error_broker.effective_mode == explicit_mode
+        mock_linuxcnc_module.ini.assert_not_called()
+        channel.post(OPERATOR_ERROR_KIND, "message")
+        if explicit_mode == ERROR_CHANNEL_ALWAYS:
+            wait_until(lambda: channel.queued_count == 0)
+        else:
+            time.sleep(0.2)
+            assert channel.poll_count == 0
+
+    def test_nothing_is_read_before_the_first_connect(
+        self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
+    ):
+        from linuxcnc_pb import linuxcnc_pb2
+
+        set_display(mock_linuxcnc_module, HEADLESS_DISPLAY)
+        channel = FakeErrorChannel()
+        mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
+        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.error_channel.return_value = channel
+        with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
+            sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
+            from linuxcnc_grpc.linuxcnc_service import LinuxCNCServiceServicer
+
+            with patch.object(LinuxCNCServiceServicer, "_linuxcnc_is_reachable",
+                              return_value=False):
+                service = LinuxCNCServiceServicer(
+                    error_channel_mode=ERROR_CHANNEL_AUTO, require_linuxcnc=False
+                )
+        try:
+            assert not service._connected
+            assert service._error_broker.effective_mode is None
+            with service._error_broker.subscribe():
+                time.sleep(0.2)
+            assert channel.poll_count == 0
+            mock_linuxcnc_module.ini.assert_not_called()
+            server_info = service.GetServerInfo(
+                linuxcnc_pb2.GetServerInfoRequest(), mock_grpc_context
+            )
+            assert server_info.error_channel_mode == ERROR_CHANNEL_AUTO
+
+            # LinuxCNC comes up: the first connect decides, and reading starts.
+            channel.post(OPERATOR_ERROR_KIND, "after the connect")
+            assert service._connect()
+            assert service._error_broker.effective_mode == ERROR_CHANNEL_ALWAYS
+            wait_until(lambda: channel.queued_count == 0)
+        finally:
+            service.close()
+
+
+class TestAutoModeInTheBroker:
+    """ErrorBroker on its own in "auto" mode."""
+
+    def test_reads_nothing_until_decided_then_follows_the_decision(self):
+        channel = FakeErrorChannel()
+        broker = ErrorBroker(channel.poll, mode=ERROR_CHANNEL_AUTO)
+        broker.start()
+        try:
+            assert broker.reads_error_channel
+            assert broker.effective_mode is None
+            channel.post(OPERATOR_ERROR_KIND, "waiting")
+            with broker.subscribe():
+                time.sleep(0.2)
+            assert channel.poll_count == 0
+
+            broker.decide_auto_mode(ERROR_CHANNEL_ALWAYS)
+            wait_until(lambda: channel.queued_count == 0)
+            assert broker.mode == ERROR_CHANNEL_AUTO
+            assert broker.effective_mode == ERROR_CHANNEL_ALWAYS
+        finally:
+            broker.stop()
+
+    def test_decision_only_takes_on_demand_or_always(self):
+        broker = ErrorBroker(lambda: None, mode=ERROR_CHANNEL_AUTO)
+        with pytest.raises(ValueError):
+            broker.decide_auto_mode(ERROR_CHANNEL_OFF)
+        with pytest.raises(ValueError):
+            broker.decide_auto_mode(ERROR_CHANNEL_AUTO)
+
+    def test_decision_does_not_change_an_explicit_mode(self):
+        for explicit_mode in (ERROR_CHANNEL_ON_DEMAND, ERROR_CHANNEL_ALWAYS, ERROR_CHANNEL_OFF):
+            broker = ErrorBroker(lambda: None, mode=explicit_mode)
+            broker.decide_auto_mode(ERROR_CHANNEL_ALWAYS)
+            broker.decide_auto_mode(ERROR_CHANNEL_ON_DEMAND)
+            assert broker.effective_mode == explicit_mode
+
+
+class TestServerInfoErrorChannelMode:
+    """GetServerInfo reports the mode the reader follows."""
+
+    @pytest.mark.parametrize("configured_mode,display_value,reported_mode", [
+        (ERROR_CHANNEL_AUTO, HEADLESS_DISPLAY, ERROR_CHANNEL_ALWAYS),
+        (ERROR_CHANNEL_AUTO, GUI_DISPLAY, ERROR_CHANNEL_ON_DEMAND),
+        (ERROR_CHANNEL_ON_DEMAND, HEADLESS_DISPLAY, ERROR_CHANNEL_ON_DEMAND),
+        (ERROR_CHANNEL_ALWAYS, GUI_DISPLAY, ERROR_CHANNEL_ALWAYS),
+        (ERROR_CHANNEL_OFF, HEADLESS_DISPLAY, ERROR_CHANNEL_OFF),
+    ])
+    def test_reports_the_effective_mode(
+        self, make_service, mock_linuxcnc_module, mock_grpc_context, configured_mode,
+        display_value, reported_mode,
+    ):
+        from linuxcnc_pb import linuxcnc_pb2
+
+        set_display(mock_linuxcnc_module, display_value)
+        service = make_service(FakeErrorChannel(), error_channel_mode=configured_mode)
+        server_info = service.GetServerInfo(linuxcnc_pb2.GetServerInfoRequest(), mock_grpc_context)
+        assert server_info.error_channel_mode == reported_mode

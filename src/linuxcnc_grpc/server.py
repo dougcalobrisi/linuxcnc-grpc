@@ -26,7 +26,7 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 from linuxcnc_pb import linuxcnc_pb2_grpc, hal_pb2_grpc
 from .health_service import HealthServicer, health_watcher_limit
 from .linuxcnc_service import MAX_UPLOAD_SIZE, LinuxCNCServiceServicer
-from .error_broker import ERROR_CHANNEL_MODES, ERROR_CHANNEL_ON_DEMAND
+from .error_broker import ERROR_CHANNEL_AUTO, ERROR_CHANNEL_MODES
 from .hal_service import HalServiceServicer
 
 # Upload cap plus 1 MB for the filename and protobuf framing.
@@ -75,7 +75,7 @@ def create_server(
     port: int = 50051,
     max_workers: int = 10,
     nc_files_dir: str | None = None,
-    error_channel_mode: str = ERROR_CHANNEL_ON_DEMAND,
+    error_channel_mode: str = ERROR_CHANNEL_AUTO,
     require_linuxcnc: bool = False,
     on_unrecoverable: Callable[[str], None] | None = None,
     command_helper: bool = True,
@@ -89,6 +89,9 @@ def create_server(
         max_workers: Maximum number of worker threads
         nc_files_dir: Override directory for NC files
         error_channel_mode: When the server reads LinuxCNC's error channel:
+            "auto" (the default: decided on every connect to LinuxCNC, as
+            "on-demand" when the INI file's [DISPLAY]DISPLAY is a GUI that
+            reads the channel itself and as "always" otherwise),
             "on-demand" (only while a StreamErrors client is connected),
             "always" or "off"
         require_linuxcnc: If True, raise when LinuxCNC is not running (the
@@ -246,8 +249,8 @@ def create_server(
         server.add_insecure_port(address)
     except BaseException:
         # No server will be returned, so nothing else would ever stop the
-        # LinuxCNC servicer's background threads (in "always" mode the error
-        # reader would go on taking LinuxCNC's messages). No port is bound
+        # LinuxCNC servicer's background threads (an error reader that
+        # reads without subscribers would go on taking LinuxCNC's messages). No port is bound
         # and nothing was started, so there is no transport to stop. A
         # cleanup step that fails is logged: the caller must see the failure
         # that brought us here, not one from the cleanup.
@@ -271,7 +274,7 @@ def serve(
     host: str = "0.0.0.0",
     port: int = 50051,
     nc_files_dir: str | None = None,
-    error_channel_mode: str = ERROR_CHANNEL_ON_DEMAND,
+    error_channel_mode: str = ERROR_CHANNEL_AUTO,
     require_linuxcnc: bool = False,
     command_helper: bool = True,
 ):
@@ -283,7 +286,8 @@ def serve(
         port: Port number to listen on
         nc_files_dir: Override directory for NC files
         error_channel_mode: When the server reads LinuxCNC's error channel
-            ("on-demand", "always" or "off")
+            ("auto", the default, "on-demand", "always" or "off"; see
+            create_server)
         require_linuxcnc: Fail instead of waiting if LinuxCNC is not running
         command_helper: Send commands through a helper process (see
             create_server)
@@ -430,12 +434,16 @@ def main():
     parser.add_argument(
         "--error-channel",
         choices=ERROR_CHANNEL_MODES,
-        default=ERROR_CHANNEL_ON_DEMAND,
+        default=ERROR_CHANNEL_AUTO,
         help=(
             "When to read LinuxCNC's error channel. Messages the server reads are "
-            "not shown by the machine's GUI. on-demand: only while a StreamErrors "
-            "client is connected. always: from startup, so status and late "
-            "subscribers get recent messages. off: never; StreamErrors is refused"
+            "not shown by the machine's GUI, and with nobody reading, LinuxCNC "
+            "stalls for 5 seconds per message once 25 are queued. auto (default): "
+            "on-demand if the INI file's [DISPLAY]DISPLAY is a display known to "
+            "read errors (see the docs), always otherwise. on-demand: "
+            "only while a StreamErrors client is connected. always: from the "
+            "connect on, so status and late subscribers get recent messages. "
+            "off: never; StreamErrors is refused"
         ),
     )
     parser.add_argument(

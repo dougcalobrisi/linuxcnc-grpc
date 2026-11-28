@@ -6451,8 +6451,15 @@ type ServerInfo struct {
 	// installed module, so it is also set while linuxcnc_connected is false and
 	// does not by itself mean that LinuxCNC is running.
 	LinuxcncVersion string `protobuf:"bytes,3,opt,name=linuxcnc_version,json=linuxcncVersion,proto3" json:"linuxcnc_version,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// When the server reads LinuxCNC's error channel right now: "on-demand"
+	// (only while a StreamErrors client is connected, so without one
+	// status.errors holds only what earlier streams read), "always" (from the
+	// connect on) or "off" (never; StreamErrors is refused). A server started with "auto", the default,
+	// reports "auto" until it has connected and then the mode it chose from the
+	// INI file's [DISPLAY]DISPLAY. Empty from a server that predates the field.
+	ErrorChannelMode string `protobuf:"bytes,4,opt,name=error_channel_mode,json=errorChannelMode,proto3" json:"error_channel_mode,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ServerInfo) Reset() {
@@ -6502,6 +6509,13 @@ func (x *ServerInfo) GetLinuxcncConnected() bool {
 func (x *ServerInfo) GetLinuxcncVersion() string {
 	if x != nil {
 		return x.LinuxcncVersion
+	}
+	return ""
+}
+
+func (x *ServerInfo) GetErrorChannelMode() string {
+	if x != nil {
+		return x.ErrorChannelMode
 	}
 	return ""
 }
@@ -6983,12 +6997,13 @@ const file_linuxcnc_proto_rawDesc = "" +
 	"\x12nc_files_directory\x18\x19 \x01(\tR\x10ncFilesDirectory\x12-\n" +
 	"\x06joints\x18\x1e \x03(\v2\x15.linuxcnc.JointConfigR\x06joints\x12(\n" +
 	"\x04axes\x18\x1f \x03(\v2\x14.linuxcnc.AxisConfigR\x04axes\"\x16\n" +
-	"\x14GetServerInfoRequest\"\x8d\x01\n" +
+	"\x14GetServerInfoRequest\"\xbb\x01\n" +
 	"\n" +
 	"ServerInfo\x12%\n" +
 	"\x0eserver_version\x18\x01 \x01(\tR\rserverVersion\x12-\n" +
 	"\x12linuxcnc_connected\x18\x02 \x01(\bR\x11linuxcncConnected\x12)\n" +
-	"\x10linuxcnc_version\x18\x03 \x01(\tR\x0flinuxcncVersion*w\n" +
+	"\x10linuxcnc_version\x18\x03 \x01(\tR\x0flinuxcncVersion\x12,\n" +
+	"\x12error_channel_mode\x18\x04 \x01(\tR\x10errorChannelMode*w\n" +
 	"\vInterpState\x12\x1c\n" +
 	"\x18INTERP_STATE_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vINTERP_IDLE\x10\x01\x12\x12\n" +

@@ -158,6 +158,12 @@ MOCK_LINUXCNC_UNAVAILABLE_MESSAGE = (
 MOCK_REASON_METADATA_KEY = "linuxcnc-grpc-reason"
 MOCK_REASON_NOT_CONNECTED = "not-connected"
 MOCK_LINUXCNC_VERSION = "2.9.0-mock"
+# The error channel mode GetServerInfo reports. The real server's default,
+# "auto", reports "auto" until it has connected to LinuxCNC and then the mode
+# it chose; the mock plays a machine without a GUI, for which that is
+# "always".
+MOCK_ERROR_CHANNEL_MODE_CONNECTED = "always"
+MOCK_ERROR_CHANNEL_MODE_NOT_CONNECTED = "auto"
 
 # The small program the mock's ReadFile and ResolveFile know about.
 MOCK_NC_FILES_DIR = "/mock/nc_files"
@@ -569,6 +575,10 @@ class MockLinuxCNCServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             server_version=MOCK_SERVER_VERSION,
             linuxcnc_connected=self._linuxcnc_connected,
             linuxcnc_version=MOCK_LINUXCNC_VERSION,
+            error_channel_mode=(
+                MOCK_ERROR_CHANNEL_MODE_CONNECTED if self._linuxcnc_connected
+                else MOCK_ERROR_CHANNEL_MODE_NOT_CONNECTED
+            ),
         )
 
     def GetMachineConfig(self, request, context):

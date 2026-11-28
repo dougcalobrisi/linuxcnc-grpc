@@ -315,6 +315,7 @@ async fn test_get_server_info() {
     assert_eq!(server_info.server_version, "0.0.0-mock");
     assert!(server_info.linuxcnc_connected);
     assert_eq!(server_info.linuxcnc_version, "2.9.0-mock");
+    assert_eq!(server_info.error_channel_mode, "always");
 }
 
 #[tokio::test]

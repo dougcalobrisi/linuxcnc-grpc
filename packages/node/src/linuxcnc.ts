@@ -1790,6 +1790,15 @@ export interface ServerInfo {
    * does not by itself mean that LinuxCNC is running.
    */
   linuxcncVersion: string;
+  /**
+   * When the server reads LinuxCNC's error channel right now: "on-demand"
+   * (only while a StreamErrors client is connected, so without one
+   * status.errors holds only what earlier streams read), "always" (from the
+   * connect on) or "off" (never; StreamErrors is refused). A server started with "auto", the default,
+   * reports "auto" until it has connected and then the mode it chose from the
+   * INI file's [DISPLAY]DISPLAY. Empty from a server that predates the field.
+   */
+  errorChannelMode: string;
 }
 
 function createBasePosition(): Position {
@@ -10437,7 +10446,7 @@ export const GetServerInfoRequest: MessageFns<GetServerInfoRequest> = {
 };
 
 function createBaseServerInfo(): ServerInfo {
-  return { serverVersion: "", linuxcncConnected: false, linuxcncVersion: "" };
+  return { serverVersion: "", linuxcncConnected: false, linuxcncVersion: "", errorChannelMode: "" };
 }
 
 export const ServerInfo: MessageFns<ServerInfo> = {
@@ -10450,6 +10459,9 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     }
     if (message.linuxcncVersion !== "") {
       writer.uint32(26).string(message.linuxcncVersion);
+    }
+    if (message.errorChannelMode !== "") {
+      writer.uint32(34).string(message.errorChannelMode);
     }
     return writer;
   },
@@ -10485,6 +10497,14 @@ export const ServerInfo: MessageFns<ServerInfo> = {
           message.linuxcncVersion = reader.string();
           continue;
         }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.errorChannelMode = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -10499,6 +10519,7 @@ export const ServerInfo: MessageFns<ServerInfo> = {
       serverVersion: isSet(object.serverVersion) ? globalThis.String(object.serverVersion) : "",
       linuxcncConnected: isSet(object.linuxcncConnected) ? globalThis.Boolean(object.linuxcncConnected) : false,
       linuxcncVersion: isSet(object.linuxcncVersion) ? globalThis.String(object.linuxcncVersion) : "",
+      errorChannelMode: isSet(object.errorChannelMode) ? globalThis.String(object.errorChannelMode) : "",
     };
   },
 
@@ -10513,6 +10534,9 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     if (message.linuxcncVersion !== "") {
       obj.linuxcncVersion = message.linuxcncVersion;
     }
+    if (message.errorChannelMode !== "") {
+      obj.errorChannelMode = message.errorChannelMode;
+    }
     return obj;
   },
 
@@ -10524,6 +10548,7 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     message.serverVersion = object.serverVersion ?? "";
     message.linuxcncConnected = object.linuxcncConnected ?? false;
     message.linuxcncVersion = object.linuxcncVersion ?? "";
+    message.errorChannelMode = object.errorChannelMode ?? "";
     return message;
   },
 };

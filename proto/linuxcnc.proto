@@ -963,4 +963,11 @@ message ServerInfo {
   // installed module, so it is also set while linuxcnc_connected is false and
   // does not by itself mean that LinuxCNC is running.
   string linuxcnc_version = 3;
+  // When the server reads LinuxCNC's error channel right now: "on-demand"
+  // (only while a StreamErrors client is connected, so without one
+  // status.errors holds only what earlier streams read), "always" (from the
+  // connect on) or "off" (never; StreamErrors is refused). A server started with "auto", the default,
+  // reports "auto" until it has connected and then the mode it chose from the
+  // INI file's [DISPLAY]DISPLAY. Empty from a server that predates the field.
+  string error_channel_mode = 4;
 }

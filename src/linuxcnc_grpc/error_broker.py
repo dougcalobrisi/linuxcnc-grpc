@@ -10,9 +10,17 @@ bounded buffer, and hands every message to every subscriber.
 The broker does not make reading non-destructive towards other processes: a
 message the server reads is still gone for the machine's GUI. The mode decides
 whether, and when, the server reads at all.
+
+Somebody has to read, though. LinuxCNC's queue holds 25 messages; with it
+full, the task waits 5 seconds for every further message and then drops it,
+and in that time it takes no command from anyone, stops included (measured on
+the 2.9.4 simulator). A GUI reads the queue all the time; on a machine without
+one the server is the only reader there can be. The "auto" mode decides
+between the two cases.
 """
 
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -21,14 +29,86 @@ from typing import Callable, NamedTuple
 logger = logging.getLogger(__name__)
 
 # The server reads the error channel only while at least one StreamErrors
-# subscriber is connected. Nothing is taken from the GUI otherwise. Default.
+# subscriber is connected. Nothing is taken from the GUI otherwise. The
+# default of ErrorBroker and of a LinuxCNCServiceServicer built directly.
 ERROR_CHANNEL_ON_DEMAND = "on-demand"
 # The server reads the error channel from startup. The GUI and the server
 # then race for each message: whichever reads it first takes it.
 ERROR_CHANNEL_ALWAYS = "always"
 # The server never reads the error channel. StreamErrors is refused.
 ERROR_CHANNEL_OFF = "off"
-ERROR_CHANNEL_MODES = (ERROR_CHANNEL_ON_DEMAND, ERROR_CHANNEL_ALWAYS, ERROR_CHANNEL_OFF)
+# Decided again on every connect to LinuxCNC from the INI file's
+# [DISPLAY]DISPLAY (auto_mode_for_display): on-demand with a display that
+# reads the error channel itself, always otherwise. Nothing is read before
+# the first connect. The default of create_server, serve and the command line.
+ERROR_CHANNEL_AUTO = "auto"
+ERROR_CHANNEL_MODES = (
+    ERROR_CHANNEL_AUTO, ERROR_CHANNEL_ON_DEMAND, ERROR_CHANNEL_ALWAYS, ERROR_CHANNEL_OFF
+)
+
+# DISPLAY programs known to read LinuxCNC's error channel themselves. With
+# one of them the server must not race the display for every message, so
+# "auto" reads only for StreamErrors subscribers.
+# - Shipped with LinuxCNC 2.9 (read in their sources; each polls every 50 to
+#   200 ms): axis, gmoccapy, gscreen, touchy, qtvcp (every QtVCP screen,
+#   QtPlasmaC included, is started as "qtvcp <screen>"), tklinuxcnc.
+#   profile_axis is the name a sample configuration uses for AXIS run under
+#   the profiler; LinuxCNC's launcher turns tkemc into tklinuxcnc.
+# - Third-party GUIs (read in their public sources): QtPyVCP loads its
+#   notifications plugin by default, which polls the error channel every
+#   200 ms, so every QtPyVCP screen reads it: qtpyvcp itself, Probe Basic
+#   (probe_basic, probe_basic_lathe), TurBoNC (tnc) and Monokrom
+#   (monokrom_mill, monokrom_plasma). Flex GUI (flexgui) polls it in its
+#   status update.
+# Not here: halui never reads the queue, linuxcncrsh reads it only when its
+# client asks, and mdro (a DRO that ships with LinuxCNC) does not read it. A
+# machine run by them, by dummy or by any other program has no reader unless
+# the server reads.
+DISPLAYS_THAT_READ_ERRORS = frozenset({
+    "axis",
+    "profile_axis",
+    "gmoccapy",
+    "gscreen",
+    "touchy",
+    "qtvcp",
+    "tklinuxcnc",
+    "tkemc",
+    "qtpyvcp",
+    "probe_basic",
+    "probe_basic_lathe",
+    "tnc",
+    "monokrom_mill",
+    "monokrom_plasma",
+    "flexgui",
+})
+
+
+def display_program_name(display_value) -> str:
+    """
+    The program a [DISPLAY]DISPLAY value starts, as "auto" compares it.
+
+    LinuxCNC's launcher runs the first whitespace-separated word of the value
+    and passes the rest as arguments ("qtvcp qtdragon", "gmoccapy -c x"). The
+    word is reduced to its file name and lower-cased, so "/usr/bin/axis" and
+    "AXIS" count as axis. Anything but a string with a word in it gives "".
+    """
+    if not isinstance(display_value, str):
+        return ""
+    words = display_value.split()
+    if not words:
+        return ""
+    return os.path.basename(words[0]).lower()
+
+
+def auto_mode_for_display(display_value) -> str:
+    """
+    The mode "auto" reads like for a [DISPLAY]DISPLAY value: on-demand for a
+    program in DISPLAYS_THAT_READ_ERRORS, always for anything else, including
+    an empty value and None (the value could not be read).
+    """
+    if display_program_name(display_value) in DISPLAYS_THAT_READ_ERRORS:
+        return ERROR_CHANNEL_ON_DEMAND
+    return ERROR_CHANNEL_ALWAYS
 
 DEFAULT_ERROR_BUFFER_SIZE = 256  # messages kept for replay and for status
 ERROR_POLL_INTERVAL = 0.05  # seconds between polls of an empty channel
@@ -103,7 +183,8 @@ class ErrorBroker:
             ``(error_kind, message)`` or None when the channel is empty, like
             ``linuxcnc.error_channel().poll()``. It may raise; the broker
             logs, backs off and tries again.
-        mode: One of ERROR_CHANNEL_MODES.
+        mode: One of ERROR_CHANNEL_MODES. In "auto" mode nothing is read
+            until decide_auto_mode() has been called.
         buffer_size: How many recent messages to keep.
     """
 
@@ -121,6 +202,10 @@ class ErrorBroker:
             raise ValueError("buffer_size must be at least 1")
         self._poll_error_channel = poll_error_channel
         self._mode = mode
+        # The mode the reader follows: the configured one, or in "auto" mode
+        # None until decide_auto_mode() sets on-demand or always. Written
+        # under self._condition; effective_mode reads it without.
+        self._effective_mode: str | None = None if mode == ERROR_CHANNEL_AUTO else mode
         # Guards everything below, and wakes the reader and the subscribers.
         self._condition = threading.Condition()
         self._buffer: deque[BufferedError] = deque(maxlen=buffer_size)
@@ -131,7 +216,32 @@ class ErrorBroker:
 
     @property
     def mode(self) -> str:
+        """The configured mode, "auto" included."""
         return self._mode
+
+    @property
+    def effective_mode(self) -> str | None:
+        """
+        The mode the reader follows now: on-demand, always or off, or None in
+        "auto" mode before the first decision. One attribute read and no
+        lock, so GetServerInfo can ask while anything else is held.
+        """
+        return self._effective_mode
+
+    def decide_auto_mode(self, effective_mode: str) -> None:
+        """
+        Set what "auto" mode reads like from now on, ERROR_CHANNEL_ON_DEMAND
+        or ERROR_CHANNEL_ALWAYS. The servicer calls it on every connect.
+        Wakes the reader, which waits without a timeout while it may not
+        read. Does nothing unless the broker was built in "auto" mode.
+        """
+        if effective_mode not in (ERROR_CHANNEL_ON_DEMAND, ERROR_CHANNEL_ALWAYS):
+            raise ValueError(f"auto mode cannot read like {effective_mode!r}")
+        if self._mode != ERROR_CHANNEL_AUTO:
+            return
+        with self._condition:
+            self._effective_mode = effective_mode
+            self._condition.notify_all()
 
     @property
     def is_stopped(self) -> bool:
@@ -180,10 +290,11 @@ class ErrorBroker:
 
     def _should_read(self) -> bool:
         """Whether the reader may poll right now. Caller holds self._condition."""
-        if self._mode == ERROR_CHANNEL_ALWAYS:
+        if self._effective_mode == ERROR_CHANNEL_ALWAYS:
             return True
-        if self._mode == ERROR_CHANNEL_ON_DEMAND:
+        if self._effective_mode == ERROR_CHANNEL_ON_DEMAND:
             return self._subscriber_count > 0
+        # Off, or auto before its first decision.
         return False
 
     def _run_reader(self) -> None:
@@ -208,9 +319,20 @@ class ErrorBroker:
             if not self._stopped:
                 self._condition.wait_for(lambda: self._stopped, timeout=seconds)
 
-    def _may_read_now(self) -> bool:
+    def may_read_now(self) -> bool:
+        """
+        Whether the mode allows a poll at this moment (not stopped, and
+        always, or on-demand with a subscriber). The servicer asks again
+        under its own lock right before it polls, because the mode can
+        change between the reader's check and the poll (a reconnect that
+        switches "auto" from always to on-demand). Safe with the servicer's
+        lock held: the order is servicer lock, then this condition.
+        """
         with self._condition:
             return not self._stopped and self._should_read()
+
+    def _may_read_now(self) -> bool:
+        return self.may_read_now()
 
     def read_available(self, max_messages: int = 100, only_while_allowed: bool = False) -> int:
         """

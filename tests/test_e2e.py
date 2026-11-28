@@ -658,6 +658,74 @@ class TestE2EErrors:
         )
 
 
+# LinuxCNC's error queue holds 25 messages. With nobody reading, the 26th and
+# every later one keeps the task waiting 5 seconds (measured on the 2.9.4
+# simulator), so more than 25 errors tell whether the server reads them.
+ERRORS_PAST_A_FULL_QUEUE = 30
+# Far below the 5-second stall, far above a command that is not held up.
+MAX_SECONDS_FOR_A_REFUSED_MDI_LINE = 2.0
+
+
+@pytest.mark.e2e
+class TestE2EErrorChannelWithoutAGui:
+    """
+    The simulator here runs without a GUI (DISPLAY = headless), so the
+    server's default error-channel mode must read LinuxCNC's errors itself.
+    """
+
+    def test_many_errors_without_a_subscriber_do_not_stall_linuxcnc(self, linuxcnc_stub):
+        server_info = linuxcnc_stub.GetServerInfo(linuxcnc_pb2.GetServerInfoRequest())
+        if server_info.error_channel_mode != "always":
+            pytest.skip(
+                "the server does not read LinuxCNC's errors without a subscriber "
+                f"(error_channel_mode {server_info.error_channel_mode!r}); this test needs "
+                "a machine without a GUI and the default mode"
+            )
+        home_all(linuxcnc_stub)
+        send_mode_command(linuxcnc_stub, linuxcnc_pb2.MODE_MDI)
+        wait_for_condition(
+            linuxcnc_stub,
+            lambda s: s.task.task_mode == linuxcnc_pb2.MODE_MDI,
+            description="MDI mode for the refused lines",
+        )
+        status_before = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
+        last_sequence_before = status_before.errors[-1].sequence if status_before.errors else 0
+
+        seconds_per_line = []
+        try:
+            for _ in range(ERRORS_PAST_A_FULL_QUEUE):
+                started = time.monotonic()
+                # An unknown M code: the interpreter refuses it and posts an error.
+                response = linuxcnc_stub.SendCommand(linuxcnc_pb2.LinuxCNCCommand(
+                    mdi=linuxcnc_pb2.MdiCommand(command="M999")
+                ), timeout=30)
+                assert response.HasField("linuxcnc_serial"), response.error_message
+                linuxcnc_stub.WaitComplete(linuxcnc_pb2.WaitCompleteRequest(
+                    linuxcnc_serial=response.linuxcnc_serial, timeout=20
+                ), timeout=30)
+                seconds_per_line.append(time.monotonic() - started)
+        finally:
+            # A refused MDI line leaves the task's state RCS_ERROR until the
+            # next command; a mode change that succeeds clears it for the
+            # tests that follow.
+            send_mode_command(linuxcnc_stub, linuxcnc_pb2.MODE_MANUAL)
+            wait_complete(linuxcnc_stub)
+
+        assert max(seconds_per_line) < MAX_SECONDS_FOR_A_REFUSED_MDI_LINE, (
+            f"slowest refused line took {max(seconds_per_line):.2f} s: "
+            f"{[round(seconds, 2) for seconds in seconds_per_line]}"
+        )
+        # The server's reader polls every 50 ms, so the last message can
+        # still be on its way into the buffer.
+        wait_for_condition(
+            linuxcnc_stub,
+            lambda status: bool(status.errors) and (
+                status.errors[-1].sequence - last_sequence_before >= ERRORS_PAST_A_FULL_QUEUE
+            ),
+            description=f"{ERRORS_PAST_A_FULL_QUEUE} new messages in status.errors",
+        )
+
+
 # ---------------------------------------------------------------------------
 # HAL Tests
 # ---------------------------------------------------------------------------
@@ -821,6 +889,8 @@ class TestE2EServerInfo:
         assert server_info.linuxcnc_connected
         assert server_info.linuxcnc_version != ""
         assert server_info.linuxcnc_version == status.version
+        # Connected, so a server started with "auto" has decided.
+        assert server_info.error_channel_mode in ("on-demand", "always", "off")
 
 
 @pytest.mark.e2e
