@@ -1652,3 +1652,78 @@ class TestLinuxCNCGone:
                     sent.append(batch)
 
             assert sent == []
+
+    @pytest.mark.parametrize("failing_read", ["get_info_pins", "get_value"])
+    def test_watch_values_whose_first_read_fails_as_linuxcnc_is_found_gone(
+        self, mock_hal_module, failing_read
+    ):
+        """Not INTERNAL ("Cannot read HAL") nor INVALID_ARGUMENT for a valid name."""
+        with patch.dict(sys.modules, {"hal": mock_hal_module}):
+            import importlib
+            hal_service = importlib.import_module("linuxcnc_grpc.hal_service")
+            from linuxcnc_pb import hal_pb2
+
+            service = hal_service.HalServiceServicer()
+
+            def read_that_fails_as_linuxcnc_is_found_gone(*arguments):
+                service.declare_linuxcnc_gone()
+                raise RuntimeError("HAL is going away")
+
+            getattr(mock_hal_module, failing_read).side_effect = (
+                read_that_fails_as_linuxcnc_is_found_gone
+            )
+            context = self._context_whose_abort_raises()
+
+            with pytest.raises(Exception, match="aborted"):
+                list(service.WatchValues(hal_pb2.WatchRequest(names=["axis.x.pos-cmd"]), context))
+
+            context.abort.assert_called_once_with(
+                grpc.StatusCode.UNAVAILABLE, hal_service.LINUXCNC_GONE_MESSAGE
+            )
+            context.set_trailing_metadata.assert_called_once_with(
+                (("linuxcnc-grpc-reason", "linuxcnc-gone"),)
+            )
+
+    def test_unary_rpc_whose_read_fails_as_linuxcnc_is_found_gone(self, mock_hal_module):
+        with patch.dict(sys.modules, {"hal": mock_hal_module}):
+            import importlib
+            hal_service = importlib.import_module("linuxcnc_grpc.hal_service")
+            from linuxcnc_pb import hal_pb2
+
+            service = hal_service.HalServiceServicer()
+
+            def read_that_fails_as_linuxcnc_is_found_gone():
+                service.declare_linuxcnc_gone()
+                raise RuntimeError("HAL is going away")
+
+            mock_hal_module.get_info_pins.side_effect = read_that_fails_as_linuxcnc_is_found_gone
+            context = self._context_whose_abort_raises()
+
+            with pytest.raises(Exception, match="aborted"):
+                service.GetSystemStatus(hal_pb2.GetSystemStatusRequest(), context)
+
+            context.abort.assert_called_once_with(
+                grpc.StatusCode.UNAVAILABLE, hal_service.LINUXCNC_GONE_MESSAGE
+            )
+
+    def test_stream_status_whose_reads_fail_as_linuxcnc_is_found_gone(self, mock_hal_module):
+        with patch.dict(sys.modules, {"hal": mock_hal_module}):
+            import importlib
+            hal_service = importlib.import_module("linuxcnc_grpc.hal_service")
+            from linuxcnc_pb import hal_pb2
+
+            service = hal_service.HalServiceServicer()
+
+            def read_that_fails_as_linuxcnc_is_found_gone():
+                service.declare_linuxcnc_gone()
+                raise RuntimeError("HAL is going away")
+
+            mock_hal_module.get_info_pins.side_effect = read_that_fails_as_linuxcnc_is_found_gone
+            context = self._context_whose_abort_raises()
+
+            with pytest.raises(Exception, match="aborted"):
+                list(service.StreamStatus(hal_pb2.HalStreamStatusRequest(interval_ms=1), context))
+
+            context.abort.assert_called_once_with(
+                grpc.StatusCode.UNAVAILABLE, hal_service.LINUXCNC_GONE_MESSAGE
+            )

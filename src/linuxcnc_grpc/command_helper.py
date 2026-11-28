@@ -429,6 +429,23 @@ class HelperCommandChannel:
 
     def _process_admitted_for_this_message(self) -> "_HelperProcess":
         """
+        As _decide_process_for_this_message, but a refusal on a closed
+        channel also ends the helper it may have prepared: close() can have
+        given up waiting for _process_lock while the helper was being
+        started, and nothing else would end that idle helper then (no reply
+        is awaited, restart_if_lost() does nothing on a closed channel). It
+        ends without destroying its channel objects, as every helper does.
+        Caller holds _process_lock.
+        """
+        try:
+            return self._decide_process_for_this_message()
+        except CommandNotHandedOver:
+            if self._closed:
+                self._end_idle_process()
+            raise
+
+    def _decide_process_for_this_message(self) -> "_HelperProcess":
+        """
         The helper the next request goes to, as the admission gate decides.
         Caller holds _process_lock and writes the request right after.
 

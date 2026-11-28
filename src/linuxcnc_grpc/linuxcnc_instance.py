@@ -45,6 +45,10 @@ DEFAULT_NML_BUFFER_KEYS = {
 }
 
 
+# Whether a segment table of another IPC namespace has been logged already.
+_foreign_segment_table_reported = False
+
+
 class LinuxCNCSegmentKeys(NamedTuple):
     """
     The System V keys of LinuxCNC's shared memory, as far as they are known.
@@ -271,9 +275,11 @@ def removed_segment_descriptions(
                 f"{segment_name}: removed", key_at_attach in linuxcnc_keys.certain_keys
             ))
     if status_key is not None:
+        # Only attached segments the table lists: one it does not list says
+        # nothing (see above), also not that the status segment was replaced.
         attached_status_ids = [
             segment_id for segment_id, key_at_attach in attached_segments.items()
-            if key_at_attach == status_key
+            if key_at_attach == status_key and segment_id in segment_table
         ]
         current_status_ids = [
             segment_id for segment_id, entry in segment_table.items()
@@ -306,5 +312,20 @@ def gone_linuxcnc_segments(
         segment_table = read_segment_table(segments_path)
     except (OSError, ValueError) as read_error:
         logger.debug(f"Shared memory segments cannot be checked: {read_error}")
+        return None
+    if attached_segments and not any(
+        segment_id in segment_table for segment_id in attached_segments
+    ):
+        # An attached segment cannot vanish, so a table that lists none of
+        # them describes another IPC namespace (a container that shares
+        # /proc but not IPC, say). Nothing in it can be compared.
+        global _foreign_segment_table_reported
+        if not _foreign_segment_table_reported:
+            _foreign_segment_table_reported = True
+            logger.warning(
+                f"{segments_path} lists none of the {len(attached_segments)} shared memory "
+                "segments this process has attached; it describes another IPC namespace, so "
+                "the shared memory check is skipped"
+            )
         return None
     return removed_segment_descriptions(attached_segments, segment_table, linuxcnc_keys)

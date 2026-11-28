@@ -3396,3 +3396,47 @@ class TestStopsWithoutASerialOrAStatus:
         assert response.status == linuxcnc_pb2.RCS_ERROR
         assert response.not_sent
         assert service._command_channel.calls == []
+
+
+class TestNoHelperLeftAfterARefusalOnAClosedChannel:
+    def test_helper_prepared_during_the_transition_is_ended(
+        self, helper_service, helper_stand_in, service_module
+    ):
+        """
+        LinuxCNC is found gone during a helper start in the hand-over, and
+        close() then gives up waiting for the channel's lock (the start holds
+        it). The refusal that follows must end the idle helper it prepared.
+        """
+        helper_service.SendCommand(mode_command(), active_context())
+        channel = helper_service._command_channel
+        started_process_ids = []
+        real_begin_command = HelperCommandChannel.begin_command
+        real_start_process = HelperCommandChannel._start_process
+
+        def begin_command_then_lose_the_helper(channel_object):
+            real_begin_command(channel_object)
+            if channel_object._process is not None:
+                kill_the_helper(helper_service)
+
+        def start_process_while_linuxcnc_is_found_gone_and_closed(channel_object):
+            helper_service._declare_linuxcnc_gone("found during the helper start")
+            # As the reporting thread does; it times out on the lock this
+            # thread holds, after marking the channel closed.
+            channel_object.close()
+            real_start_process(channel_object)
+            started_process_ids.append(channel_object._process.process_id)
+
+        mdi = linuxcnc_pb2.LinuxCNCCommand(mdi=linuxcnc_pb2.MdiCommand(command="G0 X1"))
+        with patch.object(HelperCommandChannel, "begin_command", begin_command_then_lose_the_helper), \
+                patch.object(
+                    HelperCommandChannel, "_start_process",
+                    start_process_while_linuxcnc_is_found_gone_and_closed,
+                ), patch.object(service_module.threading.Thread, "start"):
+            response = helper_service.SendCommand(mdi, active_context())
+
+        assert response.not_sent
+        assert channel.closed
+        (prepared_process_id,) = started_process_ids
+        assert channel._process is None
+        assert not process_exists(prepared_process_id)
+        assert [name for name, _ in helper_stand_in.calls()] == ["mode"]

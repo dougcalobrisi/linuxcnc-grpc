@@ -319,3 +319,48 @@ class TestStatusBufferKey:
 
     def test_unreadable_ini_names_nothing(self, tmp_path):
         assert linuxcnc_instance.nml_files_named_in_ini(str(tmp_path / "missing.ini")) == []
+
+
+class TestSegmentTableOfAnotherNamespace:
+    def test_a_status_shmid_the_table_does_not_list_is_no_replacement(self, tmp_path):
+        """
+        The table lists the other segments, and under the status key a
+        different shmid, but not the status segment this process has: not
+        evidence that it was replaced.
+        """
+        segments = SEGMENTS_HEADER + "".join([
+            segment_line(0x3EA, 55, "700"),
+            segment_line(0x3EB, 28, "700"),
+            segment_line(0x48484C34, 23, "600"),
+            segment_line(0x48414C32, 24, "600"),
+        ])
+
+        gone = linuxcnc_instance.gone_linuxcnc_segments(
+            keys_read_from(tmp_path), write(tmp_path, "maps", SERVER_MAPS),
+            write(tmp_path, "shm", segments),
+        )
+
+        assert gone == []
+
+    def test_a_table_listing_none_of_the_attached_segments_skips_the_check(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        """Another IPC namespace: its own LinuxCNC's status segment under the same key."""
+        monkeypatch.setattr(linuxcnc_instance, "_foreign_segment_table_reported", False)
+        foreign_segments = SEGMENTS_HEADER + "".join([
+            segment_line(0x3EA, 9001, "700"),
+            segment_line(0, 9002, "1600", nattch=1),
+        ])
+        maps_path = write(tmp_path, "maps", SERVER_MAPS)
+        segments_path = write(tmp_path, "shm", foreign_segments)
+
+        with caplog.at_level("WARNING"):
+            first = linuxcnc_instance.gone_linuxcnc_segments(
+                keys_read_from(tmp_path), maps_path, segments_path
+            )
+            second = linuxcnc_instance.gone_linuxcnc_segments(
+                keys_read_from(tmp_path), maps_path, segments_path
+            )
+
+        assert first is None and second is None
+        assert caplog.text.count("describes another IPC namespace") == 1

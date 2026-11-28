@@ -79,18 +79,50 @@ LINUXCNC_GONE_MESSAGE = (
 )
 
 
+class _ContextReportingGoneFirst:
+    """
+    A servicer context whose abort() answers UNAVAILABLE with the
+    linuxcnc-gone reason, instead of the status it was given, once LinuxCNC
+    has been found gone.
+
+    A HAL read that fails because LinuxCNC is going away would otherwise
+    reach the client as INTERNAL ("Cannot read HAL") or INVALID_ARGUMENT (a
+    valid watched name reported as one that cannot be watched). Every other
+    attribute is the wrapped context's. abort() still raises as gRPC's does,
+    so the rule that an abort is never inside a try that could catch it is
+    unchanged.
+    """
+
+    def __init__(self, context: grpc.ServicerContext, linuxcnc_gone: threading.Event):
+        self._context = context
+        self._linuxcnc_gone = linuxcnc_gone
+
+    def abort(self, code, details):
+        if self._linuxcnc_gone.is_set():
+            self._context.set_trailing_metadata(((REASON_METADATA_KEY, REASON_LINUXCNC_GONE),))
+            return self._context.abort(grpc.StatusCode.UNAVAILABLE, LINUXCNC_GONE_MESSAGE)
+        return self._context.abort(code, details)
+
+    def __getattr__(self, attribute_name):
+        return getattr(self._context, attribute_name)
+
+
 def _not_answered_once_linuxcnc_is_gone(rpc_method):
     """
     A unary HAL RPC answers UNAVAILABLE (linuxcnc-gone) once LinuxCNC is
     gone: checked before it reads HAL and again before it returns what it
     read, since LinuxCNC can be found gone in between. Both checks are
     outside the method's own try blocks, so nothing there catches the abort.
+    An abort the method makes itself (a read that failed) reports the
+    reason first, through _ContextReportingGoneFirst.
     """
     @functools.wraps(rpc_method)
     def checked_rpc(self, request, context):
         if self._abort_if_linuxcnc_gone(context):
             return None
-        result = rpc_method(self, request, context)
+        result = rpc_method(
+            self, request, _ContextReportingGoneFirst(context, self._linuxcnc_gone)
+        )
         if self._abort_if_linuxcnc_gone(context):
             return None
         return result
@@ -643,6 +675,8 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
         interval = stream_interval_seconds(request.interval_ms)
         if self._abort_if_linuxcnc_gone(context):
             return
+        # Every abort below reports LinuxCNC being gone first.
+        context = _ContextReportingGoneFirst(context, self._linuxcnc_gone)
         cancelled = watch_for_cancellation(context)
         self._register_stream(cancelled)
         logger.info(f"StreamStatus started - interval={interval}s")
@@ -730,6 +764,9 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
 
         if self._abort_if_linuxcnc_gone(context):
             return
+        # Every abort below (a first read that failed included) reports
+        # LinuxCNC being gone first.
+        context = _ContextReportingGoneFirst(context, self._linuxcnc_gone)
         cancelled = watch_for_cancellation(context)
         self._register_stream(cancelled)
         try:

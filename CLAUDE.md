@@ -767,7 +767,10 @@ of this without re-measuring):
      HAL component is created by the other servicer and can be attached long before the
      connect (a measured survivor form attached the old HAL first), and a library can attach
      at any time. A segment the table does not list is not counted (an attached segment
-     cannot vanish, so such a table is not this process's view). **Keys read or guessed**:
+     cannot vanish, so such a table is not this process's view), also not by the
+     replacement check of the status segment. A table that lists none of the process's
+     attached segments describes another IPC namespace (a container sharing /proc but not
+     IPC): the check is skipped (logged once at warning level). **Keys read or guessed**:
      when no NML file can be read the stock keys are a guess; a removed segment matching only
      a guessed key is logged once at warning level and does not declare LinuxCNC gone (HAL's
      and RTAPI's keys are fixed, so certain; the other two triggers still work). The connect
@@ -820,7 +823,10 @@ of this without re-measuring):
   a helper ready can mean starting one (up to 5 s), and LinuxCNC can be found gone meanwhile.
   If the second answer differs it is acted on: a refusal refuses; a stop whose helper was
   prepared under the earlier answer gets another round (`MAX_ADMISSION_ROUNDS`, 3; the answer
-  changes at most once, so two suffice).
+  changes at most once, so two suffice). A refusal on a closed channel also ends the idle
+  helper it may have prepared: `close()` can have given up on `_process_lock` during the
+  start, and nothing else would end that helper (no reply is awaited, `restart_if_lost()`
+  does nothing on a closed channel).
   Answers: not gone → `ADMIT_THROUGH_CURRENT_HELPER`; gone and the command only stops
   things (`_sending_only_a_stop`, set under the command lock in `_send_in_turn`) →
   `ADMIT_THROUGH_FRESH_HELPER`: a helper that predates the decision is ended (commands go
@@ -859,6 +865,9 @@ of this without re-measuring):
   after the read and before yielding. The HAL unary RPCs are wrapped
   (`_not_answered_once_linuxcnc_is_gone`) to check before reading and again before
   returning; HAL `StreamStatus` and `WatchValues` check after reading and before yielding.
+  Their own aborts (a read that failed: "Cannot read HAL", "Cannot watch '<name>'") go
+  through `_ContextReportingGoneFirst`, so a read that fails as LinuxCNC is found gone is
+  answered `UNAVAILABLE` with `linuxcnc-gone`, not `INTERNAL` or `INVALID_ARGUMENT`.
 - Other measured facts worth keeping: LinuxCNC's command serial is one counter for all
   clients (two channels in a process and a second process: strictly increasing), and a
   process that never failed in-process can reconnect after a LinuxCNC restart.
