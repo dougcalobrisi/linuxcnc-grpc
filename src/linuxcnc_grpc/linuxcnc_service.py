@@ -45,6 +45,7 @@ from .command_helper import (
     HelperCommandChannel,
 )
 from . import linuxcnc_instance
+from . import nml_file
 
 logger = logging.getLogger(__name__)
 
@@ -64,9 +65,12 @@ MAX_WAIT_FOR_LINUXCNC_INTERVAL = 5.0  # seconds
 # os._exit, so its stat object is never destroyed (see _never_destroy): a
 # probe made while LinuxCNC is being restarted can hold the old status.
 REACHABILITY_PROBE_CODE = (
-    "import os\n"
+    "import os, sys\n"
     "try:\n"
     "    import linuxcnc\n"
+    # The server's private copy of the NML file, if it has one (see nml_file).
+    "    if len(sys.argv) > 1 and sys.argv[1]:\n"
+    "        linuxcnc.nmlfile = sys.argv[1]\n"
     "    s = linuxcnc.stat(); s.poll(); s.poll()\n"
     "except BaseException:\n"
     "    os._exit(1)\n"
@@ -107,6 +111,73 @@ LINUXCNC_INSTANCE_CHECK_INTERVAL = 2.0  # seconds
 # module nor the INI file names one.
 DEFAULT_NML_FILE = "/usr/share/linuxcnc/linuxcnc.nml"
 
+# What linuxcnc.stat().poll() raises once a read of the status buffer could
+# not get the buffer's semaphore in time (nml_file.STATUS_READ_TIMEOUT).
+# The read that timed out returns normally, with the data of the read
+# before it; the object then fails every later poll with this text, also
+# once the semaphore is free again (emcmodule.cc check_stat: valid() is
+# asked before every read, and NML::valid() stays false after the
+# CMS_MISC_ERROR that SHMEM::main_access records for a failed semaphore
+# wait). A new object reads normally. Measured on the 2.9.4 simulator.
+STATUS_READ_TIMED_OUT_ERROR = "emcStatusBuffer invalid err=5"
+# The same for the error channel: a read that timed out returns this kind
+# (emcmodule.cc Error_poll passes NML::read()'s -1 on as the message type,
+# with the text "unrecognized error -1"); it is not a LinuxCNC message.
+# Later polls raise ERROR_CHANNEL_INVALID_ERROR.
+TIMED_OUT_ERROR_KIND = -1
+ERROR_CHANNEL_INVALID_ERROR = "Error buffer invalid"
+# A status or error channel that cannot be read is replaced by a new one
+# (see _poll_status). Where the buffer's semaphore can be read (Linux, the
+# key known from the NML file; linuxcnc_instance.semaphore_value), a new
+# channel is tried as soon as the semaphore reads free, at most once per
+# CHANNEL_REPLACEMENT_FIRST_INTERVAL, also at once when the stall is found,
+# so a short hold costs about the hold. Otherwise, and while the semaphore
+# reads held, attempts follow a backoff: the first this long after the
+# failure, then twice the previous interval, up to the maximum. Each attempt
+# that is made while the task still holds the buffer makes a channel pinned
+# for the life of the process (about 56 KiB per status channel and 16 KiB
+# per error channel, measured) and holds the state lock for one read
+# timeout. The backoff makes 13 attempts in the first 14 minutes, 17 in the
+# first hour, then one every 10 minutes.
+CHANNEL_REPLACEMENT_FIRST_INTERVAL = 0.1  # seconds
+CHANNEL_REPLACEMENT_MAX_INTERVAL = 600.0  # seconds
+# While the semaphore reads held, a new channel would only time out too, so
+# attempts are made no closer together than this (and the backoff above
+# still grows to its maximum). They are made at all only in case the value
+# was misread, so a misread value cannot keep the status unreadable for
+# good.
+MIN_ATTEMPT_SPACING_WHILE_SEMAPHORE_HELD = 60.0  # seconds
+# Where the process holding the buffer cannot be checked (the semaphore or
+# its holder cannot be read), a stall that has made this many new channels
+# of one kind under the backoff without one that could be read (about 15
+# hours) is taken as LinuxCNC being gone (_declare_linuxcnc_gone): the
+# server stops, and a supervisor starts a fresh process, which waits
+# disconnected until the status can be read. Without the limit a task killed
+# while it held the buffer would keep the server making channels for good.
+# Where the holder is checked and alive (a task stopped in a debugger), the
+# limit only ends the backoff attempts; the server never stops on its own
+# then. Attempts made because the semaphore reads free do not count.
+MAX_CHANNELS_PER_STALL = 100
+# While the semaphore reads held, how often its holder is checked: the
+# process that took it (GETPID) must still exist. LinuxCNC's semaphores are
+# taken without SEM_UNDO, so a task killed or crashed while it held one
+# leaves it taken until LinuxCNC is restarted, and the status can never be
+# read again from this LinuxCNC: LinuxCNC is declared gone, once the same
+# holder has been found ended on two checks at least
+# SEMAPHORE_HOLDER_CONFIRM_INTERVAL apart with the semaphore held both times
+# (a dead holder keeps it held for good, so that costs about a second).
+SEMAPHORE_HOLDER_CHECK_INTERVAL = 1.0  # seconds
+SEMAPHORE_HOLDER_CONFIRM_INTERVAL = 1.0  # seconds
+# Channels made for stalls stay pinned until the process exits (about 56 KiB
+# per status channel, 16 KiB per error channel, measured), and nothing bounds
+# their total over the life of the process: a machine whose task often
+# holds a buffer past the read timeout keeps adding some. Every this many,
+# of either kind, a warning gives the total and the advice to raise
+# --status-read-timeout.
+STALL_CHANNELS_WARNING_STEP = 100
+STATUS_CHANNEL_KIB = 56
+ERROR_CHANNEL_KIB = 16
+
 # What the servicer keeps as LinuxCNC's version when the linuxcnc module does
 # not give one. LinuxCNCStatus.version reports it as it is (1.0 behaviour);
 # GetServerInfo reports an empty string instead.
@@ -129,6 +200,15 @@ LINUXCNC_GONE_MESSAGE = (
     "connect"
 )
 REASON_LINUXCNC_GONE = "linuxcnc-gone"
+# The UNAVAILABLE status of an RPC that needs LinuxCNC's status while the
+# status cannot be read (see _poll_status). LinuxCNC is still connected and
+# commands still go out; the server tries again on its own.
+STATUS_UNREADABLE_MESSAGE = (
+    "LinuxCNC's status cannot be read right now: LinuxCNC's task holds the "
+    "status buffer and is not running (stopped, for example). The server "
+    "keeps trying; try again later"
+)
+REASON_STATUS_UNREADABLE = "status-unreadable"
 
 # Input validation limits
 MAX_MDI_COMMAND_LENGTH = 10000  # characters
@@ -214,6 +294,115 @@ class _LinuxCNCFoundGone(Exception):
     """Leaves a status RPC's try block when LinuxCNC was found gone in it."""
 
 
+class StatusUnreadable(Exception):
+    """
+    LinuxCNC's status cannot be read right now (see _poll_status).
+
+    Not a linuxcnc.error on purpose: that one means the connection may be
+    lost and leads to a reconnect, which this is not.
+    """
+
+
+class _ChannelReplacement:
+    """
+    The state of one channel kind ("status", "error") while it cannot be
+    read: since when, when the next new channel may be made, how many were
+    made, and who holds the buffer (see CHANNEL_REPLACEMENT_FIRST_INTERVAL).
+    Guarded by the servicer's state lock.
+
+    Two kinds of attempt. One made because the semaphore reads free has its
+    own spacing, which starts at CHANNEL_REPLACEMENT_FIRST_INTERVAL and
+    doubles after each such attempt that still times out (a holder that
+    takes the semaphore again in the instant after each look), up to the
+    maximum; it does not count towards MAX_CHANNELS_PER_STALL. Any other
+    attempt follows the backoff schedule and counts.
+    """
+
+    def __init__(self, channel_description: str, read_timeout_description: str):
+        self.channel_description = channel_description
+        self.read_timeout_description = read_timeout_description
+        self.reset()
+
+    @property
+    def pending(self) -> bool:
+        """Whether the channel cannot be read and is waiting to be replaced."""
+        return self.unreadable_since is not None
+
+    def begin(self, now: float, failure_text: str) -> None:
+        """The channel just turned out to be unreadable."""
+        if self.pending:
+            return
+        self.unreadable_since = now
+        self.interval = CHANNEL_REPLACEMENT_FIRST_INTERVAL
+        self.next_attempt_time = now + self.interval
+        # A semaphore that reads free allows an attempt at once.
+        self.last_attempt_time = now - CHANNEL_REPLACEMENT_FIRST_INTERVAL
+        self.free_attempt_interval = CHANNEL_REPLACEMENT_FIRST_INTERVAL
+        logger.warning(
+            f"LinuxCNC's {self.channel_description} channel could not be read within "
+            f"{self.read_timeout_description} ({failure_text}): LinuxCNC's task holds the "
+            f"buffer and is not running. The channel is replaced once it can be read "
+            f"again; until then it is not read (no reconnect)"
+        )
+
+    def attempt_is_due(self, now: float, semaphore_value: int | None = None) -> bool:
+        """
+        Whether a new channel should be tried now. semaphore_value is the
+        buffer semaphore's value if it could be read, else None.
+        """
+        if semaphore_value is not None and semaphore_value > 0:
+            return now - self.last_attempt_time >= self.free_attempt_interval
+        if semaphore_value == 0:
+            return (
+                now >= self.next_attempt_time
+                and now - self.last_attempt_time >= MIN_ATTEMPT_SPACING_WHILE_SEMAPHORE_HELD
+            )
+        return now >= self.next_attempt_time
+
+    def record_attempt(self, now: float, semaphore_read_free: bool = False) -> None:
+        """A new channel is about to be made; schedule the attempt after it."""
+        self.channels_created += 1
+        self.last_attempt_time = now
+        if semaphore_read_free:
+            # If this one times out too, the next such attempt waits longer.
+            self.free_attempt_interval = min(
+                self.free_attempt_interval * 2, CHANNEL_REPLACEMENT_MAX_INTERVAL
+            )
+            return
+        self.scheduled_attempts += 1
+        self.interval = min(self.interval * 2, CHANNEL_REPLACEMENT_MAX_INTERVAL)
+        self.next_attempt_time = now + self.interval
+
+    def end(self, now: float) -> None:
+        """A new channel was read successfully and has taken the old one's place."""
+        if self.unreadable_since is not None:
+            logger.warning(
+                f"LinuxCNC's {self.channel_description} channel can be read again after "
+                f"{now - self.unreadable_since:.1f} s ({self.channels_created} new "
+                f"channel(s) made)"
+            )
+        self.reset()
+
+    def reset(self) -> None:
+        self.unreadable_since: float | None = None
+        self.interval = CHANNEL_REPLACEMENT_FIRST_INTERVAL
+        self.next_attempt_time = 0.0
+        self.last_attempt_time = 0.0
+        self.free_attempt_interval = CHANNEL_REPLACEMENT_FIRST_INTERVAL
+        # Every new channel made in this stall, and those made under the
+        # backoff schedule (the ones MAX_CHANNELS_PER_STALL counts).
+        self.channels_created = 0
+        self.scheduled_attempts = 0
+        # The process seen holding the buffer, when it was last checked,
+        # when it was first found to have exited (a second finding at least
+        # SEMAPHORE_HOLDER_CONFIRM_INTERVAL later confirms it), and whether
+        # the holder could be checked at all.
+        self.holder: "linuxcnc_instance.ProcessIdentity | None" = None
+        self.last_holder_check_time = 0.0
+        self.holder_found_ended_at: float | None = None
+        self.holder_checkable = False
+
+
 # linuxcnc channel objects this process must never destroy (see
 # _never_destroy). Also referenced here so they stay reachable.
 _CHANNELS_NEVER_DESTROYED: list = []
@@ -258,6 +447,15 @@ def _never_destroy(*linuxcnc_channels) -> None:
             # Not CPython: the list above still keeps it while the module
             # lives, which covers everything but the interpreter's shutdown.
             logger.warning(f"Could not pin a LinuxCNC channel for good: {reference_error}")
+
+
+def _is_timed_out_error_read(polled) -> bool:
+    """Whether an error channel poll result is a read that timed out, not a message."""
+    return (
+        isinstance(polled, tuple)
+        and len(polled) == 2
+        and _as_plain_int(polled[0]) == TIMED_OUT_ERROR_KIND
+    )
 
 
 def _only_stops_things(request: linuxcnc_pb2.LinuxCNCCommand) -> bool:
@@ -372,6 +570,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         on_connection_change: Callable[[bool], None] | None = None,
         on_unrecoverable: Callable[[str], None] | None = None,
         command_helper: bool = False,
+        status_read_timeout: float | None = nml_file.DEFAULT_STATUS_READ_TIMEOUT,
     ):
         """
         Initialize the service with real LinuxCNC connection.
@@ -412,6 +611,11 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 for a task that does not answer cannot stall this process.
                 If False (the default here; create_server turns it on),
                 they are sent from this process, as versions up to 1.0 did.
+            status_read_timeout: How long a status or error read waits for
+                LinuxCNC's buffer, in seconds, set in a private copy of
+                LinuxCNC's NML file (see nml_file). None leaves LinuxCNC's
+                own file alone, with its 10 s: a task stopped while it holds
+                the status buffer then stalls the whole server for that long.
 
         Raises:
             Exception: If require_linuxcnc is True and LinuxCNC is not
@@ -425,8 +629,40 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         # replaced under a command. A send can wait seconds for LinuxCNC's
         # task; nothing that only needs the state lock waits with it.
         # Order: command lock first, then state lock, never the reverse.
+        # Refused before anything is started (see nml_file for the range).
+        status_read_timeout = nml_file.checked_status_read_timeout(status_read_timeout)
         self._lock = threading.RLock()
         self._command_lock = threading.RLock()
+        # Before any channel exists in this process or a child: the private
+        # copy of the NML file with short status and error read timeouts
+        # (see nml_file). None if it could not be made; LinuxCNC's own file
+        # is used then.
+        if status_read_timeout is None:
+            self._nml_file_path = None
+            read_timeout_description = "LinuxCNC's own read timeout"
+            logger.warning(
+                "Reading LinuxCNC through its own NML file (--status-read-timeout off): a task "
+                "stopped while it holds the status buffer stalls the whole server for that "
+                "file's read timeout (10 s in LinuxCNC's stock file)"
+            )
+        else:
+            self._nml_file_path = nml_file.use_private_nml_file(linuxcnc, status_read_timeout)
+            read_timeout_description = (
+                f"{status_read_timeout:g} s" if self._nml_file_path is not None
+                else "LinuxCNC's own read timeout"
+            )
+        # The status and error channels while they cannot be read (guarded
+        # by self._lock; see _poll_status and _poll_error_channel).
+        self._status_replacement = _ChannelReplacement("status", read_timeout_description)
+        self._error_channel_replacement = _ChannelReplacement("error", read_timeout_description)
+        # Whether the INI file's NML file was compared with ours (_connect).
+        self._ini_nml_file_compared = False
+        # The NML buffers' keys, which are also their semaphores' keys, read
+        # from the NML file at connect; empty if it could not be read.
+        self._buffer_keys: dict[str, int] = {}
+        # Channels made for stalls over the life of the process, by kind
+        # (guarded by self._lock; see STALL_CHANNELS_WARNING_STEP).
+        self._stall_channels_made = {"status": 0, "error": 0}
         self._uses_command_helper = command_helper
         self._command_serial = 0
         self._connected = False
@@ -614,7 +850,9 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             # this fails before anything is tried in this process.
             new_helper_channel = None
             if self._uses_command_helper:
-                new_helper_channel = HelperCommandChannel(linuxcnc_error_type=linuxcnc.error)
+                new_helper_channel = HelperCommandChannel(
+                    linuxcnc_error_type=linuxcnc.error, nml_file_path=self._nml_file_path
+                )
                 new_helper_channel.admission_gate = self._admit_helper_message
                 new_helper_channel.start()
             connection_published = False
@@ -637,6 +875,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     # serial against a half-replaced connection.
                     # Each channel is pinned as soon as it exists, whether
                     # this connect succeeds or not (see _never_destroy).
+                    self._nml_file_path = nml_file.ensure_present(self._nml_file_path)
                     new_stat = linuxcnc.stat()
                     _never_destroy(new_stat)
                     new_command_channel = (
@@ -663,6 +902,10 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     self._latest_dispatch_record = None
                     self._issued_linuxcnc_serials.clear()
                     self._connection_generation += 1
+                    # The new channels were just read; none is waiting to be
+                    # replaced.
+                    self._status_replacement.reset()
+                    self._error_channel_replacement.reset()
                     connection_published = True
                     # In the same lock hold. The reader checks the mode
                     # once more under this lock right before it polls
@@ -676,8 +919,15 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     new_helper_channel.close()
             if isinstance(previous_command_channel, HelperCommandChannel):
                 previous_command_channel.close()
-            self._linuxcnc_segment_keys = self._find_linuxcnc_segment_keys(new_stat)
+            # The INI file's NML_FILE, read once (outside the state lock) for
+            # both the segment keys and the comparison with this server's file.
+            ini_nml_files = self._nml_files_named_in_ini(new_stat)
+            self._linuxcnc_segment_keys = self._find_linuxcnc_segment_keys(ini_nml_files)
             segment_keys = self._linuxcnc_segment_keys
+            self._buffer_keys = (
+                linuxcnc_instance.nml_buffer_keys(segment_keys.nml_file)
+                if segment_keys.nml_file is not None else {}
+            )
             if segment_keys.nml_file is not None:
                 logger.info(
                     f"Watching LinuxCNC's shared memory keys read from {segment_keys.nml_file}"
@@ -687,6 +937,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     "No NML file could be read; LinuxCNC's stock NML keys are a guess, so a "
                     "removed segment with one of them alone does not stop the server"
                 )
+            self._compare_nml_file_with_ini(new_stat, ini_nml_files)
             # The first look at the shared memory segments: a process that
             # attached HAL or the status of a LinuxCNC that was shutting down
             # finds out here, before it answers anything.
@@ -842,23 +1093,229 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         context.set_trailing_metadata(((REASON_METADATA_KEY, REASON_LINUXCNC_GONE),))
         context.abort(grpc.StatusCode.UNAVAILABLE, LINUXCNC_GONE_MESSAGE)
 
+    @staticmethod
+    def _abort_status_unreadable(context: grpc.ServicerContext) -> None:
+        """Abort with UNAVAILABLE: the status cannot be read right now."""
+        context.set_trailing_metadata(((REASON_METADATA_KEY, REASON_STATUS_UNREADABLE),))
+        context.abort(grpc.StatusCode.UNAVAILABLE, STATUS_UNREADABLE_MESSAGE)
+
     def _poll_status(self) -> None:
         """
-        Poll the status channel, counting failures. Caller holds self._lock.
+        Read the status channel, counting failures. Caller holds self._lock.
 
-        Every poll of self._stat goes through here. A failure other than
-        linuxcnc.error (the one failure that has its own reconnect path)
-        counts towards MAX_CONSECUTIVE_STATUS_POLL_FAILURES; a success
-        starts the count again. The exception is raised as it is either way.
+        Every read of self._stat goes through here, and self._stat holds
+        data from a read that succeeded whenever this returns normally.
+        A failure other than linuxcnc.error counts towards
+        MAX_CONSECUTIVE_STATUS_POLL_FAILURES; a success starts the count
+        again. linuxcnc.error is raised as it is (it has its own reconnect
+        path), except the one for a read that timed out:
+
+        If LinuxCNC's task stops while it holds the status buffer's
+        semaphore, a read waits nml_file.STATUS_READ_TIMEOUT and returns
+        normally with the data of the read before, and the object fails
+        every later poll with STATUS_READ_TIMED_OUT_ERROR (see there). So
+        every read is two polls: the second raises at once if the first
+        could not get the semaphore, however long it waited. The time a
+        poll took is not used to decide: a wait cut short by a signal ends
+        at once without data, and the second poll is exact either way.
+        Healthy, the second poll costs about a microsecond and normally
+        finds nothing new; if it is the one that times out, the data are
+        those of the first, a real read. Then the status is unreadable: this raises StatusUnreadable,
+        and so does every call until a new status channel has been read
+        twice without an error (_replace_status_channel; the first read of a
+        new object that times out leaves it all zero, without raising).
+        Nothing else changes: no reconnect, the dispatch records, issued
+        serials, connection generation, command helper and health stay as
+        they are, since LinuxCNC is still there and commands still go out.
+        StatusUnreadable does not count towards the failure limit.
         """
+        if self._status_replacement.pending:
+            self._replace_status_channel()
+            return
         try:
             self._stat.poll()
-        except linuxcnc.error:
+            self._stat.poll()
+        except linuxcnc.error as poll_error:
+            if str(poll_error) != STATUS_READ_TIMED_OUT_ERROR:
+                raise
+            self._status_replacement.begin(time.monotonic(), str(poll_error))
+        except Exception as poll_error:
+            self._count_failed_status_poll(poll_error)
+            raise
+        else:
+            self._consecutive_status_poll_failures = 0
+            return
+        # At once: if the hold is over already (the semaphore reads free), a
+        # new channel reads now and the stall costs only the read that timed
+        # out. Raises StatusUnreadable otherwise.
+        self._replace_status_channel()
+
+    def _buffer_semaphore_value(self, buffer_name: str) -> int | None:
+        """The value of an NML buffer's semaphore, or None if it cannot be read."""
+        buffer_key = self._buffer_keys.get(buffer_name)
+        if buffer_key is None:
+            return None
+        return linuxcnc_instance.semaphore_value(buffer_key)
+
+    def _replacement_attempt_allowed(
+        self, replacement: _ChannelReplacement, buffer_name: str, now: float
+    ) -> tuple[bool, bool]:
+        """
+        Whether a new channel may be tried now for a buffer that cannot be
+        read, and whether that attempt is one made because the semaphore
+        reads free. Caller holds self._lock.
+
+        Also ends a stall that cannot end: LinuxCNC is declared gone when the
+        process holding the buffer's semaphore has exited (confirmed twice;
+        see _check_semaphore_holder), or, only where the holder cannot be
+        checked at all, when MAX_CHANNELS_PER_STALL channels were made under
+        the backoff without one that could be read. With a holder that is
+        known to be alive (a task stopped in a debugger), the cap only stops
+        the backoff attempts: the server keeps answering status-unreadable
+        and tries again when the semaphore reads free.
+        """
+        semaphore_value = self._buffer_semaphore_value(buffer_name)
+        if semaphore_value == 0:
+            self._check_semaphore_holder(replacement, buffer_name, now)
+        else:
+            # Free or unreadable: nothing is held, or nothing can be said.
+            replacement.holder_found_ended_at = None
+            replacement.holder_checkable = False
+        if self._linuxcnc_gone_reason is not None:
+            return False, False
+        semaphore_reads_free = semaphore_value is not None and semaphore_value > 0
+        if not semaphore_reads_free and replacement.scheduled_attempts >= MAX_CHANNELS_PER_STALL:
+            if replacement.holder_checkable:
+                return False, False
+            self._declare_linuxcnc_gone(
+                f"LinuxCNC's {buffer_name} buffer has not been readable for "
+                f"{now - replacement.unreadable_since:.0f} s; {replacement.scheduled_attempts} "
+                "new channels were made without one that could be read, and the process "
+                "holding the buffer cannot be checked"
+            )
+            return False, False
+        return replacement.attempt_is_due(now, semaphore_value), semaphore_reads_free
+
+    def _count_channel_made_for_a_stall(self, channel_kind: str) -> None:
+        """
+        One more channel made for a stall, kept for the life of the process;
+        a warning every STALL_CHANNELS_WARNING_STEP of a kind. Caller holds
+        self._lock.
+        """
+        self._stall_channels_made[channel_kind] += 1
+        made = self._stall_channels_made[channel_kind]
+        if made % STALL_CHANNELS_WARNING_STEP:
+            return
+        kept_kib = (
+            self._stall_channels_made["status"] * STATUS_CHANNEL_KIB
+            + self._stall_channels_made["error"] * ERROR_CHANNEL_KIB
+        )
+        logger.warning(
+            f"{made} {channel_kind} channels have been made since the server started because "
+            f"LinuxCNC's {channel_kind} buffer could not be read in time ({self._stall_channels_made['status']} "
+            f"status and {self._stall_channels_made['error']} error channels, about "
+            f"{kept_kib / 1024:.1f} MiB kept until the server exits). If LinuxCNC's task is "
+            "running normally, raise --status-read-timeout"
+        )
+
+    def _check_semaphore_holder(
+        self, replacement: _ChannelReplacement, buffer_name: str, now: float
+    ) -> None:
+        """
+        While the buffer's semaphore reads held: whether the process that took
+        it still exists, at most every SEMAPHORE_HOLDER_CHECK_INTERVAL. The
+        holder is the process of the last operation on the semaphore
+        (GETPID); its start time, where /proc tells it, guards against a
+        reused process id, and a zombie counts as ended (it will never let
+        go). LinuxCNC is declared gone only on evidence found twice, at least
+        SEMAPHORE_HOLDER_CONFIRM_INTERVAL apart, with the semaphore reading
+        held and the same process recorded as holder both times: a short-lived
+        reader that held it at one look, then let go and exited, must not
+        stop a healthy server. Anything that cannot be told counts as alive:
+        a holder id of 0 (GETPID gives 0 for a process outside this PID
+        namespace) means the holder cannot be checked. Caller holds
+        self._lock, and has just read the value as 0.
+        """
+        if now - replacement.last_holder_check_time < SEMAPHORE_HOLDER_CHECK_INTERVAL:
+            return
+        replacement.last_holder_check_time = now
+        buffer_key = self._buffer_keys.get(buffer_name)
+        holder_process_id = (
+            linuxcnc_instance.semaphore_holder(buffer_key) if buffer_key is not None else None
+        )
+        if holder_process_id is None:
+            replacement.holder_checkable = False
+            replacement.holder_found_ended_at = None
+            return
+        replacement.holder_checkable = True
+        if replacement.holder is None or replacement.holder.process_id != holder_process_id:
+            replacement.holder = linuxcnc_instance.process_identity(holder_process_id)
+            replacement.holder_found_ended_at = None
+        if not linuxcnc_instance.process_has_ended(replacement.holder):
+            replacement.holder_found_ended_at = None
+            return
+        if replacement.holder_found_ended_at is None:
+            replacement.holder_found_ended_at = now
+            return
+        if now - replacement.holder_found_ended_at < SEMAPHORE_HOLDER_CONFIRM_INTERVAL:
+            return
+        self._declare_linuxcnc_gone(
+            f"the process that holds LinuxCNC's {buffer_name} buffer (pid "
+            f"{holder_process_id}) has exited without letting go of it, so it cannot be "
+            "read again from this LinuxCNC"
+        )
+
+    def _replace_status_channel(self) -> None:
+        """
+        Try a new status channel in place of one that cannot be read, if an
+        attempt is due (see CHANNEL_REPLACEMENT_FIRST_INTERVAL). Caller holds
+        self._lock.
+
+        The new object is pinned like every channel (_never_destroy), and so
+        is the one it replaces. It takes the old one's place only after two
+        polls that did not raise: the first read of a new object that times
+        out returns normally with all-zero data, and only the second poll
+        shows it. Raises StatusUnreadable while it cannot be read. A
+        linuxcnc.error from its first poll means LinuxCNC's status buffer
+        cannot be opened at all, which is a lost connection, not a stopped
+        task: it is raised as it is, so the RPC takes its reconnect path.
+        Any other exception counts as a failed status poll.
+        """
+        replacement = self._status_replacement
+        now = time.monotonic()
+        attempt_allowed, semaphore_read_free = self._replacement_attempt_allowed(
+            replacement, "emcStatus", now
+        )
+        if not attempt_allowed:
+            raise StatusUnreadable(STATUS_UNREADABLE_MESSAGE)
+        replacement.record_attempt(now, semaphore_read_free)
+        self._count_channel_made_for_a_stall("status")
+        self._nml_file_path = nml_file.ensure_present(self._nml_file_path)
+        new_stat = linuxcnc.stat()
+        _never_destroy(new_stat)
+        try:
+            new_stat.poll()
+        except linuxcnc.error as first_poll_error:
+            logger.error(
+                f"A new status channel cannot be read at all ({first_poll_error}); "
+                "treating it as a lost connection"
+            )
             raise
         except Exception as poll_error:
             self._count_failed_status_poll(poll_error)
             raise
+        try:
+            new_stat.poll()
+        except linuxcnc.error as second_poll_error:
+            if str(second_poll_error) != STATUS_READ_TIMED_OUT_ERROR:
+                raise
+            raise StatusUnreadable(STATUS_UNREADABLE_MESSAGE) from None
+        except Exception as poll_error:
+            self._count_failed_status_poll(poll_error)
+            raise
+        self._stat = new_stat
         self._consecutive_status_poll_failures = 0
+        replacement.end(time.monotonic())
 
     def _count_failed_status_poll(self, poll_error: Exception) -> None:
         """One more failed status poll; declares LinuxCNC gone at the limit."""
@@ -987,7 +1444,18 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 logger.exception("Closing the command helper channel failed")
         self._report_unrecoverable(error_text, already_logged=True)
 
-    def _find_linuxcnc_segment_keys(self, connected_stat) -> "linuxcnc_instance.LinuxCNCSegmentKeys":
+    @staticmethod
+    def _nml_files_named_in_ini(connected_stat) -> list[str]:
+        """The NML files the INI file the status names names (see nml_files_named_in_ini)."""
+        # LinuxCNC 2.8's status has no ini_filename.
+        ini_filename = getattr(connected_stat, "ini_filename", "")
+        if not isinstance(ini_filename, str) or not ini_filename:
+            return []
+        return linuxcnc_instance.nml_files_named_in_ini(ini_filename)
+
+    def _find_linuxcnc_segment_keys(
+        self, ini_nml_files: list[str]
+    ) -> "linuxcnc_instance.LinuxCNCSegmentKeys":
         """
         The keys of LinuxCNC's shared memory segments.
 
@@ -1001,13 +1469,49 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         down attached the old HAL), and an embedding program may attach
         segments of its own at any time.
         """
-        candidate_nml_files = [getattr(linuxcnc, "nmlfile", None)]
-        # LinuxCNC 2.8's status has no ini_filename.
-        ini_filename = getattr(connected_stat, "ini_filename", "")
-        if isinstance(ini_filename, str) and ini_filename:
-            candidate_nml_files.extend(linuxcnc_instance.nml_files_named_in_ini(ini_filename))
+        # LinuxCNC's file, not this process's copy of it (the keys are the
+        # same, but the log line names the file).
+        candidate_nml_files = [nml_file.source_nml_file_path(linuxcnc)]
+        candidate_nml_files.extend(ini_nml_files)
         candidate_nml_files.append(DEFAULT_NML_FILE)
         return linuxcnc_instance.linuxcnc_segment_keys(candidate_nml_files)
+
+    def _compare_nml_file_with_ini(self, connected_stat, ini_nml_files: list[str]) -> None:
+        """
+        Warn once if LinuxCNC's INI file names another NML file than the one
+        this server reads LinuxCNC through.
+
+        Before it connects the server knows the INI file only from
+        INI_FILE_NAME, which LinuxCNC's launcher sets for the programs it
+        starts; then the copy is made from the NML file that INI names (see
+        nml_file._source_nml_file). Otherwise it is made from the file the
+        linuxcnc module names (its nmlfile), and a different file named in
+        the INI the status reports is not followed, only warned about.
+        """
+        if self._ini_nml_file_compared:
+            return
+        self._ini_nml_file_compared = True
+        ini_filename = getattr(connected_stat, "ini_filename", "")
+        source_path = nml_file.source_nml_file_path(linuxcnc)
+        if not isinstance(ini_filename, str) or not ini_filename or source_path is None:
+            return
+        named_files = ini_nml_files
+        if not named_files:
+            return
+        try:
+            same_file = os.path.realpath(named_files[0]) == os.path.realpath(source_path)
+        except (OSError, ValueError):
+            return
+        if not same_file:
+            logger.warning(
+                f"LinuxCNC's INI file {ini_filename} names the NML file {named_files[0]}, "
+                f"but this server reads LinuxCNC's buffers as {source_path} describes them "
+                "(the linuxcnc module's nmlfile), and its short status read timeout is set "
+                "in a copy of that file. To use the INI's file, start the server from "
+                "LinuxCNC's environment (loadusr in a HAL file, or [APPLICATIONS]APP), which "
+                f"sets {nml_file.INI_FILE_ENVIRONMENT_VARIABLE}, or set "
+                f"{nml_file.INI_FILE_ENVIRONMENT_VARIABLE}={ini_filename} for the server"
+            )
 
     def _check_linuxcnc_instance(self) -> bool:
         """
@@ -1088,8 +1592,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 # Counted by _poll_status; an RPC that polls reports it.
                 logger.debug(f"Status poll of the instance watch failed: {poll_error}")
 
-    @staticmethod
-    def _linuxcnc_is_reachable() -> bool:
+    def _linuxcnc_is_reachable(self=None) -> bool:
         """
         Whether LinuxCNC is running, checked from a separate Python process.
 
@@ -1109,10 +1612,19 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         with LinuxCNC running and 15 ms without, on the simulator. This
         process only ever calls _connect() right after a child succeeded.
         A check that cannot be made counts as "not running".
+
+        The child opens its channel with this servicer's copy of the NML
+        file. Called on the class (no servicer), it uses the process's
+        newest copy.
         """
+        if self is not None:
+            self._nml_file_path = nml_file.ensure_present(self._nml_file_path)
+            private_nml_file = self._nml_file_path
+        else:
+            private_nml_file = nml_file.ensure_present(nml_file.private_nml_file_path())
         try:
             probe = subprocess.run(
-                [sys.executable, "-c", REACHABILITY_PROBE_CODE],
+                [sys.executable, "-c", REACHABILITY_PROBE_CODE, private_nml_file or ""],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1295,7 +1807,16 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         return False
 
     def _poll_error_channel(self):
-        """Read one message from LinuxCNC's error channel, for the error broker."""
+        """
+        Read one message from LinuxCNC's error channel, for the error broker.
+
+        Returns (kind, text) or None. A read that timed out is not a
+        message: LinuxCNC's module returns it as kind TIMED_OUT_ERROR_KIND
+        ("unrecognized error -1"), and the channel raises
+        ERROR_CHANNEL_INVALID_ERROR from then on. Both leave the channel to
+        be replaced (_replace_error_channel), as the status channel is, and
+        nothing is returned for them.
+        """
         with self._lock:
             # Nothing is read once close() has been called, also by a reader
             # that was waiting for the lock at the time.
@@ -1311,7 +1832,54 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             # the lock the connect holds while it decides, is current.
             if not self._error_broker.may_read_now():
                 return None
-            return self._error_channel.poll()
+            # A replacement's first poll takes a message like any poll, so it
+            # is made only under the same decision.
+            if self._error_channel_replacement.pending:
+                return self._replace_error_channel()
+            try:
+                polled = self._error_channel.poll()
+            except linuxcnc.error as poll_error:
+                if str(poll_error) != ERROR_CHANNEL_INVALID_ERROR:
+                    raise
+                self._error_channel_replacement.begin(time.monotonic(), str(poll_error))
+                return self._replace_error_channel()
+            if _is_timed_out_error_read(polled):
+                self._error_channel_replacement.begin(
+                    time.monotonic(), f"the read returned {polled!r}"
+                )
+                return self._replace_error_channel()
+            return polled
+
+    def _replace_error_channel(self):
+        """
+        Try a new error channel in place of one that cannot be read, if an
+        attempt is due. Caller holds self._lock.
+
+        Its first poll takes a message from LinuxCNC's queue like any poll,
+        so a message it reads is returned, and the channel is in use from
+        then on. A read that timed out leaves it unused (pinned, as every
+        channel is) and returns None, as does an attempt that is not due. A
+        linuxcnc.error from the new channel is raised (the broker logs it
+        and waits); the next attempt is scheduled all the same.
+        """
+        replacement = self._error_channel_replacement
+        now = time.monotonic()
+        attempt_allowed, semaphore_read_free = self._replacement_attempt_allowed(
+            replacement, "emcError", now
+        )
+        if not attempt_allowed:
+            return None
+        replacement.record_attempt(now, semaphore_read_free)
+        self._count_channel_made_for_a_stall("error")
+        self._nml_file_path = nml_file.ensure_present(self._nml_file_path)
+        new_error_channel = linuxcnc.error_channel()
+        _never_destroy(new_error_channel)
+        polled = new_error_channel.poll()
+        if _is_timed_out_error_read(polled):
+            return None
+        self._error_channel = new_error_channel
+        replacement.end(time.monotonic())
+        return polled
 
     def _error_to_proto(self, buffered_error: BufferedError) -> linuxcnc_pb2.ErrorMessage:
         """Convert a message held by the error broker to its protobuf form."""
@@ -1646,6 +2214,23 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             )
             return BINDING_INDEX_BOUNDS[bound_name]
 
+    def _refuse_while_status_unreadable(self) -> None:
+        """
+        Raise StatusUnreadable if LinuxCNC's status cannot be read right now
+        (see _poll_status), for a command that has no index to check against
+        the status but should not go out unseen: home and unhome of all
+        joints. They are not stops, and a client cannot see the machine
+        meanwhile. Every other failure of the read is ignored here, so they
+        go out as before when the status is broken in another way.
+        """
+        with self._lock:
+            try:
+                self._poll_status()
+            except StatusUnreadable:
+                raise
+            except Exception as poll_error:
+                logger.debug(f"Status read before homing all joints failed: {poll_error}")
+
     def _validate_spindle_index(self, index: int) -> None:
         """Validate that a spindle index names a spindle the machine has."""
 
@@ -1819,6 +2404,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             return
         connection_polled = None
         linuxcnc_found_gone = False
+        status_unreadable = False
         try:
             with self._lock:
                 # Checked in the lock hold of the poll: LinuxCNC may have been
@@ -1829,6 +2415,9 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 else:
                     connection_polled = self._connection_snapshot()
                     return self._poll_and_map_status()
+        except StatusUnreadable:
+            # Aborted below, outside the try.
+            status_unreadable = True
         except linuxcnc.error as e:
             logger.error(f"LinuxCNC error in GetStatus: {e}")
             retry_failure_details = None
@@ -1838,6 +2427,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                         if self._linuxcnc_gone_reason is None:
                             return self._poll_and_map_status()
                         linuxcnc_found_gone = True
+                except StatusUnreadable:
+                    status_unreadable = True
                 except linuxcnc.error as retry_error:
                     logger.error(f"GetStatus failed after reconnect: {retry_error}")
                 except Exception as retry_error:
@@ -1848,6 +2439,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     )
             if linuxcnc_found_gone:
                 self._abort_linuxcnc_gone(context)
+            elif status_unreadable:
+                self._abort_status_unreadable(context)
             elif retry_failure_details is not None:
                 context.abort(grpc.StatusCode.INTERNAL, retry_failure_details)
             else:
@@ -1863,6 +2456,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         # catch it.
         if linuxcnc_found_gone:
             self._abort_linuxcnc_gone(context)
+        elif status_unreadable:
+            self._abort_status_unreadable(context)
 
     # =========================================================================
     # SendCommand RPC
@@ -2341,6 +2936,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         joint = request.home.joint
         if joint != -1:
             self._validate_joint_index(joint, is_joint=True)
+        else:
+            self._refuse_while_status_unreadable()
         self._command.home(joint)
         logger.info(f"Home command: joint={joint}")
 
@@ -2349,6 +2946,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         joint = request.unhome.joint
         if joint != -1:
             self._validate_joint_index(joint, is_joint=True)
+        else:
+            self._refuse_while_status_unreadable()
         self._command.unhome(joint)
         logger.info(f"Unhome command: joint={joint}")
 
@@ -2711,6 +3310,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
 
             result = None
             while True:
+                status_was_read = False
                 if not self._acquire_lock_until(deadline, context):
                     break
                 try:
@@ -2766,13 +3366,23 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                                 dispatch_record = self._latest_dispatch_record
                             awaited_outstanding_dispatch = None
                     if not command_still_being_sent:
-                        self._poll_status()
-                        echo_serial_number = self._stat.echo_serial_number
-                        task_rcs_state = self._stat.state
+                        try:
+                            self._poll_status()
+                        except StatusUnreadable:
+                            # LinuxCNC's task holds the status buffer and is
+                            # not running. No answer is made from a status
+                            # that cannot be read; the wait goes on with the
+                            # same command, and ends at its timeout (RCS_EXEC)
+                            # if the status stays unreadable that long.
+                            pass
+                        else:
+                            echo_serial_number = self._stat.echo_serial_number
+                            task_rcs_state = self._stat.state
+                            status_was_read = True
                 finally:
                     self._lock.release()
 
-                if not command_still_being_sent:
+                if status_was_read:
                     result = self._completion_state(
                         dispatch_record, echo_serial_number, task_rcs_state
                     )
@@ -2878,6 +3488,12 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                             break
                         connection_polled = self._connection_snapshot()
                         status = self._poll_and_map_status()
+                except StatusUnreadable:
+                    # No update this time: a status that cannot be read is
+                    # neither sent as it was last read nor as zeros. The
+                    # stream stays open and sends again once the status
+                    # can be read.
+                    status = None
                 except linuxcnc.error as e:
                     logger.error(f"LinuxCNC error in StreamStatus: {e}")
                     if not self._reconnect(connection_polled):
@@ -3261,6 +3877,11 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                         interpreter_state = LinuxCNCMapper(
                             self._stat, version=self._version
                         )._map_interp_state(self._stat.interp_state)
+            except StatusUnreadable:
+                # Only the poll is inside this try block; the outer one
+                # catches only ValueError and OSError, so the abort passes.
+                self._abort_status_unreadable(context)
+                return
             except linuxcnc.error as e:
                 logger.error(f"LinuxCNC error in ResolveFile: {e}")
                 context.abort(grpc.StatusCode.UNAVAILABLE, f"LinuxCNC unavailable: {e}")
@@ -3345,6 +3966,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         if self._abort_if_disconnected(context):
             return
         linuxcnc_found_gone = False
+        status_unreadable = False
         try:
             with self._lock:
                 # In the lock hold of the poll (see GetStatus).
@@ -3373,6 +3995,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 )
         except _LinuxCNCFoundGone:
             pass  # aborted below, outside the try
+        except StatusUnreadable:
+            status_unreadable = True  # aborted below, outside the try
         except linuxcnc.error as e:
             logger.error(f"LinuxCNC error in GetMachineConfig: {e}")
             context.abort(grpc.StatusCode.UNAVAILABLE, f"LinuxCNC unavailable: {e}")
@@ -3388,6 +4012,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             )
         if linuxcnc_found_gone:
             self._abort_linuxcnc_gone(context)
+        elif status_unreadable:
+            self._abort_status_unreadable(context)
 
     # =========================================================================
     # GetServerInfo RPC

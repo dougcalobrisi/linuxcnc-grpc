@@ -18,9 +18,13 @@ Everything here is a pure function of the files it is given, so it can be
 tested with made-up file contents. Nothing here imports ``linuxcnc``.
 """
 
+import ctypes
 import logging
 import os
+import sys
 from typing import Iterable, NamedTuple
+
+from . import nml_file as nml_file_reader
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +51,12 @@ DEFAULT_NML_BUFFER_KEYS = {
 
 # Whether a segment table of another IPC namespace has been logged already.
 _foreign_segment_table_reported = False
+# semctl's commands on Linux (linux/sem.h): the process that made the last
+# operation on the semaphore, and the semaphore's value.
+SEMCTL_GETPID = 11
+SEMCTL_GETVAL = 12
+# The C library, loaded on first use; False once it turned out unusable.
+_c_library = None
 
 
 class LinuxCNCSegmentKeys(NamedTuple):
@@ -142,34 +152,15 @@ def nml_buffer_keys(nml_file_path: str) -> dict[str, int]:
     """
     The shared memory key of every SHMEM buffer an NML file names.
 
-    A buffer line reads ``B <name> <type> <host> <size> <neutral> <rpc>
-    <buffer number> <max processes> <key> ...``, for example ``B emcStatus
-    SHMEM localhost 20480 0 0 2 16 1002 TCP=5005 xdr``. Returns an empty
-    dict if the file cannot be read or names no such buffer; a line that
-    cannot be parsed is left out.
-
-    As LinuxCNC's own reader (cms_cfg.cc, 2.8 and 2.9): a line that starts
-    with white space or "#" is skipped, and the type is compared without
-    regard to case. That reader joins a line with the next only when the
-    last character it read is a backslash; fgets keeps the newline, so a
-    backslash before a line break does not continue a line there, and this
-    reader does not join lines either.
+    Read as LinuxCNC's own reader reads it (nml_file.buffer_keys, the one
+    parser of NML files in this package). Returns an empty dict if the file
+    cannot be read or names no such buffer.
     """
-    buffer_keys: dict[str, int] = {}
     try:
-        with open(nml_file_path) as nml_file:
-            for buffer_line in nml_file:
-                if not buffer_line or buffer_line[0] in " \t\r\n#":
-                    continue
-                fields = buffer_line.split()
-                if len(fields) >= 10 and fields[0] == "B" and fields[2].upper() == "SHMEM":
-                    try:
-                        buffer_keys[fields[1]] = int(fields[9])
-                    except ValueError:
-                        continue
-    except (OSError, UnicodeDecodeError):
+        with open(nml_file_path, encoding="utf-8", errors="surrogateescape") as nml_file:
+            return nml_file_reader.buffer_keys(nml_file.read())
+    except OSError:
         return {}
-    return buffer_keys
 
 
 def status_buffer_key(nml_file_path: str) -> int | None:
@@ -203,37 +194,8 @@ def linuxcnc_segment_keys(nml_file_paths: Iterable) -> LinuxCNCSegmentKeys:
     )
 
 
-def nml_files_named_in_ini(ini_path: str) -> list[str]:
-    """
-    The NML files an INI file names, as LinuxCNC's start script looks them up.
-
-    The script reads ``[LINUXCNC] NML_FILE``, then ``[EMC] NML_FILE``. A
-    relative name is relative to the INI file's directory (the script runs
-    from there). Returns an empty list if the file cannot be read.
-    """
-    named_files: dict[str, str] = {}
-    current_section = ""
-    try:
-        with open(ini_path) as ini_file:
-            for ini_line in ini_file:
-                stripped_line = ini_line.strip()
-                if stripped_line.startswith("[") and "]" in stripped_line:
-                    current_section = stripped_line[1:stripped_line.index("]")].strip()
-                    continue
-                if current_section not in ("LINUXCNC", "EMC") or "=" not in stripped_line:
-                    continue
-                variable_name, _, value = stripped_line.partition("=")
-                if variable_name.strip() == "NML_FILE" and value.strip():
-                    # The first assignment in a section is the one used.
-                    named_files.setdefault(current_section, value.strip())
-    except (OSError, UnicodeDecodeError):
-        return []
-    ini_directory = os.path.dirname(ini_path)
-    return [
-        os.path.join(ini_directory, named_files[section])
-        for section in ("LINUXCNC", "EMC")
-        if section in named_files
-    ]
+# The INI reader lives with the NML file reader; kept under this name too.
+nml_files_named_in_ini = nml_file_reader.nml_files_named_in_ini
 
 
 def removed_segment_descriptions(
@@ -329,3 +291,108 @@ def gone_linuxcnc_segments(
             )
         return None
     return removed_segment_descriptions(attached_segments, segment_table, linuxcnc_keys)
+
+
+def _semctl(semaphore_key: int, command: int) -> int | None:
+    """semctl(semget(key), 0, command) through ctypes, or None (see semaphore_value)."""
+    global _c_library
+    if not sys.platform.startswith("linux") or _c_library is False:
+        return None
+    try:
+        if _c_library is None:
+            c_library = ctypes.CDLL(None, use_errno=True)
+            c_library.semget.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            c_library.semget.restype = ctypes.c_int
+            c_library.semctl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            c_library.semctl.restype = ctypes.c_int
+            _c_library = c_library
+        semaphore_id = _c_library.semget(ctypes.c_int(semaphore_key).value, 0, 0)
+        if semaphore_id < 0:
+            return None
+        result = _c_library.semctl(semaphore_id, 0, command)
+    except (OSError, AttributeError, TypeError, ValueError):
+        _c_library = False
+        return None
+    return result if result >= 0 else None
+
+
+def semaphore_holder(semaphore_key: int) -> int | None:
+    """
+    The process that made the last operation on the semaphore (GETPID), or
+    None if that cannot be read. While the semaphore's value is 0 that is
+    the process that took it: a process waiting for it has made no
+    operation yet, and LinuxCNC never uses SEM_UNDO (sem_flg 0 in _sem.c),
+    so a holder that dies leaves the value at 0 and its process id here.
+    """
+    holder_process_id = _semctl(semaphore_key, SEMCTL_GETPID)
+    return holder_process_id if holder_process_id else None
+
+
+class ProcessIdentity(NamedTuple):
+    """A process id and, where /proc tells it, the process's start time."""
+
+    process_id: int
+    start_time: str | None  # field 22 of /proc/<pid>/stat, in clock ticks
+
+
+def _process_stat_fields(process_id: int, proc_directory: str) -> list[str] | None:
+    """The fields of /proc/<pid>/stat after the command name (field 3 on), or None."""
+    try:
+        with open(os.path.join(proc_directory, str(process_id), "stat")) as stat_file:
+            stat_line = stat_file.read()
+    except OSError:
+        return None
+    # The command name (field 2) is in parentheses and may contain spaces.
+    return stat_line[stat_line.rfind(")") + 2:].split()
+
+
+def process_start_time(process_id: int, proc_directory: str = "/proc") -> str | None:
+    """Field 22 of /proc/<pid>/stat (the start time), or None if it cannot be read."""
+    fields_after_name = _process_stat_fields(process_id, proc_directory)
+    # Field 3 is the first after the name, so field 22 is index 19.
+    return fields_after_name[19] if fields_after_name and len(fields_after_name) > 19 else None
+
+
+def process_is_zombie(process_id: int, proc_directory: str = "/proc") -> bool:
+    """Whether field 3 of /proc/<pid>/stat (the state) is Z; False if it cannot be read."""
+    fields_after_name = _process_stat_fields(process_id, proc_directory)
+    return bool(fields_after_name) and fields_after_name[0] == "Z"
+
+
+def process_identity(process_id: int, proc_directory: str = "/proc") -> ProcessIdentity:
+    return ProcessIdentity(process_id, process_start_time(process_id, proc_directory))
+
+
+def process_has_ended(identity: ProcessIdentity, proc_directory: str = "/proc") -> bool:
+    """
+    Whether the process is certainly gone: kill(pid, 0) says no such
+    process, a process with that id now has another start time (the id was
+    reused), or it is a zombie (it has exited and will never let go of a
+    semaphore). Anything that cannot be told counts as "still there".
+    """
+    try:
+        os.kill(identity.process_id, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False  # it exists (no permission to signal it), or cannot tell
+    if process_is_zombie(identity.process_id, proc_directory):
+        return True
+    if identity.start_time is None:
+        return False
+    current_start_time = process_start_time(identity.process_id, proc_directory)
+    return current_start_time is not None and current_start_time != identity.start_time
+
+
+def semaphore_value(semaphore_key: int) -> int | None:
+    """
+    The value of the System V semaphore with this key, or None if it cannot
+    be read (not Linux, no such semaphore, no C library through ctypes).
+
+    LinuxCNC guards each NML buffer with a semaphore of the buffer's own key
+    (SHMEM::open in shmem.cc creates it with the shared memory's key) used
+    as a mutex: 1 while free, 0 while a process holds it. Reading the value
+    takes nothing from anyone. It is only a hint, never a reason to trust a
+    channel: the value can change right after it was read.
+    """
+    return _semctl(semaphore_key, SEMCTL_GETVAL)

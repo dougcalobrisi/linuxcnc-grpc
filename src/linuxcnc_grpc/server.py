@@ -28,6 +28,15 @@ from .health_service import HealthServicer, health_watcher_limit
 from .linuxcnc_service import MAX_UPLOAD_SIZE, LinuxCNCServiceServicer
 from .error_broker import ERROR_CHANNEL_AUTO, ERROR_CHANNEL_MODES
 from .hal_service import HalServiceServicer
+from .nml_file import (
+    DEFAULT_STATUS_READ_TIMEOUT,
+    MAX_STATUS_READ_TIMEOUT,
+    MIN_STATUS_READ_TIMEOUT,
+    checked_status_read_timeout,
+)
+
+# The --status-read-timeout value that leaves LinuxCNC's own NML file alone.
+STATUS_READ_TIMEOUT_OFF = "off"
 
 # Upload cap plus 1 MB for the filename and protobuf framing.
 MAX_RECEIVE_MESSAGE_BYTES = MAX_UPLOAD_SIZE + 1024 * 1024
@@ -79,6 +88,7 @@ def create_server(
     require_linuxcnc: bool = False,
     on_unrecoverable: Callable[[str], None] | None = None,
     command_helper: bool = True,
+    status_read_timeout: float | None = DEFAULT_STATUS_READ_TIMEOUT,
 ) -> grpc.Server:
     """
     Create and configure the gRPC server.
@@ -112,6 +122,11 @@ def create_server(
             so a send that waits for a LinuxCNC task that does not answer
             cannot stall the server. If False, commands are sent from the
             server's own process, as versions up to 1.0 did
+        status_read_timeout: How long a status or error read waits for
+            LinuxCNC's buffer, in seconds (a private copy of LinuxCNC's NML
+            file sets it). None uses LinuxCNC's own NML file unchanged: a
+            task stopped while it holds the status buffer then stalls the
+            whole server for that file's timeout (10 s in the stock file)
 
     Returns:
         Configured gRPC server (not yet started), with the port bound.
@@ -125,6 +140,8 @@ def create_server(
     server keeps its port until the process exits or the object is
     collected.
     """
+    # Refused before anything is built (see nml_file for the range).
+    status_read_timeout = checked_status_read_timeout(status_read_timeout)
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=max_workers),
         interceptors=[_RequestLoggingInterceptor()],
@@ -183,6 +200,7 @@ def create_server(
             on_connection_change=report_linuxcnc_connection,
             on_unrecoverable=on_unrecoverable,
             command_helper=command_helper,
+            status_read_timeout=status_read_timeout,
         )
         linuxcnc_pb2_grpc.add_LinuxCNCServiceServicer_to_server(linuxcnc_servicer, server)
         hal_servicer = HalServiceServicer()
@@ -277,6 +295,7 @@ def serve(
     error_channel_mode: str = ERROR_CHANNEL_AUTO,
     require_linuxcnc: bool = False,
     command_helper: bool = True,
+    status_read_timeout: float | None = DEFAULT_STATUS_READ_TIMEOUT,
 ):
     """
     Start the gRPC server and run until interrupted.
@@ -291,12 +310,16 @@ def serve(
         require_linuxcnc: Fail instead of waiting if LinuxCNC is not running
         command_helper: Send commands through a helper process (see
             create_server)
+        status_read_timeout: Seconds a status or error read waits, or None
+            for LinuxCNC's own NML file (see create_server)
 
     Raises:
         UnrecoverableConnectionError: after stopping the server, if this
             process can no longer connect to LinuxCNC, or the LinuxCNC it
             was attached to is gone, and it has to be restarted.
     """
+    # Refused before anything is built (see nml_file for the range).
+    status_read_timeout = checked_status_read_timeout(status_read_timeout)
     # Handle shutdown signals gracefully. The handler only records the
     # request: it runs in the main thread between two instructions of whatever
     # that thread was doing, so anything that takes a lock there (stopping the
@@ -340,6 +363,7 @@ def serve(
             require_linuxcnc=require_linuxcnc,
             on_unrecoverable=record_unrecoverable_error,
             command_helper=command_helper,
+            status_read_timeout=status_read_timeout,
         )
 
         server.start()
@@ -409,6 +433,20 @@ def serve(
         )
 
 
+def parse_status_read_timeout(value: str) -> float | None:
+    """--status-read-timeout: seconds from 0.01 to 3600, or "off" (None)."""
+    if value.strip().lower() == STATUS_READ_TIMEOUT_OFF:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number of seconds or 'off': {value!r}") from None
+    try:
+        return checked_status_read_timeout(seconds)
+    except ValueError as range_error:
+        raise argparse.ArgumentTypeError(str(range_error)) from None
+
+
 def main():
     """Main entry point."""
     parser = argparse.ArgumentParser(
@@ -466,6 +504,22 @@ def main():
         ),
     )
     parser.add_argument(
+        "--status-read-timeout",
+        type=parse_status_read_timeout,
+        default=DEFAULT_STATUS_READ_TIMEOUT,
+        metavar="SECONDS|off",
+        help=(
+            "How long a read of LinuxCNC's status or error buffer waits for the "
+            f"buffer's lock, {MIN_STATUS_READ_TIMEOUT:g} to {MAX_STATUS_READ_TIMEOUT:g} s "
+            f"(default {DEFAULT_STATUS_READ_TIMEOUT:g}; set in a private copy "
+            "of LinuxCNC's NML file). Raise it if 'status-unreadable' appears while "
+            "LinuxCNC's task is running: the default was chosen against a 36 ms maximum "
+            "measured on a simulator. 'off' uses LinuxCNC's own NML file unchanged, as "
+            "1.0 did: a task stopped while it holds the status buffer then stalls the "
+            "whole server for 10 s per read"
+        ),
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Enable debug logging"
@@ -485,6 +539,7 @@ def main():
             error_channel_mode=args.error_channel,
             require_linuxcnc=args.require_linuxcnc,
             command_helper=not args.in_process_commands,
+            status_read_timeout=args.status_read_timeout,
         )
     except Exception as e:
         logger.error(f"Server error: {e}")

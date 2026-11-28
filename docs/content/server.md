@@ -65,6 +65,7 @@ python -m linuxcnc_grpc.server --host 0.0.0.0 --port 50051
 | `--nc-files` | `/home/linuxcnc/linuxcnc/nc_files` | Directory for G-code file operations |
 | `--error-channel` | `auto` | When to read LinuxCNC's error channel: `auto`, `on-demand`, `always` or `off`. `auto` reads as `on-demand` when the INI file's `[DISPLAY]DISPLAY` is a GUI that reads LinuxCNC's errors itself, and as `always` otherwise. See [Error messages and the GUI](#error-messages-and-the-gui) |
 | `--require-linuxcnc` | off | Exit with an error if LinuxCNC is not running at startup, as versions up to 1.0 did. See [Starting before LinuxCNC](#starting-before-linuxcnc) |
+| `--status-read-timeout SECONDS\|off` | 0.1 | How long a read of LinuxCNC's status or error buffer waits for the buffer's lock. `off` uses LinuxCNC's own NML file unchanged, as 1.0 did. See [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status) |
 | `--in-process-commands` | off | Send commands to LinuxCNC from the server's own process, as versions up to 1.0 did, instead of from its command helper process. See [A LinuxCNC task that does not respond](#a-linuxcnc-task-that-does-not-respond) |
 | `--debug` | off | Enable debug logging |
 
@@ -357,7 +358,11 @@ for the task to confirm it, for at most 5 seconds (a fixed value built into
 LinuxCNC). After that it returns without an error. So `SendCommand` answers
 after about 5 seconds (5.01 s measured), or 10 seconds for a command sent as
 two LinuxCNC messages such as `coolant` (10.02 s), with `RCS_DONE`, a
-`linuxcnc_serial` and `acknowledged` false.
+`linuxcnc_serial` and `acknowledged` false. If the task was stopped while it
+held the status buffer (see
+[A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status)),
+the answer comes after 5.0 to 5.1 s with `acknowledged` unset, since the
+status cannot be read to tell.
 
 **The command is not withdrawn.** It stays in LinuxCNC's queue and runs when
 the task runs again, as long as that LinuxCNC is not shut down or restarted
@@ -423,10 +428,12 @@ LinuxCNC messages, `acknowledged` describes the last one.
 LinuxCNC. It shows in `ps` as a child of the server:
 
 ```text
-/path/to/python /path/to/site-packages/linuxcnc_grpc/command_helper_process.py
+/path/to/python /path/to/site-packages/linuxcnc_grpc/command_helper_process.py --nml-file /tmp/linuxcnc-grpc-nml-XXXXXXXX/linuxcnc.nml
 ```
 
-(the same Python interpreter as the server).
+(the same Python interpreter as the server; `--nml-file` names the server's
+copy of LinuxCNC's NML file, see
+[A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status)).
 
 It runs in a session of its own, so a Ctrl+C in the server's terminal does not
 reach it. It ignores `SIGTERM` and `SIGINT`, so that a signal sent to a whole
@@ -460,6 +467,171 @@ process, as versions up to 1.0 did. There is no child process then, and a
 command sent to a task that does not respond stalls every RPC of the server
 for as long as the send waits. A `LinuxCNCServiceServicer` built directly in
 Python sends from its own process unless it is given `command_helper=True`.
+
+### A task stopped while it holds the status
+
+LinuxCNC's status, command and error channels are shared memory, each guarded
+by a lock that the programs reading it take too. The task takes the status
+lock for a moment in every cycle, to write the status. If the task process is
+stopped in that moment (a debugger, `SIGSTOP`, Ctrl+Z in the terminal that
+runs LinuxCNC), the lock stays taken until the task runs again. Measured on
+the LinuxCNC 2.9.4 simulator: 1.5 to 2.0 % of stops of the task landed there,
+with the machine idle and during moves. Nothing else ever held the lock for
+long: 10 minutes of status reads at about 500 a second, also with every CPU
+core busy, waited at most 36 ms. That was a simulator; on a controller with
+a loaded real-time kernel it has not been measured.
+
+**What a client sees**, measured with 20 such stops of 6 and 8 seconds (half
+of them during a 16-second move), 6 of 15 seconds (half during a 32-second
+move) and one of 60 seconds:
+
+- `GetStatus`, `GetMachineConfig` and `ResolveFile` fail with `UNAVAILABLE`
+  and the trailing metadata entry `linuxcnc-grpc-reason: status-unreadable`
+  for as long as the task is stopped, each within 0.11 s. The first call after
+  the task runs again succeeds (1 to 55 ms after it continued), so the outage
+  is the stop itself. No status is
+  sent that was not just read: neither the one from before the stop nor an
+  empty one.
+- `StreamStatus` stays open and sends nothing while the task is stopped (the
+  gap is as long as the stop: 6.0 to 6.1 s, 8.0 to 8.1 s, 15.1 s, 60.1 s), then
+  goes on. A client that treats a silent stream as dead gives up meanwhile:
+  this project's `stream_status` examples do after 30 s without an update.
+- `WaitComplete` keeps waiting on its command, also one started during the
+  stop: it is never answered from a status that cannot be read, and at its
+  timeout it answers `RCS_EXEC`. Of 134 waits (on moves, and on a command
+  sent during the stop), none answered before its command had finished: the
+  waits on a move answered `RCS_DONE` when the move ended.
+- `SendCommand` still sends: a command sent during the stop answered after 5.0
+  to 5.1 s with `RCS_DONE` and `acknowledged` unset, and was carried out when
+  the task ran again. Refused instead, with `RCS_ERROR`, `not_sent` true and
+  the message above: a command whose joint or spindle number the server
+  checks against the machine's counts (jog, home, unhome, spindle, spindle
+  override, brake, `set_limit`, `override_config`), since the counts cannot
+  be read, and home and unhome of all joints (`-1`), which are not stops and
+  should not go out while nobody can see the machine. A jog stop and spindle
+  off are still sent, checked against the largest numbers LinuxCNC has at all
+  (joints 0 to 15, axes 0 to 8, spindles 0 to 7).
+- `GetServerInfo` (`linuxcnc_connected` true), health (`SERVING`), the file
+  RPCs and the HAL service are not affected: at most 0.11 s.
+- `StreamErrors`: unchanged. A message posted after the stop arrived within
+  0.06 s.
+
+**What the server does.** It reads the status with a 0.1-second wait for the
+lock (see the NML file below). A read that has to give up leaves LinuxCNC's
+status object unusable for good, so the server makes a new one and trusts it
+only after two reads that worked: a new object whose first read gives up
+holds zeros. Until then the status is "unreadable" as above. It does not
+reconnect: the commands it has sent, the serials a `WaitComplete` can name,
+the command helper and health stay as they are, because LinuxCNC is not
+gone.
+
+On Linux the server reads the lock's own state. It tries a new status object
+as soon as the lock is free, also at once when it notices the stop, so a hold
+that is already over costs only the read that gave up. While the lock is
+held it makes a new object no more than once a minute, at first, and then
+less and less often, down to once every 10 minutes, in case the lock's state
+was misread. Where the state cannot be read (not Linux, no permission), it
+tries after 0.1 s and then at doubling intervals up to 10 minutes: 13 tries
+in the first 14 minutes, 17 in the first hour, then 6 an hour, and a
+readable status can be noticed that much later. If the lock reads free but a
+read still gives up (another process took it again at once), those tries back
+off the same way.
+
+**What a stop costs.** Every stop that the server notices makes at least one
+new status object (an error-channel stop, one error-channel object), and each
+try made while the lock is still held makes one more. They are kept until the
+server exits: about 56 KiB per status object and 16 KiB per error-channel
+object. Nothing limits the total over the life of the server, so a machine
+whose task often holds the lock longer than the wait (one short hold a second
+would add about 197 MiB an hour) needs a longer `--status-read-timeout`. The
+server logs a warning each time another 100 objects of a kind have been made,
+with the total and that advice. Each try made while the lock is held also
+makes LinuxCNC's library print `SHMEM: Can't take semaphore` and the buffer
+name to the server's standard error (as does the read that noticed the stop);
+those lines are expected.
+
+**A task that dies holding the lock.** LinuxCNC's locks are not released when
+the process holding one ends. If the task is killed or crashes while it holds
+the status lock, the lock stays taken until LinuxCNC is restarted, and the
+status can never be read again. The server checks, while the lock is held,
+whether the process that took it still exists (a zombie counts as exited). If
+the same process is found exited on two checks at least a second apart, with
+the lock held both times, the server treats LinuxCNC as gone (see
+[When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone)):
+measured, `GetStatus` answered `linuxcnc-gone` and health turned
+`NOT_SERVING` 1.2 s after the stopped task was killed, and the server
+exited with status 1. A process the server cannot see (one in another PID
+namespace, for a server in a container that shares LinuxCNC's IPC but not its
+processes) cannot be checked and counts as alive.
+
+Only where the holder cannot be checked at all (the lock's state or its
+holder cannot be read) is a stop that has made 100 new status objects under
+the schedule above without one that could be read (about 15 hours) taken as
+LinuxCNC gone, so the server never keeps trying for good. A supervisor then
+starts a fresh process, which waits disconnected until LinuxCNC's status can
+be read. With a holder that is checked and alive (a task stopped in a
+debugger) the server never stops on its own: after those 100 tries it stops
+making objects and keeps answering `status-unreadable`, and reads the status
+again as soon as the lock is free.
+
+The error channel is handled the same way, and a read of it that gives up
+(which LinuxCNC's Python module returns as a message "unrecognized error -1")
+is not passed on.
+
+**The server's copy of the NML file.** The 0.1-second wait is set in a copy
+of LinuxCNC's NML file. Before it opens anything, the server copies the NML
+file to a directory of its own (`linuxcnc-grpc-nml-XXXXXXXX/linuxcnc.nml` in
+`$XDG_RUNTIME_DIR` when that is the user's own private directory, else in the
+system's temporary directory; removed when the server exits), with the
+timeout of process `xemc` for `emcStatus` and `emcError` set to the
+configured value. Which file it copies: when the server is started by
+LinuxCNC (`loadusr` in a HAL file, or `[APPLICATIONS]APP`), LinuxCNC's
+launcher sets `INI_FILE_NAME`, and the server copies the NML file that INI
+names (`[LINUXCNC]` or `[EMC]` `NML_FILE`, relative to the INI's directory),
+the file LinuxCNC itself uses. Otherwise it copies the file LinuxCNC's
+Python module uses (`linuxcnc.nmlfile`, normally
+`/usr/share/linuxcnc/linuxcnc.nml`), and if LinuxCNC's INI names another
+file, it logs a warning saying how to make it use that one (start it from
+LinuxCNC's environment, or set `INI_FILE_NAME` for it). The log names the
+file at startup ("Reading LinuxCNC through ..., a copy of ...").
+
+Nothing else in the file changes, so the server attaches to the same buffers
+as LinuxCNC. If `xemc` has no line of its own for one of the two buffers and
+LinuxCNC would use a `P xemc default` or `P default default` line, the copy
+adds an `xemc` line for that buffer made from it, with the short timeout. A
+buffer that `xemc` reads as a `REMOTE` (or `AUTO`) process keeps its timeout,
+which is a network timeout there, and the server logs that it is not
+protected; if that is the status buffer, no copy is made. The command
+channel keeps its 10-second timeout: a command written while the task holds
+the command lock still waits for it that long (in the command helper, not in
+the server; measured 10.0 s) and then fails with `not_sent` true.
+
+The server's command helper and its check for a running LinuxCNC use the
+same copy. If the copy or its directory disappears (a cleaner of temporary
+files) or is not exactly what the server made (owner, permissions, a link),
+the server never reuses the name: it writes a fresh copy in a new directory
+and uses that from then on. If the file cannot be read or no copy can be
+written, the server logs a warning and uses LinuxCNC's own file, with the
+10-second waits. A program that builds the servicer in its own process
+(`create_server`, `LinuxCNCServiceServicer`) has `linuxcnc.nmlfile` pointed
+at the copy for the whole process, so its own LinuxCNC channels created
+afterwards use the short wait too: a status read of theirs then returns with
+old data and the next one raises `linuxcnc.error` ("emcStatusBuffer invalid
+err=5"), after which a new `linuxcnc.stat()` is needed.
+
+**Changing the wait.** `--status-read-timeout SECONDS` (`create_server(
+status_read_timeout=...)`, `serve(...)`) sets it, from 0.01 to 3600 seconds
+(LinuxCNC splits the value into whole seconds and a fraction, so values
+outside that are refused); the default is 0.1. The
+default was chosen against the 36 ms measured on a simulator: if
+`status-unreadable` appears in a client or "could not be read within" in the
+log while LinuxCNC's task is running normally, raise it. `--status-read-timeout
+off` (`status_read_timeout=None`) makes no copy and uses LinuxCNC's own NML
+file, as 1.0 did: a task stopped while it holds the status lock then stalls
+the whole server for that file's timeout, 10 seconds in LinuxCNC's stock
+file, on every read while it stays stopped (measured with a 15-second stop:
+`GetStatus` 10.0 s and health 9.99 s late). The status object is still
+replaced rather than the connection renewed.
 
 ## Network Configuration
 
