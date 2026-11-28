@@ -10,7 +10,8 @@
     "jog-axis": "npx tsx jog_axis.ts",
     "mdi-command": "npx tsx mdi_command.ts",
     "hal-query": "npx tsx hal_query.ts",
-    "upload-file": "npx tsx upload_file.ts"
+    "upload-file": "npx tsx upload_file.ts",
+    "websocket-status": "npx tsx websocket_status.ts"
   },
   "dependencies": {
     "linuxcnc-grpc": "file:../../packages/node",

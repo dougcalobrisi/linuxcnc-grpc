@@ -20,6 +20,7 @@ Example TypeScript clients demonstrating how to connect to and use the LinuxCNC 
 | `mdi_command.ts` | Execute MDI commands (G-code) |
 | `hal_query.ts` | Query HAL pins, signals, and parameters |
 | `upload_file.ts` | Upload, list, and delete G-code files |
+| `websocket_status.ts` | Read status through the WebSocket bridge with the browser client (needs `--websocket-port` on the server and Node.js 22 or later) |
 
 ## What the motion examples do and do not do
 
@@ -84,6 +85,18 @@ cd examples/node
 npm install
 ```
 
+`websocket_status.ts` imports `linuxcnc-grpc/browser`, an entry point that
+no released version of the package has yet. The examples install the
+package from this checkout (`file:../../packages/node`), so build it before
+installing them:
+
+```bash
+cd packages/node
+npm install && npm run build
+cd ../../examples/node
+npm install
+```
+
 Then run any example:
 
 ```bash
@@ -108,6 +121,9 @@ npx tsx hal_query.ts watch spindle.0.speed-out axis.x.pos-cmd
 
 # Upload a sample G-code file, list files, then delete the upload
 npx tsx upload_file.ts --cleanup
+
+# Status through the WebSocket bridge (server started with --websocket-port 8080)
+npx tsx websocket_status.ts --url ws://localhost:8080
 ```
 
 Or use npm scripts:
@@ -119,6 +135,7 @@ npm run jog-axis
 npm run mdi-command -- "G0 X10 Y10"
 npm run hal-query -- pins "axis.*"
 npm run upload-file -- --cleanup
+npm run websocket-status -- --url ws://localhost:8080
 ```
 
 ## Connection Options
@@ -127,6 +144,12 @@ All examples support `--host` and `--port` options:
 
 ```bash
 npx tsx get_status.ts --host 192.168.1.100 --port 50051
+```
+
+`websocket_status` takes the bridge's address instead:
+
+```bash
+npx tsx websocket_status.ts --url ws://192.168.1.100:8080
 ```
 
 ## Using as a Library
