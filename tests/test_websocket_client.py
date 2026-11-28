@@ -1,0 +1,1211 @@
+"""
+The Python WebSocket client against scripted servers: deadlines, interrupted
+sends, cancels and call ids, close().
+
+The rule these tests hold the client to (proto/websocket.proto): a call id is
+in use from its `start` until its `end` arrives or the connection ends, and a
+`start` with an id still in use makes the server close the connection. So the
+client must never free an id whose `start` may have gone out before that
+call's `end`, and must never send a `cancel` that could reach a newer call
+with the same id. Every wait of a caller must end: on the end of the call, on
+the end of the connection, at the call's deadline or with close().
+
+Helpers are copied from tests/test_websocket_bridge.py, which tests the bridge
+and the client together.
+"""
+
+import contextlib
+import gc
+import itertools
+import signal
+import socket
+import threading
+import time
+
+import grpc
+import pytest
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.server import serve as serve_websocket
+
+from linuxcnc_pb import linuxcnc_pb2, websocket_pb2
+from linuxcnc_grpc import websocket_client
+from linuxcnc_grpc.websocket_bridge import DEFAULT_MAX_MESSAGE_BYTES, WEBSOCKET_SUBPROTOCOL
+from linuxcnc_grpc.websocket_client import WebSocketClient, WebSocketRpcError
+
+# Longest any single step of a test may take before it counts as failed.
+STEP_TIMEOUT_SECONDS = 10.0
+
+# What "promptly" means: far above what a working client needs on a loaded
+# test machine, far below the waits a broken one would sit in.
+PROMPT_SECONDS = 2.0
+
+GET_STATUS_METHOD = "/linuxcnc.LinuxCNCService/GetStatus"
+STREAM_STATUS_METHOD = "/linuxcnc.LinuxCNCService/StreamStatus"
+UPLOAD_FILE_METHOD = "/linuxcnc.LinuxCNCService/UploadFile"
+
+# A timeout far beyond what a frame can carry and what a thread can wait for.
+HUGE_TIMEOUT_SECONDS = 10**10
+
+CLIENT_THREAD_NAME_PARTS = ("websocket", "recv_events", "keepalive")
+
+
+def client_thread_names():
+    return sorted(
+        thread.name
+        for thread in threading.enumerate()
+        if any(name_part in thread.name for name_part in CLIENT_THREAD_NAME_PARTS)
+    )
+
+
+@pytest.fixture
+def no_threads_left_behind():
+    """Fails a test that leaves a client, connection or server thread running."""
+    yield
+    deadline = time.monotonic() + STEP_TIMEOUT_SECONDS
+    while client_thread_names() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert client_thread_names() == []
+
+
+def wait_until(condition, timeout=STEP_TIMEOUT_SECONDS):
+    """Poll `condition` until it is true; return whether it became true."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def outcome_within(seconds, function):
+    """
+    Run `function` in a thread. Return ("returned", value) or ("raised",
+    exception); fail the test if it is still running after `seconds`.
+    """
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(("returned", function()))
+        except BaseException as error:
+            outcome.append(("raised", error))
+
+    runner = threading.Thread(target=run, name="test-time-limited", daemon=True)
+    runner.start()
+    runner.join(seconds)
+    assert outcome, f"still blocked after {seconds} s"
+    return outcome[0]
+
+
+class BackgroundCall:
+    """Runs `function` in a thread and keeps what it returned or raised."""
+
+    def __init__(self, function):
+        self.outcome = []
+        self._thread = threading.Thread(target=self._run, args=(function,),
+                                        name="test-background-call", daemon=True)
+        self._thread.start()
+
+    def _run(self, function):
+        try:
+            self.outcome.append(("returned", function()))
+        except BaseException as error:
+            self.outcome.append(("raised", error))
+
+    def is_running(self):
+        return self._thread.is_alive()
+
+    def result_within(self, seconds):
+        self._thread.join(seconds)
+        assert self.outcome, f"still blocked after {seconds} s"
+        return self.outcome[0]
+
+
+class ScriptedServer:
+    """
+    A WebSocket server that does what a test tells it, in place of the
+    bridge: `handler(scripted_server, websocket)` runs for each connection.
+    """
+
+    def __init__(self, handler, **serve_options):
+        self._handler = handler
+        # Every ClientFrame a handler read with read_client_frame().
+        self.frames_received = []
+        # The connection of the last client, for tests that send from outside
+        # the handler.
+        self.connection = None
+        # Set when the test is over, for handlers that wait.
+        self.released = threading.Event()
+        # Set by a test to let `reads_nothing_until_told` begin to read.
+        self.may_read = threading.Event()
+        self._websocket_server = serve_websocket(
+            self._run_handler,
+            "127.0.0.1",
+            0,
+            subprotocols=[WEBSOCKET_SUBPROTOCOL],
+            compression=None,
+            max_size=DEFAULT_MAX_MESSAGE_BYTES,
+            **serve_options,
+        )
+        self.url = f"ws://127.0.0.1:{self._websocket_server.socket.getsockname()[1]}"
+        self._serve_thread = threading.Thread(
+            target=self._websocket_server.serve_forever, name="websocket-scripted-server"
+        )
+        self._serve_thread.start()
+
+    def _run_handler(self, websocket):
+        self.connection = websocket
+        with contextlib.suppress(ConnectionClosed):
+            self._handler(self, websocket)
+
+    def read_client_frame(self, websocket):
+        client_frame = websocket_pb2.ClientFrame.FromString(websocket.recv())
+        self.frames_received.append(client_frame)
+        return client_frame
+
+    def kinds_received(self):
+        return [client_frame.WhichOneof("kind") for client_frame in self.frames_received]
+
+    def stop(self):
+        self.released.set()
+        self.may_read.set()
+        self._websocket_server.shutdown()
+        self._serve_thread.join()
+
+
+def reads_and_never_answers(scripted_server, websocket):
+    while True:
+        scripted_server.read_client_frame(websocket)
+
+
+def reads_nothing_until_told(scripted_server, websocket):
+    """
+    A slow server: takes nothing until the test sets `may_read` (stopping
+    the server sets it too), however long that takes. Start the server with
+    max_queue=1, so that `websockets` stops taking data from the socket as
+    well once one frame waits for this handler.
+    """
+    scripted_server.may_read.wait()
+    reads_and_never_answers(scripted_server, websocket)
+
+
+class ClockThatCanBeStopped:
+    """
+    Stands in for the `time` module of `websocket_client`, so that a test
+    decides when a deadline has passed for the client: `monotonic()` is the
+    real one until `stop_at(moment)`, and that moment from then on. Waits
+    still take real time.
+    """
+
+    def __init__(self):
+        self._stopped_at = None
+
+    def monotonic(self):
+        if self._stopped_at is not None:
+            return self._stopped_at
+        return time.monotonic()
+
+    def stop_at(self, moment, pending_call):
+        """Stop the clock at `moment` and wake whoever waits for `pending_call`."""
+        self._stopped_at = moment
+        with pending_call._state:
+            pending_call._state.notify_all()
+
+    def __getattr__(self, attribute_name):
+        return getattr(time, attribute_name)
+
+
+def stays_pending(writer, seconds=0.3):
+    """Whether bytes wait in the writer's queue for all of `seconds`."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not writer.pending_bytes:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def stall_the_writer(websocket_client_under_test):
+    """
+    Start calls on a server that reads nothing until the socket takes no
+    more and bytes stay in the client's writer queue, fewer than the client
+    lets wait before it holds further requests back. Returns the streams of
+    those calls, to be kept (a dropped stream is cancelled).
+    """
+    filler_request = linuxcnc_pb2.UploadFileRequest(filename="filler.ngc", content="x" * 200_000)
+    filler_streams = []
+    for _ in range(400):
+        filler_streams.append(
+            websocket_client_under_test.call_stream(
+                UPLOAD_FILE_METHOD, filler_request, linuxcnc_pb2.UploadFileResponse
+            )
+        )
+        if stays_pending(websocket_client_under_test._writer):
+            assert websocket_client_under_test._writer.pending_bytes <= 1024 * 1024
+            return filler_streams
+    raise AssertionError("the server went on taking data")
+
+
+def newest_pending_call(websocket_client_under_test):
+    with websocket_client_under_test._lock:
+        return max(
+            websocket_client_under_test._pending_calls_by_id.values(),
+            key=lambda pending_call: pending_call.call_id,
+        )
+
+
+def start_is_in_the_writer_queue(pending_call):
+    write_ticket = pending_call.write_ticket
+    return write_ticket is not None and write_ticket.queued_entry_count > 0
+
+
+def send_server_frame(websocket, **frame_fields):
+    websocket.send(websocket_pb2.ServerFrame(**frame_fields).SerializeToString())
+
+
+def end_of_call(status_code=grpc.StatusCode.OK, status_message=""):
+    return websocket_pb2.CallEnd(
+        status_code=status_code.value[0], status_message=status_message
+    )
+
+
+@pytest.fixture
+def scripted_server(no_threads_left_behind):
+    """Starts `ScriptedServer`s; all are stopped afterwards."""
+    started_servers = []
+
+    def start(handler, **serve_options):
+        started_server = ScriptedServer(handler, **serve_options)
+        started_servers.append(started_server)
+        return started_server
+
+    yield start
+    for started_server in started_servers:
+        started_server.stop()
+
+
+def get_status_through(websocket_client_under_test, **call_options):
+    return websocket_client_under_test.call_unary(
+        GET_STATUS_METHOD,
+        linuxcnc_pb2.GetStatusRequest(),
+        linuxcnc_pb2.LinuxCNCStatus,
+        **call_options,
+    )
+
+
+def start_status_stream(websocket_client_under_test, **call_options):
+    return websocket_client_under_test.call_stream(
+        STREAM_STATUS_METHOD,
+        linuxcnc_pb2.StreamStatusRequest(),
+        linuxcnc_pb2.LinuxCNCStatus,
+        **call_options,
+    )
+
+
+def frame_kind(encoded_client_frame):
+    return websocket_pb2.ClientFrame.FromString(encoded_client_frame).WhichOneof("kind")
+
+
+def interrupt_the_main_thread():
+    """
+    Ctrl+C for the test's main thread. A real signal, so that it also wakes a
+    wait without a timeout (`_thread.interrupt_main()` would not).
+    """
+    signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+
+def hold_the_room_until(websocket_client_under_test, monkeypatch, room_given):
+    """
+    Make the client's writer report no room until `room_given` is set, as
+    when the server is far behind with reading. Returns an event that is set
+    once a send has begun to wait; its `waits_in_progress` list has one entry
+    for every wait that has not returned.
+    """
+    writer = websocket_client_under_test._writer
+    real_wait_for_room = writer.wait_for_room
+    waiting_for_room = threading.Event()
+    waiting_for_room.waits_in_progress = []
+
+    def wait_for_room_held_by_the_test(room_limit_bytes, timeout_seconds=None):
+        waiting_for_room.waits_in_progress.append(timeout_seconds)
+        waiting_for_room.set()
+        try:
+            room_was_given = room_given.wait(
+                STEP_TIMEOUT_SECONDS if timeout_seconds is None
+                else min(timeout_seconds, STEP_TIMEOUT_SECONDS)
+            )
+            if not room_was_given:
+                return False
+            return real_wait_for_room(room_limit_bytes, timeout_seconds)
+        finally:
+            waiting_for_room.waits_in_progress.pop()
+
+    monkeypatch.setattr(writer, "wait_for_room", wait_for_room_held_by_the_test)
+    return waiting_for_room
+
+
+class TestTimeoutBoundsTheSend:
+    def test_start_still_waiting_for_room_at_its_timeout_is_never_sent(
+        self, scripted_server, monkeypatch
+    ):
+        """A command must not be dispatched after its timeout."""
+        # A call that ends before this has ended at its timeout.
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 60.0)
+        server = scripted_server(reads_and_never_answers)
+        room_given = threading.Event()
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            waiting_for_room = hold_the_room_until(
+                websocket_client_under_test, monkeypatch, room_given
+            )
+            try:
+                call_started = time.monotonic()
+                outcome_kind, call_error = outcome_within(
+                    STEP_TIMEOUT_SECONDS,
+                    lambda: get_status_through(websocket_client_under_test, timeout=0.3),
+                )
+                seconds_taken = time.monotonic() - call_started
+                # No room has come, and the sender thread does not go on
+                # waiting for it on behalf of the call that has expired.
+                assert wait_until(lambda: not waiting_for_room.waits_in_progress)
+            finally:
+                # After the timeout and long before the local deadline.
+                room_given.set()
+
+            assert outcome_kind == "raised"
+            assert call_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            # A call made now goes out, and the expired one never did.
+            kept_stream = start_status_stream(websocket_client_under_test)  # held, or it is cancelled
+            assert wait_until(lambda: len(server.frames_received) >= 1)
+            time.sleep(0.2)
+            assert [
+                client_frame.start.method for client_frame in server.frames_received
+            ] == [STREAM_STATUS_METHOD]
+            assert "Nothing was sent" in call_error.details
+            assert seconds_taken >= 0.3
+            assert websocket_client_under_test._pending_calls_by_id == {
+                kept_stream._pending_call.call_id: kept_stream._pending_call
+            }
+
+    def test_timeout_bounds_the_wait_behind_another_call_that_waits_for_room(
+        self, scripted_server, monkeypatch
+    ):
+        server = scripted_server(reads_and_never_answers)
+        room_given = threading.Event()
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            waiting_for_room = hold_the_room_until(
+                websocket_client_under_test, monkeypatch, room_given
+            )
+            try:
+                # Has no timeout: waits for room as long as it takes.
+                call_without_timeout = BackgroundCall(
+                    lambda: start_status_stream(websocket_client_under_test)
+                )
+                assert waiting_for_room.wait(STEP_TIMEOUT_SECONDS)
+
+                outcome_kind, call_error = outcome_within(
+                    PROMPT_SECONDS,
+                    lambda: get_status_through(websocket_client_under_test, timeout=0.3),
+                )
+                assert outcome_kind == "raised"
+                assert call_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+                assert call_without_timeout.is_running()
+            finally:
+                room_given.set()
+
+            outcome_kind, _ = call_without_timeout.result_within(STEP_TIMEOUT_SECONDS)
+            assert outcome_kind == "returned"
+            assert wait_until(lambda: len(server.frames_received) >= 1)
+            time.sleep(0.2)
+            assert [
+                client_frame.start.method for client_frame in server.frames_received
+            ] == [STREAM_STATUS_METHOD]
+
+    def test_zero_timeout_fails_with_nothing_sent(self, scripted_server):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            with pytest.raises(WebSocketRpcError) as call_error:
+                get_status_through(websocket_client_under_test, timeout=0)
+
+            assert call_error.value.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            kept_stream = start_status_stream(websocket_client_under_test)  # held, or it is cancelled
+            assert wait_until(lambda: len(server.frames_received) >= 1)
+            time.sleep(0.2)
+            assert [
+                client_frame.start.method for client_frame in server.frames_received
+            ] == [STREAM_STATUS_METHOD]
+
+    def test_time_spent_waiting_to_send_is_not_taken_off_the_deadline_sent(
+        self, scripted_server, monkeypatch
+    ):
+        server = scripted_server(reads_and_never_answers)
+        room_given = threading.Event()
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            hold_the_room_until(websocket_client_under_test, monkeypatch, room_given)
+            room_timer = threading.Timer(0.5, room_given.set)
+            room_timer.start()
+            try:
+                kept_stream = start_status_stream(websocket_client_under_test, timeout=30)  # held
+            finally:
+                room_timer.join()
+
+            assert wait_until(lambda: len(server.frames_received) == 1)
+            assert server.frames_received[0].start.timeout_ms == 30000
+            assert not kept_stream._pending_call.is_over
+
+
+class TestStartBehindASlowServer:
+    """
+    The `start` frame is with the connection, in its writer's queue behind
+    bytes a slow server has not taken. A real server that does not read; the
+    socket decides what has gone out.
+    """
+
+    def frames_the_server_reads_up_to_a_marker_call(self, server, websocket_client_under_test):
+        """Let the server read; return every frame it got up to a call started now."""
+        marker_stream = start_status_stream(websocket_client_under_test)
+        server.may_read.set()
+        marker_call_id = marker_stream._pending_call.call_id
+        assert wait_until(
+            lambda: any(
+                client_frame.call_id == marker_call_id for client_frame in server.frames_received
+            )
+        )
+        time.sleep(0.2)
+        return marker_stream, list(server.frames_received)
+
+    def test_start_still_queued_at_its_timeout_is_taken_back_and_never_sent(
+        self, scripted_server, monkeypatch
+    ):
+        client_clock = ClockThatCanBeStopped()
+        monkeypatch.setattr(websocket_client, "time", client_clock)
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            filler_streams = stall_the_writer(websocket_client_under_test)
+            filler_call_ids = {stream._pending_call.call_id for stream in filler_streams}
+
+            # Far longer than the hand-over below can take; the test makes
+            # it pass on the client's clock.
+            call_with_timeout = BackgroundCall(
+                lambda: get_status_through(websocket_client_under_test, timeout=60)
+            )
+            # It is handed to the connection, not held back for lack of
+            # room, and `websockets` wrote it in the thread that sent it.
+            assert wait_until(
+                lambda: len(websocket_client_under_test._pending_calls_by_id)
+                == len(filler_call_ids) + 1
+            )
+            expiring_call = newest_pending_call(websocket_client_under_test)
+            assert wait_until(
+                lambda: start_is_in_the_writer_queue(expiring_call)
+                and expiring_call.start_outcome is websocket_client._START_SENT
+            )
+            bytes_waiting_with_the_start = websocket_client_under_test._writer.pending_bytes
+
+            # Past the timeout, and short of the local deadline a second later.
+            client_clock.stop_at(
+                (expiring_call.send_deadline + expiring_call.local_deadline) / 2,
+                expiring_call,
+            )
+            outcome_kind, call_error = call_with_timeout.result_within(STEP_TIMEOUT_SECONDS)
+            assert outcome_kind == "raised"
+            assert call_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            assert "Nothing was sent" in call_error.details
+            # Its id is free and its bytes are out of the queue.
+            assert set(websocket_client_under_test._pending_calls_by_id) == filler_call_ids
+            assert expiring_call.write_ticket.withdrawn
+            assert not expiring_call.write_ticket.transmission_begun
+            assert websocket_client_under_test._writer.pending_bytes < bytes_waiting_with_the_start
+
+            marker_stream, frames_read = self.frames_the_server_reads_up_to_a_marker_call(
+                server, websocket_client_under_test
+            )
+            # Neither the expired `start` nor a cancel for it ever arrives.
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == (
+                ["start"] * (len(filler_streams) + 1)
+            )
+            assert [client_frame.start.method for client_frame in frames_read] == (
+                [UPLOAD_FILE_METHOD] * len(filler_streams) + [STREAM_STATUS_METHOD]
+            )
+            del marker_stream
+
+    def test_queued_start_of_a_stream_nobody_waits_for_is_dropped_at_its_timeout(
+        self, scripted_server
+    ):
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            filler_streams = stall_the_writer(websocket_client_under_test)
+            filler_call_ids = {stream._pending_call.call_id for stream in filler_streams}
+
+            unread_stream = start_status_stream(websocket_client_under_test, timeout=0.3)
+            assert start_is_in_the_writer_queue(unread_stream._pending_call)
+            time.sleep(0.5)  # nobody iterates the stream while its timeout passes
+
+            marker_stream, frames_read = self.frames_the_server_reads_up_to_a_marker_call(
+                server, websocket_client_under_test
+            )
+            assert [client_frame.start.method for client_frame in frames_read] == (
+                [UPLOAD_FILE_METHOD] * len(filler_streams) + [STREAM_STATUS_METHOD]
+            )
+            assert frames_read[-1].call_id == marker_stream._pending_call.call_id
+            assert not frames_read[-1].start.HasField("timeout_ms")
+
+            with pytest.raises(WebSocketRpcError) as stream_error:
+                next(unread_stream)
+            assert stream_error.value.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            assert "Nothing was sent" in stream_error.value.details
+            assert set(websocket_client_under_test._pending_calls_by_id) == filler_call_ids | {
+                marker_stream._pending_call.call_id
+            }
+            time.sleep(0.2)
+            assert len(server.frames_received) == len(frames_read)  # no cancel either
+
+    def test_cancel_of_a_start_still_queued_takes_it_back(self, scripted_server):
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            filler_streams = stall_the_writer(websocket_client_under_test)
+            filler_call_ids = {stream._pending_call.call_id for stream in filler_streams}
+
+            cancelled_stream = start_status_stream(websocket_client_under_test)
+            assert start_is_in_the_writer_queue(cancelled_stream._pending_call)
+            cancelled_stream.cancel()
+
+            with pytest.raises(WebSocketRpcError) as stream_error:
+                next(cancelled_stream)
+            assert stream_error.value.code is grpc.StatusCode.CANCELLED
+            assert "before its request was sent" in stream_error.value.details
+            assert set(websocket_client_under_test._pending_calls_by_id) == filler_call_ids
+
+            marker_stream, frames_read = self.frames_the_server_reads_up_to_a_marker_call(
+                server, websocket_client_under_test
+            )
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == (
+                ["start"] * (len(filler_streams) + 1)
+            )
+            assert frames_read[-1].call_id == marker_stream._pending_call.call_id
+
+    def test_start_that_has_left_the_queue_at_its_timeout_keeps_its_id_and_is_cancelled(
+        self, scripted_server
+    ):
+        """
+        The writer has begun on the frame, so it goes out whole however late
+        the server takes it; the call is cancelled, not taken back.
+        """
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            # Small frames, which leave the client at once, until the server
+            # side takes no more frames in.
+            small_streams = [
+                start_status_stream(websocket_client_under_test) for _ in range(4)
+            ]
+            assert wait_until(lambda: not websocket_client_under_test._writer.pending_bytes)
+            time.sleep(0.2)
+
+            # The writer's queue is empty, so the writer begins on this
+            # frame at once. It is far larger than the socket buffers.
+            large_request = linuxcnc_pb2.UploadFileRequest(
+                filename="large.ngc", content="x" * (10 * 1024 * 1024)
+            )
+            call_started = time.monotonic()
+            large_call = BackgroundCall(
+                lambda: websocket_client_under_test.call_unary(
+                    UPLOAD_FILE_METHOD, large_request, linuxcnc_pb2.UploadFileResponse,
+                    timeout=0.4,
+                )
+            )
+            assert wait_until(
+                lambda: len(websocket_client_under_test._pending_calls_by_id) == 5
+            )
+            large_pending_call = newest_pending_call(websocket_client_under_test)
+            assert wait_until(
+                lambda: large_pending_call.write_ticket is not None
+                and large_pending_call.write_ticket.transmission_begun
+            )
+
+            # Past the timeout the call is still running: the server may
+            # have it. It is given up at the local deadline.
+            time.sleep(max(0.0, 0.4 + 0.3 - (time.monotonic() - call_started)))
+            assert large_call.is_running()
+            outcome_kind, call_error = large_call.result_within(PROMPT_SECONDS)
+            assert outcome_kind == "raised"
+            assert call_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            assert "Nothing was sent" not in call_error.details
+            assert time.monotonic() - call_started >= 1.39
+            assert not large_pending_call.write_ticket.withdrawn
+            # No `end` has come: the id stays taken.
+            assert (
+                websocket_client_under_test._pending_calls_by_id[large_pending_call.call_id]
+                is large_pending_call
+            )
+
+            server.may_read.set()
+            assert wait_until(lambda: len(server.frames_received) == 6)
+            large_start, cancel_of_the_large_call = server.frames_received[4:]
+            assert large_start.call_id == large_pending_call.call_id
+            assert len(large_start.start.request) > 10 * 1024 * 1024
+            assert large_start.start.timeout_ms == 400
+            assert cancel_of_the_large_call.WhichOneof("kind") == "cancel"
+            assert cancel_of_the_large_call.call_id == large_pending_call.call_id
+            del small_streams
+
+    def test_start_still_queued_when_its_send_is_interrupted_is_taken_back(
+        self, scripted_server, monkeypatch
+    ):
+        """
+        The sending thread is interrupted once the frame is in the writer's
+        queue: the frame provably has not gone out, so it is removed and the
+        id is free, where a frame that may have gone out keeps its id.
+        """
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            filler_streams = stall_the_writer(websocket_client_under_test)
+            filler_call_ids = {stream._pending_call.call_id for stream in filler_streams}
+            real_send = websocket_client_under_test._websocket.send
+
+            def send_then_interrupt(encoded_frame):
+                real_send(encoded_frame)
+                raise KeyboardInterrupt
+
+            with monkeypatch.context() as patched:
+                patched.setattr(websocket_client_under_test._websocket, "send", send_then_interrupt)
+                with pytest.raises(KeyboardInterrupt):
+                    get_status_through(websocket_client_under_test)
+
+            assert wait_until(
+                lambda: set(websocket_client_under_test._pending_calls_by_id) == filler_call_ids
+            )
+            marker_stream, frames_read = self.frames_the_server_reads_up_to_a_marker_call(
+                server, websocket_client_under_test
+            )
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == (
+                ["start"] * (len(filler_streams) + 1)
+            )
+            assert frames_read[-1].call_id == marker_stream._pending_call.call_id
+
+    def test_timeout_bounds_the_wait_for_a_hand_over_that_does_not_return(
+        self, scripted_server, monkeypatch
+    ):
+        """
+        Handing the frame to `websockets` can wait (for a closing handshake
+        that holds the connection's lock). The caller's timeout bounds it.
+        """
+        # A call that ends before this has ended at its timeout.
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 60.0)
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_send = websocket_client_under_test._websocket.send
+            send_may_go_on = threading.Event()
+
+            def send_that_waits_first(encoded_frame):
+                if frame_kind(encoded_frame) == "start":
+                    send_may_go_on.wait(STEP_TIMEOUT_SECONDS)
+                real_send(encoded_frame)
+
+            monkeypatch.setattr(websocket_client_under_test._websocket, "send", send_that_waits_first)
+            try:
+                call_started = time.monotonic()
+                outcome_kind, call_error = outcome_within(
+                    STEP_TIMEOUT_SECONDS,
+                    lambda: get_status_through(websocket_client_under_test, timeout=0.3),
+                )
+                seconds_taken = time.monotonic() - call_started
+            finally:
+                send_may_go_on.set()
+
+            assert outcome_kind == "raised"
+            assert call_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            assert "being sent" in call_error.details
+            assert seconds_taken >= 0.29
+            # The frame went to the writer after its timeout. The writer
+            # dropped it there, or the caller's cancel took it back.
+            assert wait_until(lambda: websocket_client_under_test._pending_calls_by_id == {})
+            time.sleep(0.2)
+            assert server.frames_received == []
+
+
+class TestInterruptedSend:
+    def test_start_interrupted_once_handed_over_keeps_its_id_and_is_cancelled(
+        self, scripted_server, monkeypatch
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_send = websocket_client_under_test._websocket.send
+
+            def send_then_interrupt(encoded_frame):
+                real_send(encoded_frame)
+                if frame_kind(encoded_frame) == "start":
+                    # Once the frame has left the writer's queue. (While it
+                    # is there, the cancel takes it back instead.)
+                    assert wait_until(lambda: not websocket_client_under_test._writer.pending_bytes)
+                    raise KeyboardInterrupt
+
+            with monkeypatch.context() as patched:
+                patched.setattr(websocket_client_under_test._websocket, "send", send_then_interrupt)
+                with pytest.raises(KeyboardInterrupt):
+                    start_status_stream(websocket_client_under_test)
+
+            assert wait_until(lambda: server.kinds_received() == ["start", "cancel"])
+            interrupted_call_id = server.frames_received[0].call_id
+            assert server.frames_received[1].call_id == interrupted_call_id
+            # The server has not ended the call: its id stays taken.
+            assert interrupted_call_id in websocket_client_under_test._pending_calls_by_id
+            websocket_client_under_test._call_id_counter = itertools.count(interrupted_call_id)
+            kept_stream = start_status_stream(websocket_client_under_test)  # held, or it is cancelled
+            assert wait_until(lambda: len(server.frames_received) == 3)
+            assert server.frames_received[2].call_id != interrupted_call_id
+
+            # Once the server ends it, the id is free again.
+            send_server_frame(
+                server.connection,
+                call_id=interrupted_call_id,
+                end=end_of_call(grpc.StatusCode.CANCELLED),
+            )
+            assert wait_until(
+                lambda: interrupted_call_id
+                not in websocket_client_under_test._pending_calls_by_id
+            )
+
+    def test_caller_interrupted_while_its_start_is_handed_over_cancels_the_call(
+        self, scripted_server, monkeypatch
+    ):
+        """Ctrl+C in the calling thread while the frame is on its way."""
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_send = websocket_client_under_test._websocket.send
+            interrupt_caught = threading.Event()
+
+            def send_and_interrupt_the_caller(encoded_frame):
+                real_send(encoded_frame)
+                if frame_kind(encoded_frame) == "start":
+                    assert wait_until(lambda: not websocket_client_under_test._writer.pending_bytes)
+                    interrupt_the_main_thread()
+                    # Old code ran this in the caller's own thread: there the
+                    # interrupt arrives inside this wait.
+                    interrupt_caught.wait(STEP_TIMEOUT_SECONDS)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(
+                    websocket_client_under_test._websocket, "send", send_and_interrupt_the_caller
+                )
+                try:
+                    with pytest.raises(KeyboardInterrupt):
+                        start_status_stream(websocket_client_under_test)
+                finally:
+                    interrupt_caught.set()
+
+                assert wait_until(lambda: server.kinds_received() == ["start", "cancel"])
+            interrupted_call_id = server.frames_received[0].call_id
+            assert server.frames_received[1].call_id == interrupted_call_id
+            assert interrupted_call_id in websocket_client_under_test._pending_calls_by_id
+
+    def test_caller_interrupted_before_its_start_went_out_frees_the_id_and_sends_nothing(
+        self, scripted_server, monkeypatch
+    ):
+        server = scripted_server(reads_and_never_answers)
+        room_given = threading.Event()
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            writer = websocket_client_under_test._writer
+            real_wait_for_room = writer.wait_for_room
+
+            def interrupt_the_caller_while_there_is_no_room(
+                room_limit_bytes, timeout_seconds=None
+            ):
+                interrupt_the_main_thread()
+                room_given.wait(STEP_TIMEOUT_SECONDS)
+                return real_wait_for_room(room_limit_bytes, timeout_seconds)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(
+                    writer, "wait_for_room", interrupt_the_caller_while_there_is_no_room
+                )
+                try:
+                    with pytest.raises(KeyboardInterrupt):
+                        start_status_stream(websocket_client_under_test)
+                finally:
+                    room_given.set()
+
+            assert websocket_client_under_test._pending_calls_by_id == {}
+            get_status_stream = start_status_stream(websocket_client_under_test)
+            assert wait_until(lambda: len(server.frames_received) >= 1)
+            time.sleep(0.2)
+            assert server.kinds_received() == ["start"]
+            assert server.frames_received[0].call_id == get_status_stream._pending_call.call_id
+
+    @pytest.mark.parametrize("make_the_call", [get_status_through, start_status_stream])
+    def test_interrupt_as_the_sent_call_is_handed_to_its_caller_cancels_it(
+        self, scripted_server, monkeypatch, make_the_call
+    ):
+        """
+        Ctrl+C at the return from `_start_call`, before the caller holds the
+        call: for a stream there is no WebSocketStream yet whose finalizer
+        could cancel it.
+        """
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_start_call = websocket_client_under_test._start_call
+
+            def start_call_interrupted_on_its_return(*start_arguments, **start_options):
+                real_start_call(*start_arguments, **start_options)
+                # Once the frame has left the writer's queue. (While it is
+                # there, the cancel takes it back instead and sends nothing.)
+                assert wait_until(lambda: not websocket_client_under_test._writer.pending_bytes)
+                raise KeyboardInterrupt
+
+            monkeypatch.setattr(
+                websocket_client_under_test, "_start_call", start_call_interrupted_on_its_return
+            )
+            with pytest.raises(KeyboardInterrupt):
+                make_the_call(websocket_client_under_test)
+
+            assert wait_until(lambda: server.kinds_received() == ["start", "cancel"])
+            interrupted_call_id = server.frames_received[0].call_id
+            assert server.frames_received[1].call_id == interrupted_call_id
+            # No `end` has come: the id stays taken, and the call is over here.
+            interrupted_call = websocket_client_under_test._pending_calls_by_id[interrupted_call_id]
+            assert interrupted_call.final_status[0] is grpc.StatusCode.CANCELLED
+
+    def test_interrupt_while_waiting_for_the_answer_cancels_the_call(self, scripted_server):
+        def interrupts_the_caller_once_the_call_started(server, websocket):
+            server.read_client_frame(websocket)
+            interrupt_the_main_thread()
+            reads_and_never_answers(server, websocket)
+
+        server = scripted_server(interrupts_the_caller_once_the_call_started)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            with pytest.raises(KeyboardInterrupt):
+                get_status_through(websocket_client_under_test)
+
+            assert wait_until(lambda: server.kinds_received() == ["start", "cancel"])
+            assert server.frames_received[1].call_id == server.frames_received[0].call_id
+
+
+class TestWaitForHeadersDeadline:
+    def test_wait_for_headers_without_a_timeout_ends_at_the_call_deadline(
+        self, scripted_server, monkeypatch
+    ):
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 0.2)
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test, timeout=0.2)
+            call_started = time.monotonic()
+
+            outcome_kind, headers_error = outcome_within(
+                PROMPT_SECONDS, lambda: stream.wait_for_headers(None)
+            )
+
+            assert outcome_kind == "raised"
+            assert headers_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            assert time.monotonic() - call_started < 0.4 + PROMPT_SECONDS / 2
+            assert wait_until(lambda: server.kinds_received() == ["start", "cancel"])
+            # Iterating reports the same end.
+            with pytest.raises(WebSocketRpcError) as stream_error:
+                next(stream)
+            assert stream_error.value.code is grpc.StatusCode.DEADLINE_EXCEEDED
+
+    def test_wait_for_headers_longer_than_the_call_deadline_ends_at_the_deadline(
+        self, scripted_server, monkeypatch
+    ):
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 0.2)
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test, timeout=0.2)
+
+            outcome_kind, headers_error = outcome_within(
+                PROMPT_SECONDS, lambda: stream.wait_for_headers(STEP_TIMEOUT_SECONDS)
+            )
+
+            assert outcome_kind == "raised"
+            assert headers_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+
+    def test_wait_for_headers_shorter_than_the_call_deadline_returns_false(
+        self, scripted_server
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test, timeout=30)
+
+            assert stream.wait_for_headers(0.1) is False
+            assert server.kinds_received() == ["start"]
+
+    def test_two_waiters_at_the_timeout_wait_on_until_the_local_deadline(
+        self, scripted_server, monkeypatch
+    ):
+        """
+        `next(stream)` and `wait_for_headers()` both reach the timeout. The
+        first to deal with it moves the call on to its local deadline; the
+        second must then wait on, not give the call up.
+        """
+        client_clock = ClockThatCanBeStopped()
+        monkeypatch.setattr(websocket_client, "time", client_clock)
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_deadline_reached = websocket_client_under_test._deadline_reached
+            arrival_lock = threading.Lock()
+            arrival_count = itertools.count()
+            both_at_the_timeout = threading.Barrier(2, timeout=STEP_TIMEOUT_SECONDS)
+            first_one_done = threading.Event()
+            both_done = threading.Semaphore(0)
+
+            def deadline_reached_one_after_the_other(pending_call):
+                with arrival_lock:
+                    arrival_index = next(arrival_count)
+                if arrival_index >= 2:
+                    return real_deadline_reached(pending_call)
+                # Both waited for the timeout; then one deals with it, and
+                # after it the other.
+                both_at_the_timeout.wait()
+                if arrival_index == 1:
+                    assert first_one_done.wait(STEP_TIMEOUT_SECONDS)
+                try:
+                    return real_deadline_reached(pending_call)
+                finally:
+                    first_one_done.set()
+                    both_done.release()
+
+            monkeypatch.setattr(
+                websocket_client_under_test, "_deadline_reached", deadline_reached_one_after_the_other
+            )
+            # Far longer than the test takes; the test makes it pass on the
+            # client's clock, which then stays short of the local deadline.
+            stream = start_status_stream(websocket_client_under_test, timeout=60)
+            message_waiter = BackgroundCall(lambda: next(stream))
+            headers_waiter = BackgroundCall(lambda: stream.wait_for_headers())
+            pending_call = stream._pending_call
+            client_clock.stop_at(
+                (pending_call.send_deadline + pending_call.local_deadline) / 2, pending_call
+            )
+            for _ in range(2):
+                assert both_done.acquire(timeout=STEP_TIMEOUT_SECONDS)
+
+            assert not stream._pending_call.is_over
+            # The answer comes after the timeout and well before the local deadline.
+            call_id = stream._pending_call.call_id
+            send_server_frame(server.connection, call_id=call_id, headers=websocket_pb2.CallHeaders())
+            send_server_frame(
+                server.connection,
+                call_id=call_id,
+                message=linuxcnc_pb2.LinuxCNCStatus(timestamp=7).SerializeToString(),
+            )
+            assert headers_waiter.result_within(STEP_TIMEOUT_SECONDS) == ("returned", True)
+            outcome_kind, status = message_waiter.result_within(STEP_TIMEOUT_SECONDS)
+            assert outcome_kind == "returned", status
+            assert status.timestamp == 7
+            assert server.kinds_received() == ["start"]
+
+
+class TestCancelReachesOnlyItsOwnCall:
+    def test_queued_cancel_of_a_dropped_stream_does_not_reach_a_newer_call_with_its_id(
+        self, scripted_server, monkeypatch
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_send_cancel = websocket_client_under_test._send_cancel
+            cancel_held = threading.Event()
+            cancel_released = threading.Event()
+            cancel_done = threading.Event()
+
+            def send_cancel_late(*cancel_arguments):
+                cancel_held.set()
+                cancel_released.wait(STEP_TIMEOUT_SECONDS)
+                try:
+                    return real_send_cancel(*cancel_arguments)
+                finally:
+                    cancel_done.set()
+
+            monkeypatch.setattr(websocket_client_under_test, "_send_cancel", send_cancel_late)
+            try:
+                dropped_stream = start_status_stream(websocket_client_under_test)
+                assert wait_until(lambda: len(server.frames_received) == 1)
+                reused_call_id = server.frames_received[0].call_id
+                del dropped_stream
+                gc.collect()
+                assert cancel_held.wait(STEP_TIMEOUT_SECONDS)
+
+                # The server ends the dropped stream, and a new call takes its id.
+                send_server_frame(
+                    server.connection,
+                    call_id=reused_call_id,
+                    end=end_of_call(grpc.StatusCode.CANCELLED),
+                )
+                assert wait_until(
+                    lambda: reused_call_id not in websocket_client_under_test._pending_calls_by_id
+                )
+                websocket_client_under_test._call_id_counter = itertools.count(reused_call_id)
+                newer_stream = start_status_stream(websocket_client_under_test)
+                assert wait_until(lambda: len(server.frames_received) == 2)
+                assert server.frames_received[1].call_id == reused_call_id
+            finally:
+                cancel_released.set()
+            assert cancel_done.wait(STEP_TIMEOUT_SECONDS)
+
+            # Anything the canceller sent is queued before this start.
+            kept_stream = start_status_stream(websocket_client_under_test)  # held, or it is cancelled
+            assert wait_until(lambda: len(server.frames_received) >= 3)
+            time.sleep(0.1)
+            assert server.kinds_received() == ["start", "start", "start"]
+            assert not newer_stream._pending_call.is_over
+
+    def test_id_with_a_cancel_on_its_way_is_not_given_to_a_new_call(
+        self, scripted_server, monkeypatch
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_send = websocket_client_under_test._websocket.send
+            cancel_held = threading.Event()
+            cancel_released = threading.Event()
+
+            def send_with_cancels_held(encoded_frame):
+                if frame_kind(encoded_frame) == "cancel":
+                    cancel_held.set()
+                    cancel_released.wait(STEP_TIMEOUT_SECONDS)
+                real_send(encoded_frame)
+
+            monkeypatch.setattr(
+                websocket_client_under_test._websocket, "send", send_with_cancels_held
+            )
+            cancelled_stream = start_status_stream(websocket_client_under_test)
+            assert wait_until(lambda: len(server.frames_received) == 1)
+            cancelled_call_id = server.frames_received[0].call_id
+            cancelling = BackgroundCall(cancelled_stream.cancel)
+            try:
+                assert cancel_held.wait(STEP_TIMEOUT_SECONDS)
+                # The end arrives while the cancel is still on its way.
+                send_server_frame(
+                    server.connection,
+                    call_id=cancelled_call_id,
+                    end=end_of_call(grpc.StatusCode.CANCELLED),
+                )
+                assert wait_until(lambda: cancelled_stream._pending_call.is_over)
+                websocket_client_under_test._call_id_counter = itertools.count(cancelled_call_id)
+
+                newer_stream = start_status_stream(websocket_client_under_test)
+
+                assert newer_stream._pending_call.call_id != cancelled_call_id
+            finally:
+                cancel_released.set()
+            assert cancelling.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
+
+
+class TestLargeTimeout:
+    def test_unanswered_call_with_a_huge_timeout_waits_until_the_connection_ends(
+        self, scripted_server
+    ):
+        server = scripted_server(reads_and_never_answers)
+        websocket_client_under_test = WebSocketClient(server.url)
+        try:
+            unanswered_call = BackgroundCall(
+                lambda: get_status_through(websocket_client_under_test, timeout=HUGE_TIMEOUT_SECONDS)
+            )
+            assert wait_until(lambda: len(server.frames_received) == 1)
+            assert server.frames_received[0].start.timeout_ms == websocket_client.MAX_TIMEOUT_MILLISECONDS
+            time.sleep(0.3)
+            assert unanswered_call.is_running(), unanswered_call.outcome
+            assert len(websocket_client_under_test._pending_calls_by_id) == 1
+        finally:
+            websocket_client_under_test.close()
+
+        outcome_kind, call_error = unanswered_call.result_within(STEP_TIMEOUT_SECONDS)
+        assert outcome_kind == "raised"
+        assert isinstance(call_error, WebSocketRpcError)
+        assert call_error.code is grpc.StatusCode.UNAVAILABLE
+
+    def test_stream_with_a_huge_timeout_waits_until_the_connection_ends(self, scripted_server):
+        server = scripted_server(reads_and_never_answers)
+        websocket_client_under_test = WebSocketClient(server.url)
+        try:
+            stream = start_status_stream(websocket_client_under_test, timeout=HUGE_TIMEOUT_SECONDS)
+            waiting_for_headers = BackgroundCall(
+                lambda: stream.wait_for_headers(HUGE_TIMEOUT_SECONDS)
+            )
+            waiting_for_a_message = BackgroundCall(lambda: next(stream))
+            time.sleep(0.3)
+            assert waiting_for_headers.is_running(), waiting_for_headers.outcome
+            assert waiting_for_a_message.is_running(), waiting_for_a_message.outcome
+        finally:
+            websocket_client_under_test.close()
+
+        for waiting_call in (waiting_for_headers, waiting_for_a_message):
+            outcome_kind, call_error = waiting_call.result_within(STEP_TIMEOUT_SECONDS)
+            assert outcome_kind == "raised"
+            assert isinstance(call_error, WebSocketRpcError)
+            assert call_error.code is grpc.StatusCode.UNAVAILABLE
+
+
+class TestCloseFallback:
+    def test_close_shuts_the_socket_down_when_the_closing_handshake_does_not_return(
+        self, scripted_server, monkeypatch
+    ):
+        """Only the fallback can end this close(): the handshake never returns by itself."""
+        monkeypatch.setattr(websocket_client, "CLOSE_TIMEOUT_SECONDS", 0.3)
+        server = scripted_server(reads_and_never_answers)
+        websocket_client_under_test = WebSocketClient(server.url)
+        real_close = websocket_client_under_test._websocket.close
+
+        def close_that_returns_only_once_the_connection_is_gone(*close_arguments):
+            # Stands in for a handshake that hangs: returns when the reader
+            # thread has seen the connection end, which nothing but a
+            # shutdown of the socket brings about here.
+            websocket_client_under_test._reader_thread.join(STEP_TIMEOUT_SECONDS)
+
+        monkeypatch.setattr(
+            websocket_client_under_test._websocket,
+            "close",
+            close_that_returns_only_once_the_connection_is_gone,
+        )
+        try:
+            close_started = time.monotonic()
+            outcome_kind, _ = outcome_within(PROMPT_SECONDS, websocket_client_under_test.close)
+            seconds_taken = time.monotonic() - close_started
+        finally:
+            real_close()
+
+        assert outcome_kind == "returned"
+        assert seconds_taken >= 0.3
+        assert not websocket_client_under_test._reader_thread.is_alive()
+        with pytest.raises(WebSocketRpcError) as call_error:
+            get_status_through(websocket_client_under_test)
+        assert call_error.value.code is grpc.StatusCode.UNAVAILABLE
+
+
+class TestInterruptedOpen:
+    def test_interrupt_during_the_opening_handshake_leaves_no_thread_or_socket(
+        self, no_threads_left_behind, monkeypatch
+    ):
+        """
+        The connection's writer thread and socket exist before the handshake.
+        `websockets` cleans up after an Exception there, not after an
+        interrupt such as KeyboardInterrupt.
+        """
+        def handshake_interrupted(*handshake_arguments, **handshake_options):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(websocket_client.ClientConnection, "handshake", handshake_interrupted)
+        with socket.create_server(("127.0.0.1", 0)) as listening_socket:
+            listening_socket.settimeout(STEP_TIMEOUT_SECONDS)
+            bridge_port = listening_socket.getsockname()[1]
+            with pytest.raises(KeyboardInterrupt):
+                WebSocketClient(f"ws://127.0.0.1:{bridge_port}")
+
+            accepted_socket, _ = listening_socket.accept()
+            with accepted_socket:
+                accepted_socket.settimeout(STEP_TIMEOUT_SECONDS)
+                # The client closed its socket: end of stream, nothing sent.
+                assert accepted_socket.recv(1) == b""
+        assert wait_until(lambda: client_thread_names() == [], timeout=PROMPT_SECONDS)
+
+
+class TestTimeoutToMilliseconds:
+    def test_integer_beyond_the_range_of_a_float_is_sent_as_the_longest_timeout(self):
+        assert websocket_client.timeout_to_milliseconds(10**1000) == (
+            websocket_client.MAX_TIMEOUT_MILLISECONDS
+        )
+
+    def test_negative_integer_beyond_the_range_of_a_float_is_refused(self):
+        with pytest.raises(ValueError):
+            websocket_client.timeout_to_milliseconds(-(10**1000))
+
+    @pytest.mark.parametrize(
+        ("timeout", "expected_milliseconds"),
+        [(0, 0), (3, 3000), (2**32, websocket_client.MAX_TIMEOUT_MILLISECONDS)],
+    )
+    def test_integer_seconds(self, timeout, expected_milliseconds):
+        assert websocket_client.timeout_to_milliseconds(timeout) == expected_milliseconds

@@ -7,14 +7,17 @@ gRPC methods, allowing integration tests to run without a real LinuxCNC
 installation.
 
 Usage:
-    python tests/mock_server.py [--port PORT] [--host HOST] [--disconnected]
+    python tests/mock_server.py [--port PORT] [--host HOST] [--disconnected] [--websocket-port PORT]
 
 With --disconnected the mock answers as a real server that has not
 connected to LinuxCNC yet: the RPCs that need LinuxCNC fail with
 UNAVAILABLE, the same text and the same trailing metadata.
 
 The server prints "READY:<port>" to stdout when ready to accept connections;
-with --port 0 it binds a free port and prints that one.
+with --port 0 it binds a free port and prints that one. With --websocket-port
+it also starts the WebSocket bridge in front of itself and then prints
+"WEBSOCKET_READY:<port>" on a line of its own (port 0 picks a free port; the
+line carries the one chosen).
 """
 
 import argparse
@@ -519,6 +522,9 @@ class MockLinuxCNCServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
     def StreamErrors(self, request, context):
         """Replay one fixed buffered message if asked, then stay connected."""
         self._abort_if_disconnected(context)
+        # As the real server: the response headers go out at once, so a client
+        # can tell that its subscription is in place.
+        context.send_initial_metadata(())
         if request.replay_buffered:
             yield linuxcnc_pb2.ErrorMessage(
                 type=linuxcnc_pb2.ErrorMessage.OPERATOR_ERROR,
@@ -1083,19 +1089,48 @@ class MockHalServicer(hal_pb2_grpc.HalServiceServicer):
 # Server Main
 # =============================================================================
 
+# How often main() looks whether a shutdown signal has arrived.
+SHUTDOWN_POLL_INTERVAL = 0.05  # seconds
+
+
+# Worker threads of the mock gRPC server, as many as the real server has.
+MOCK_GRPC_WORKERS = 10
+
+# Largest request the mock gRPC server takes, as the real server: the upload
+# cap of 10 MiB plus 1 MiB. Without it gRPC's default of 4 MiB would refuse
+# requests that the WebSocket bridge in front of the mock forwards.
+MOCK_MAX_RECEIVE_MESSAGE_BYTES = 10 * 1024 * 1024 + 1024 * 1024
+
+# Streams and WaitComplete calls the mock's WebSocket bridge forwards at once.
+# As in the real server, it leaves workers free for short calls.
+MOCK_WEBSOCKET_LONG_RUNNING_CALLS = MOCK_GRPC_WORKERS - 4
+
+# Other calls, SendCommand excluded, the mock's WebSocket bridge has in flight
+# at once. The same number as in the real server.
+MOCK_WEBSOCKET_SHORT_CALLS = MOCK_GRPC_WORKERS - 4
+
+
 def create_server(
     host: str = "0.0.0.0",
     port: int = 50051,
-    max_workers: int = 10,
+    max_workers: int = MOCK_GRPC_WORKERS,
     linuxcnc_connected: bool = True,
 ):
-    """Create and configure the mock gRPC server."""
+    """
+    Create and configure the mock gRPC server.
+
+    Returns the server and the address it is bound to, with the port that was
+    really bound (`port` 0 picks a free one).
+    """
     # SO_REUSEPORT off: gRPC turns it on by default, and two mocks started on
     # one port (two test runs at once) would then share it silently, each
     # client reaching whichever mock the kernel picks.
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=max_workers),
-        options=[("grpc.so_reuseport", 0)],
+        options=[
+            ("grpc.so_reuseport", 0),
+            ("grpc.max_receive_message_length", MOCK_MAX_RECEIVE_MESSAGE_BYTES),
+        ],
     )
 
     # Register services
@@ -1124,19 +1159,24 @@ def main():
         action="store_true",
         help="Answer as a server that has not connected to LinuxCNC yet",
     )
+    parser.add_argument(
+        "--websocket-port",
+        type=int,
+        default=None,
+        help="Also start the WebSocket bridge on this port (0 picks a free port)",
+    )
     args = parser.parse_args()
 
     server, address = create_server(
         args.host, args.port, linuxcnc_connected=not args.disconnected
     )
 
-    # Handle shutdown gracefully
-    stop_event = []
+    # The handler only records the request (see serve() in the real server);
+    # the main thread below does the stopping.
+    shutdown_signals_received = []
 
     def handle_signal(signum, frame):
-        logger.info("Shutting down...")
-        stop_event.append(True)
-        server.stop(grace=5)
+        shutdown_signals_received.append(signum)
 
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
@@ -1145,12 +1185,37 @@ def main():
     server.start()
 
     # Print ready signal for test runners
-    # The port actually bound: --port 0 picks a free one.
-    print(f"READY:{address.rsplit(':', 1)[1]}", flush=True)
+    grpc_port = int(address.rsplit(":", 1)[1])
+    print(f"READY:{grpc_port}", flush=True)
     logger.info(f"Mock server listening on {address}")
 
-    # Wait for termination
-    server.wait_for_termination()
+    websocket_bridge = None
+    try:
+        if args.websocket_port is not None:
+            # Imported here: only this option needs the `websockets` package.
+            from linuxcnc_grpc.websocket_bridge import WebSocketBridge, websocket_grpc_target
+
+            websocket_bridge = WebSocketBridge(
+                grpc_target=websocket_grpc_target(args.host, grpc_port),
+                host=args.host,
+                port=args.websocket_port,
+                max_long_running_calls=MOCK_WEBSOCKET_LONG_RUNNING_CALLS,
+                max_short_calls=MOCK_WEBSOCKET_SHORT_CALLS,
+            )
+            websocket_bridge.start()
+            print(f"WEBSOCKET_READY:{websocket_bridge.bound_port}", flush=True)
+
+        while not shutdown_signals_received:
+            time.sleep(SHUTDOWN_POLL_INTERVAL)
+        logger.info("Shutting down...")
+    finally:
+        # The bridge first: it cancels its streams and waits for the unary
+        # calls it had handed on, so the server finds none left to wait for.
+        try:
+            if websocket_bridge is not None:
+                websocket_bridge.close()
+        finally:
+            server.stop(grace=5).wait()
 
 
 if __name__ == "__main__":

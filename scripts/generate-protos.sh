@@ -17,6 +17,7 @@ PYTHON_OUT_DIR="$PROJECT_ROOT/packages/python/linuxcnc_pb"
 GO_OUT_DIR="$PROJECT_ROOT/packages/go"
 RUST_OUT_DIR="$PROJECT_ROOT/packages/rust/src"
 NODE_OUT_DIR="$PROJECT_ROOT/packages/node/src"
+NODE_BROWSER_OUT_DIR="$NODE_OUT_DIR/browser"
 
 # Parse arguments
 GENERATE_GO=false
@@ -83,6 +84,14 @@ python3 -m grpc_tools.protoc \
     --grpc_python_out="$PYTHON_OUT_DIR" \
     "$PROTO_DIR/linuxcnc.proto" \
     "$PROTO_DIR/hal.proto"
+
+# The WebSocket bridge's frames. The file declares no service, so there is no
+# gRPC code to generate for it. It is generated for Python and Node only; the
+# Go and Rust packages have no WebSocket client.
+python3 -m grpc_tools.protoc \
+    -I"$PROTO_DIR" \
+    --python_out="$PYTHON_OUT_DIR" \
+    "$PROTO_DIR/websocket.proto"
 
 # Fix imports in generated grpc files to use relative imports
 sed_inplace 's/^import linuxcnc_pb2/from . import linuxcnc_pb2/' "$PYTHON_OUT_DIR/linuxcnc_pb2_grpc.py"
@@ -193,6 +202,26 @@ if [ "$GENERATE_NODE" = true ]; then
         "$PROTO_DIR/hal.proto"
 
     echo "Generated Node.js/TypeScript code in $NODE_OUT_DIR"
+
+    # The same messages without the gRPC service code, for the browser client
+    # of the WebSocket bridge (the `./browser` export). The service code
+    # imports @grpc/grpc-js at runtime, which cannot run in a browser. Apart
+    # from outputServices, the options must stay those of the run above, so
+    # both sets of codecs encode and decode the same way.
+    mkdir -p "$NODE_BROWSER_OUT_DIR"
+
+    protoc \
+        -I"$PROTO_DIR" \
+        --plugin="$TS_PROTO_PLUGIN" \
+        --ts_proto_out="$NODE_BROWSER_OUT_DIR" \
+        --ts_proto_opt=outputServices=false \
+        --ts_proto_opt=esModuleInterop=true \
+        --ts_proto_opt=exportCommonSymbols=false \
+        "$PROTO_DIR/linuxcnc.proto" \
+        "$PROTO_DIR/hal.proto" \
+        "$PROTO_DIR/websocket.proto"
+
+    echo "Generated browser TypeScript code in $NODE_BROWSER_OUT_DIR"
 fi
 
 # --- Post-process Node.js: how 64-bit integers become JavaScript numbers ---
@@ -221,16 +250,31 @@ fi
 # The step does nothing to a file that is already patched (it also runs when
 # --node was not given) and fails on a file it does not recognise, so a new
 # ts-proto that generates different code cannot slip through unpatched.
+#
+# It runs on the gRPC files and on the browser files (src/browser/), so both
+# decode alike. Every file must have longToNumber, as generated or as
+# patched, except browser/websocket.ts: its frame messages have no 64-bit
+# field, so it has no longToNumber and nothing to patch. That one file is
+# accepted only if it reads no int64/uint64 and defines the ClientFrame and
+# ServerFrame codecs, so an empty or unrelated file under any of these names
+# is an error.
 echo ""
 echo "=== Post-processing Node.js generated code ==="
-for TS_FILE in "$NODE_OUT_DIR/linuxcnc.ts" "$NODE_OUT_DIR/hal.ts"; do
+for TS_FILE in \
+    "$NODE_OUT_DIR/linuxcnc.ts" \
+    "$NODE_OUT_DIR/hal.ts" \
+    "$NODE_BROWSER_OUT_DIR/linuxcnc.ts" \
+    "$NODE_BROWSER_OUT_DIR/hal.ts" \
+    "$NODE_BROWSER_OUT_DIR/websocket.ts"; do
     if [ -f "$TS_FILE" ]; then
-        python3 - "$TS_FILE" << 'PATCH_NODE_INT64'
+        python3 - "$TS_FILE" "${TS_FILE#"$NODE_OUT_DIR/"}" << 'PATCH_NODE_INT64'
 import re
 import sys
 from pathlib import Path
 
 generated_file = Path(sys.argv[1])
+# The name relative to packages/node/src, so the two hal.ts files can be told apart.
+display_name = sys.argv[2]
 source = generated_file.read_text(encoding="utf-8")
 
 HELPER_AS_GENERATED = """\
@@ -278,29 +322,63 @@ TIMESTAMP_FIELD_DECODE = re.compile(
     r"(message\.(?:timestamp|[A-Za-z0-9]+Timestamp) = )longToNumber\("
 )
 
+# reader.int64(), reader.uint64(), reader.sint64(), reader.fixed64(), ...
+SIXTY_FOUR_BIT_READ = re.compile(r"\.(?:u|s)?int64\(|\.s?fixed64\(")
+
+# The one generated file with no 64-bit field, and so no longToNumber.
+FILE_WITHOUT_SIXTY_FOUR_BIT_FIELDS = "browser/websocket.ts"
+
+# The codecs websocket.ts must define, so an empty or unrelated file under
+# that name is not taken for it.
+WEBSOCKET_FRAME_CODECS = re.compile(
+    r"^export const (ClientFrame|ServerFrame): MessageFns<\1> = \{", re.MULTILINE
+)
+
+# message.timestamp = timestampToNumber(...), as left by this step.
+TIMESTAMP_FIELD_DECODE_PATCHED = re.compile(
+    r"message\.(?:timestamp|[A-Za-z0-9]+Timestamp) = timestampToNumber\("
+)
+
+if display_name == FILE_WITHOUT_SIXTY_FOUR_BIT_FIELDS:
+    if "longToNumber" in source or "timestampToNumber" in source or SIXTY_FOUR_BIT_READ.search(source):
+        sys.exit(
+            f"{display_name}: now has a 64-bit field. Remove it from "
+            "FILE_WITHOUT_SIXTY_FOUR_BIT_FIELDS in scripts/generate-protos.sh."
+        )
+    codecs_found = {match.group(1) for match in WEBSOCKET_FRAME_CODECS.finditer(source)}
+    if codecs_found != {"ClientFrame", "ServerFrame"}:
+        sys.exit(
+            f"{display_name}: does not define the ClientFrame and ServerFrame "
+            "codecs, so it is not the generated websocket.proto code."
+        )
+    # The frame messages have no 64-bit field: nothing to patch.
+    sys.exit(0)
+
 if HELPERS_AS_PATCHED in source:
     patched = source
+    if not TIMESTAMP_FIELD_DECODE_PATCHED.search(patched):
+        sys.exit(f"{display_name}: has the patched helpers but no timestamp field decoded with them")
 elif source.count(HELPER_AS_GENERATED) == 1:
     patched = source.replace(HELPER_AS_GENERATED, HELPERS_AS_PATCHED)
     patched, timestamp_fields_patched = TIMESTAMP_FIELD_DECODE.subn(
         r"\1timestampToNumber(", patched
     )
     if timestamp_fields_patched == 0:
-        sys.exit(f"{generated_file.name}: found no timestamp field to patch")
+        sys.exit(f"{display_name}: found no timestamp field to patch")
 else:
     sys.exit(
-        f"{generated_file.name}: longToNumber is not as ts-proto is known to "
+        f"{display_name}: longToNumber is not as ts-proto is known to "
         "generate it, nor already patched. Update the post-processing in "
         "scripts/generate-protos.sh."
     )
 
 if TIMESTAMP_FIELD_DECODE.search(patched):
-    sys.exit(f"{generated_file.name}: a timestamp field is still decoded unscaled")
+    sys.exit(f"{display_name}: a timestamp field is still decoded unscaled")
 
 if patched != source:
     generated_file.write_text(patched, encoding="utf-8")
 PATCH_NODE_INT64
-        echo "Patched 64-bit integer decoding in $(basename "$TS_FILE")"
+        echo "Checked 64-bit integer decoding in ${TS_FILE#"$NODE_OUT_DIR/"}"
     fi
 done
 

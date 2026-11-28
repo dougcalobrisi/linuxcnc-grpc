@@ -5,6 +5,10 @@ weight: 40
 
 Complete API documentation for LinuxCNC gRPC services.
 
+Everything here also applies through the [WebSocket bridge](websocket.md),
+which carries the same RPCs and messages to web pages and other clients that
+cannot use gRPC. Its frame protocol, limits and clients are described there.
+
 ## Table of Contents
 
 - [LinuxCNCService](#linuxcncservice)

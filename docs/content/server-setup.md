@@ -27,6 +27,16 @@ uv pip install linuxcnc-grpc
 
 This installs both the gRPC server and the Python client library.
 
+For the optional [WebSocket bridge](websocket.md), which lets web pages use
+the API, install the `websocket` extra instead:
+
+```bash
+pip install "linuxcnc-grpc[websocket]"
+```
+
+On a machine set up from a checkout with `make install`, add it with
+`uv sync --no-dev --extra websocket`.
+
 ## Start the Server
 
 The server can be started before or after LinuxCNC. If LinuxCNC is not running yet, the server waits for it and answers `UNAVAILABLE` until it has connected.
@@ -146,4 +156,5 @@ there was no such restart in 10 of 10. The full unit file is in
 
 - [Client Quickstart](getting-started.md) — Install a client library and make your first API calls
 - [Server Configuration](server.md) — Advanced options, TLS, firewall, performance tuning
+- [WebSocket Bridge](websocket.md) — The API for web pages, and its security
 - [Tutorial](tutorial.md) — Full walkthrough of connecting from a remote development machine

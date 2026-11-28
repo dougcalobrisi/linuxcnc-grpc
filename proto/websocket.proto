@@ -1,0 +1,113 @@
+// Frames of the WebSocket bridge.
+//
+// The bridge carries the gRPC API (LinuxCNCService, HalService and the gRPC
+// health service) over one WebSocket, for clients that cannot speak gRPC,
+// such as a web page. Every WebSocket message is one binary frame holding one
+// ClientFrame (client to server) or one ServerFrame (server to client). The
+// request and response messages inside are the same protobuf messages the
+// gRPC API uses, encoded the same way.
+//
+// WebSocket subprotocol: "linuxcnc-grpc.v1".
+//
+// A call:
+//   1. The client sends ClientFrame{call_id, start}. It picks call_id; the
+//      number must not belong to another call still running on the connection.
+//      A `start` whose call_id does is a protocol violation: the server
+//      closes the connection with WebSocket close code 1008 (see "When the
+//      connection ends" below).
+//   2. The server answers with ServerFrames carrying the same call_id:
+//      optionally one `headers`, then zero or more `message`, then exactly one
+//      `end`. `end` is always the last frame of a call, and after it the
+//      call_id may be used again.
+//   3. A unary call that succeeds sends one `message` and then `end` with
+//      status_code 0. A call that fails sends `end` with the gRPC status code
+//      and no `message`.
+//   4. The client may send ClientFrame{call_id, cancel} at any time. The
+//      server still sends `end` (normally with status CANCELLED). After a
+//      cancel the call may or may not have been carried out: the server
+//      hands a command on as soon as its `start` arrives, and other calls
+//      when it has room for them, so a cancel stops only what has not
+//      finished yet. A command that must not run must not be sent.
+//
+// Several calls can run on one connection at the same time. Frames are
+// processed in the order they arrive. The server carries out a limited number
+// of calls at once; further unary calls wait their turn, except commands
+// (LinuxCNCService.SendCommand), which never wait. timeout_ms counts while a
+// call waits.
+//
+// When the connection ends, whichever side ends it and for whatever reason
+// (the client leaves, the server shuts down, a protocol violation, a client
+// that takes no data):
+//   - A command whose `start` the server received before that point has
+//     been handed on. It is normally carried out, but that is not certain: a
+//     command still waiting for its turn a few seconds later (behind one
+//     that LinuxCNC is not answering) is cancelled and not carried out,
+//     unless it only stops something. Other unary calls received before that
+//     point are carried out too, if the server gets to them within a few
+//     seconds. A `cancel` frame received earlier, or the call's own deadline,
+//     still stops a call. The answers are lost.
+//   - Streams are cancelled.
+//   - No `start` received after that point is acted on.
+// So a client whose connection ended does not know whether its unanswered
+// unary calls were carried out.
+
+syntax = "proto3";
+
+package linuxcnc.websocket;
+
+// Client to server.
+message ClientFrame {
+  // Identifies the call on this connection. Chosen by the client.
+  uint32 call_id = 1;
+
+  oneof kind {
+    CallStart start = 2;
+    CallCancel cancel = 3;
+  }
+}
+
+// Starts a call.
+message CallStart {
+  // Full gRPC method name, for example "/linuxcnc.LinuxCNCService/GetStatus".
+  string method = 1;
+
+  // The encoded request message of that method.
+  bytes request = 2;
+
+  // Deadline for the call in milliseconds from when the server receives this
+  // frame. Unset means no deadline. A call that passes its deadline ends with
+  // DEADLINE_EXCEEDED.
+  optional uint32 timeout_ms = 3;
+}
+
+// Cancels a running call. Ignored if the call has already ended. The call
+// may have been carried out all the same (see "A call" above).
+message CallCancel {}
+
+// Server to client.
+message ServerFrame {
+  // The call this frame belongs to.
+  uint32 call_id = 1;
+
+  oneof kind {
+    CallHeaders headers = 2;
+    // One encoded response message of the call's method.
+    bytes message = 3;
+    CallEnd end = 4;
+  }
+}
+
+// The server has accepted the call and sent its response headers. For
+// StreamErrors this means the subscription is live. Not every call sends it
+// before its first message; a call that fails at once sends only `end`.
+message CallHeaders {}
+
+// The last frame of a call.
+message CallEnd {
+  // gRPC status code (0 is OK). See
+  // https://grpc.github.io/grpc/core/md_doc_statuscodes.html
+  int32 status_code = 1;
+
+  // The status details, empty when status_code is 0.
+  string status_message = 2;
+}

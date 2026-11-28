@@ -12,9 +12,9 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 ├── CHANGELOG.md               # Release notes (see Changelog below)
 ├── proto/                     # Proto source files (canonical location)
 │   ├── linuxcnc.proto
-│   └── hal.proto
+│   ├── hal.proto
+│   └── websocket.proto        # WebSocket bridge frames (Python and Node only)
 ├── src/linuxcnc_grpc/         # Python package (PyPI: linuxcnc-grpc)
-│   ├── __init__.py            # __version__ (sync-versions.sh writes it), GRPC_ENABLE_FORK_SUPPORT=false
 │   ├── _generated/            # Re-exports from linuxcnc_pb (backwards compatibility)
 │   ├── server.py              # CLI, create_server, health wiring
 │   ├── linuxcnc_service.py    # LinuxCNCService RPCs, waiting for LinuxCNC
@@ -28,6 +28,8 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── call_budget.py         # SendCommand's own thread pool, the command limit, the stream cap
 │   ├── linuxcnc_instance.py   # /proc readers: is the LinuxCNC this process attached to still there?
 │   ├── nml_file.py            # The one NML file parser; the private copy with short read timeouts
+│   ├── websocket_bridge.py    # Optional WebSocket bridge (proxy to the gRPC port)
+│   ├── websocket_client.py    # Python client for the bridge
 │   └── hal_service.py, hal_mapper.py  # HalService
 ├── packages/
 │   ├── go/                    # Generated Go code (*.pb.go, package pb)
@@ -35,18 +37,15 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── node/                  # npm package (linuxcnc-grpc)
 │   │   ├── package.json
 │   │   ├── src/*.ts           # Generated TypeScript
-│   │   └── src/__tests__/     # client.test.ts (against the mock), int64.test.ts
+│   │   └── src/browser/       # Message-only codegen + WebSocket client (`linuxcnc-grpc/browser`)
 │   └── rust/                  # Rust crate (linuxcnc-grpc)
 │       ├── Cargo.toml
 │       ├── proto/             # Proto files (copied for crate packaging)
-│       ├── src/               # Rust source (uses tonic for codegen)
-│       └── tests/             # integration_test.rs (against the mock)
+│       └── src/               # Rust source (uses tonic for codegen)
 ├── client.go                  # Go gRPC client wrapper
 ├── client_test.go             # Go client tests
 ├── scripts/                   # Build, publish, and utility scripts
-│   ├── common.sh              # Shared helper functions sourced by the other scripts
 │   ├── generate-protos.sh     # Generate proto code for all languages
-│   ├── generate-package-readmes.sh  # Package READMEs for npm/crates.io from README.md
 │   ├── build-*.sh             # Build scripts per language
 │   ├── publish-*.sh           # Publish scripts per registry
 │   ├── sync-versions.sh       # Version management
@@ -67,29 +66,31 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── test_call_budget.py    # The worker budget, the long-lived call cap, the command pool router
 │   ├── test_linuxcnc_instance.py  # The /proc readers, with made-up /proc content
 │   ├── test_status_stall.py   # Status/error buffer held by a stopped task: NML copy, replacement, RPCs
-│   ├── test_server_options.py # Server-level gRPC options
-│   ├── test_examples_syntax.py  # The Python examples compile
-│   ├── command_stand_in.py    # linuxcnc.command() stand-in for handler call assertions
-│   ├── fixtures/              # hal_status.json, linuxcnc_status.json (client tests), linuxcnc_stock.nml (LinuxCNC 2.9.4's stock NML file, unchanged)
+│   ├── fixtures/linuxcnc_stock.nml  # LinuxCNC 2.9.4's stock NML file, unchanged
 │   ├── helper_stand_in/       # Stand-in linuxcnc module for the helper processes tests start
 │   ├── test_file_read_resolve.py  # ReadFile, ResolveFile
 │   ├── test_machine_config.py # GetMachineConfig
 │   ├── test_ini_settings.py   # The one INI read per connection, not started in cycle
+│   ├── test_websocket_bridge.py  # WebSocket bridge, driven by the Python client
+│   ├── test_websocket_client.py  # Python WebSocket client against a scripted server
+│   ├── test_server_options.py # CLI flags, bridge wiring and shutdown order
 │   ├── mock_server.py         # Mock gRPC server for integration tests
 │   └── conftest.py            # Shared fixtures
 ├── docs/                      # Hugo documentation site
 │   ├── hugo.toml              # Hugo configuration
 │   ├── README.md              # Docs development guide
-│   └── content/               # Markdown documentation pages
-│       ├── _index.md          # Documentation index
-│       ├── getting-started.md # Installation and quickstart
-│       ├── server-setup.md    # Install and start the server
-│       ├── server.md          # Server configuration
-│       ├── api-reference.md   # Complete API documentation
-│       ├── examples.md        # Examples guide
-│       ├── tutorial.md        # Step-by-step tutorial
-│       ├── e2e-testing.md     # E2E testing guide
-│       └── using-with-claude.md  # The linuxcnc-mcp server built on this API
+│   ├── content/               # Markdown documentation pages
+│   │   ├── _index.md          # Documentation index
+│   │   ├── getting-started.md # Installation and quickstart
+│   │   ├── server-setup.md    # Install and start the server
+│   │   ├── server.md          # Server configuration
+│   │   ├── api-reference.md   # Complete API documentation
+│   │   ├── examples.md        # Examples guide
+│   │   ├── tutorial.md        # Step-by-step tutorial
+│   │   ├── e2e-testing.md     # E2E testing guide
+│   │   ├── websocket.md       # WebSocket bridge: flags, frames, clients, security
+│   │   └── using-with-claude.md  # The linuxcnc-mcp server built on this API
+│   └── static/                # Static assets
 └── examples/                  # Multi-language client examples
     ├── python/                # Python examples
     ├── go/                    # Go examples (in cmd/ subdirectories)
@@ -169,6 +170,16 @@ Measured on the 2.9 simulator: a continuous jog at velocity 1 moved 0.53 units i
 **jog velocity is in machine units per second** (the examples once used 100 and 50, labelled
 units per minute). The examples use 1.
 
+Python and Node also have `websocket_status`: one GetStatus and a few StreamStatus updates
+through the WebSocket bridge, read-only. It takes `--url`, which is required because the bridge has no
+default port. The Node one uses `linuxcnc-grpc/browser` and needs Node 22 for the global `WebSocket`.
+`examples/node` depends on `file:../../packages/node`, and no released version of the package
+has the `./browser` export, so `packages/node` must be built (`npm run build`) before the
+examples install, run or type-check (`npx tsc --noEmit` in `examples/node`). Run against the mock:
+`tests/mock_server.py --websocket-port 0` (any `--port`, 0 included), then
+`--url ws://127.0.0.1:<port>` from the `WEBSOCKET_READY:<port>` line. CI runs both in
+`examples-python` and `examples-node`, against `tests/mock_server.py --websocket-port 50052`.
+
 Run examples:
 ```bash
 # Python
@@ -202,8 +213,8 @@ and "Stops first" below for why):
 - `_lock`, the state lock (an RLock), guards `_stat`, `_error_channel`, the connection state
   (`_connected` is read lock-free by `_abort_if_disconnected`; it only goes False to True) and
   the replacement state of the status and error channels. It is held across a status read:
-  two polls, at most one read timeout (`STATUS_READ_TIMEOUT`, 0.1 s by default, 0.01 to 3600 s
-  or `off` with `--status-read-timeout`) when LinuxCNC's task holds the status buffer. Never across a
+  two polls, at most one read timeout (`STATUS_READ_TIMEOUT`, 0.1 s by default, up to 60 s
+  with `--status-read-timeout`) when LinuxCNC's task holds the status buffer. Never across a
   send. **Nothing on a stop's way to the writer takes it** (see "Stops first").
 - `_dispatch_lock` (an RLock) guards what WaitComplete follows: `_latest_dispatch_record`,
   `_issued_linuxcnc_serials`, `_outstanding_dispatch`, `_latest_outcome_unknown`. Never held
@@ -247,12 +258,11 @@ and "Stops first" below for why):
   by decision: the gate decides from a status already read, so a cycle that starts between
   that status and the read (a GUI jog, a command just handed off, the next of several MDI
   lines) is not excluded, and any read that runs stops the whole process, stops included, for
-  as long as the file system takes. We do not parse the INI file's settings ourselves, nor read
-  it in a child process, by decision (the one exception is the `NML_FILE` lookup, a minimal
-  scan of `[LINUXCNC]`/`[EMC]`, see "INI settings"): a parser of our own must match `IniFile::Find` exactly (first
+  as long as the file system takes. We do not parse the INI file ourselves, nor read it in a
+  child process, by decision: a parser of our own must match `IniFile::Find` exactly (first
   match, comments, whitespace, continuation), and a mismatch would report a different machine
-  configuration than LinuxCNC runs with. So the server reads rarely and not in cycle, and
-  documents the gap (keep the INI on local storage).
+  configuration than LinuxCNC runs with; the owner chose reading rarely and not in cycle, and
+  documenting the gap (keep the INI on local storage).
 - Streaming RPCs (`StreamStatus`, `StreamErrors`) hold the state lock only during poll/map
   operations, releasing it before waiting and `yield` to avoid blocking other threads.
 
@@ -272,13 +282,11 @@ hold its thread for the whole interval; ten such calls blocked every RPC.
   `MAX_STREAM_STATUS_INTERVAL_MS` (60000) in `linuxcnc_service.py`,
   `MAX_STREAM_INTERVAL_SECONDS` (60.0) in `hal_service.py` (`stream_interval_seconds`). Keep the
   two equal. `tests/mock_server.py` mirrors both the clamp and the wait.
-- Measured before the worker budget, with 10 workers: 10 concurrent streams of any kind
-  (StreamStatus, StreamErrors, the HAL streams, or health watchers under
-  grpcio-health-checking's blocking variant) occupied all 10 worker threads, and every other
-  RPC then waited until one ended: with 10 StreamStatus streams open, Check and GetServerInfo
-  answered `DEADLINE_EXCEEDED` at a 2 s deadline. Streams and WaitComplete are now capped by
-  `LongLivedCallBudget` (`RESOURCE_EXHAUSTED`) and health `Watch` by its own limit, so
-  `SHORT_CALL_WORKERS_LEFT` (2) threads stay free (see "Stops first", the worker budget).
+- Measured: 10 concurrent streams of any kind (StreamStatus, StreamErrors, the HAL streams,
+  or health watchers under grpcio-health-checking's blocking variant) occupy all 10 worker
+  threads, and every other RPC then waits until one ends: with 10 StreamStatus streams open,
+  Check and GetServerInfo answered `DEADLINE_EXCEEDED` at a 2 s deadline. Nothing caps these
+  streams except health `Watch` (see "Health service").
 
 **Health service (`health_service.py`)**: `create_server` uses the project's own
 `HealthServicer`, not grpcio-health-checking's `health.HealthServicer` (only its generated
@@ -458,10 +466,8 @@ under the dispatch lock, `SendCommand` (for a stop too) calls `_record_dispatch`
   record.
 - A dispatch that failed before sending anything does not replace the record. A handler that
   fails *after* sending a message (the multi-message handlers: coolant, set_limit,
-  override_config, program_options, program open) does: `SendCommand` asks
-  `_linuxcnc_took_a_message` (through the helper `messages_taken > 0`, in-process
-  `command.serial` before and after) and records the message that went out, because LinuxCNC
-  is now working on it.
+  override_config, program_options, program open) does: `SendCommand` compares `command.serial` before and
+  after, and records the message that went out, because LinuxCNC is now working on it.
 
 **LinuxCNC version**: the server needs LinuxCNC 2.9 or newer.
 - What refuses 2.8: the HAL service. `HalServiceServicer()` raises `RuntimeError(
@@ -482,7 +488,8 @@ under the dispatch lock, `SendCommand` (for a stop too) calls `_record_dispatch`
   mapper"); that is tolerance, not support.
 
 **Command helper process (`command_helper.py`, `command_helper_process.py`)**. Measured on
-the LinuxCNC 2.9.4 simulator (Debian's `linuxcnc-uspace` 2.9.4 package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the task process
+the LinuxCNC 2.9.4 simulator (the local container runs Debian's `linuxcnc-uspace` 2.9.4
+package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the task process
 `milltask` frozen by `SIGSTOP`. Do not change anything here without measuring again.
 - **What LinuxCNC does.** A `linuxcnc.command()` method writes its message to the command
   queue (one FIFO for all clients; the write assigns the serial) and then waits for the task
@@ -569,8 +576,8 @@ the LinuxCNC 2.9.4 simulator (Debian's `linuxcnc-uspace` 2.9.4 package; CI's e2e
   release raises after clearing the holder; the detached helper is still ended).
   A helper that ends before it writes anything (`CommandHelperEndedSilently`: killed or crashed
   while starting) is started once more (`HELPER_START_ATTEMPTS` = 2), with its exit status in
-  the log; one that answers `ready: false` or does not answer in time is not. Seen only on
-  macOS, about once in ten parallel full test runs, always next to gRPC's "Other
+  the log; one that answers `ready: false` or does not answer in time is not. Seen only on the
+  macOS test machine, about once in ten parallel full test runs, always next to gRPC's "Other
   threads are currently calling into gRPC, skipping fork() handlers" (subprocess forks there);
   the cause is not known. Not seen on Linux: 500 helper starts in a row on the 2.9
   simulator, none ended silently (median 9.9 ms, max 14.8 ms). `TestHelperThatEndsWhileStarting`.
@@ -658,8 +665,8 @@ the LinuxCNC 2.9.4 simulator (Debian's `linuxcnc-uspace` 2.9.4 package; CI's e2e
   taken sits in a `try/finally` ending in `release_if_owned()`. With the turn held:
   `_preparation_still_holds`, then `_send_holding_the_turn` does `begin_command()` (starts
   nothing), the cached echo (`_newest_echo`), the serial read, the shared memory check (two
-  small /proc reads; not for a stop), `_reason_not_to_send` and the stop counter as the last step, the
-  handler, then `_linuxcnc_took_a_message` and `_record_dispatch`; the turn is given back and then
+  small /proc reads), `_reason_not_to_send` and the stop counter as the last step, the
+  handler, then the serial comparison and `_record_dispatch`; the turn is given back and then
   `_task_has_echoed` reads the status. Handler validation uses the bounds read before the turn
   (`_turn_preparation`), so the only checks that wait for the turn are the ones that need no
   read. Every waiting command holds a command pool thread (see "Stops first", workers).
@@ -775,8 +782,8 @@ change anything here without measuring again.
   'unrecognized error -1')` after the timeout and raises `Error buffer invalid` afterwards. A
   command sent while the status semaphore is held goes out and its echo wait (peeks of the
   status) took 10 to 14 s in the helper, `acknowledged` unset; with the command semaphore
-  held the write times out after 10 s, `RCS_ERROR` with `not_sent` true. Without the rules
-  below (1.0, and the development versions before them), the whole server stood still 10 s per read; then `err=5` was taken for a
+  held the write times out after 10 s, `RCS_ERROR` with `not_sent` true. What 1.1 before
+  this did with it: the whole server stood still 10 s per read; then `err=5` was taken for a
   lost connection and `_reconnect` reset the dispatch records and issued serials and
   restarted the helper: a WaitComplete in progress answered `RCS_ERROR` with that text while
   the move went on, a targeted wait started afterwards was refused, an untargeted one
@@ -890,7 +897,7 @@ change anything here without measuring again.
     short-lived reader can hold the semaphore at GETVAL and be exited and reaped by the
     GETPID/kill (`test_a_holder_that_let_go_before_the_second_look_is_not_gone`). Then
     `_declare_linuxcnc_gone` (health NOT_SERVING, `linuxcnc-gone`, `on_unrecoverable`,
-    `serve()` raises `UnrecoverableConnectionError`, the CLI exits 1; stops still go out through a fresh helper). GETPID gives 0 for a
+    `serve()` exits 1; stops still go out through a fresh helper). GETPID gives 0 for a
     process outside this PID namespace (a server in a container sharing IPC but not PIDs):
     `semaphore_holder` returns None, i.e. "cannot check".
   - The cap: `MAX_CHANNELS_PER_STALL` (100) counts only attempts made under the backoff
@@ -947,7 +954,7 @@ change anything here without measuring again.
   true, the other RPCs at most 16 ms, and the next send 30 ms with `acknowledged` true.
   Holds of 15 s, longer
   than the stock 10 s timeout (3 idle hits, 3 during a 32 s move, the error buffer), side by
-  side: a server without these rules answered GetStatus up to 16.5 s and GetServerInfo and
+  side: the server before this change answered GetStatus up to 16.5 s and GetServerInfo and
   health up to 9.96 s late, a send took 15.5 s, it tried to reconnect 27 times, every wait in
   progress answered `RCS_ERROR`, a targeted wait started after the hold was refused, an
   untargeted one answered `RCS_DONE` mid-move in 3 of 3 moves, and the fake error was
@@ -964,7 +971,8 @@ change anything here without measuring again.
 
 **Stops first (`command_scheduler.py`, `_send_stop`, `_send_holding_the_turn(for_a_stop=True)`,
 `_wait_out_the_hold`, `call_budget.py`)**. Measured on the LinuxCNC 2.9.4 simulator, task frozen
-by `SIGSTOP` where it says so; raw output and scripts are not in the repository. Do not change any rule here without measuring again.
+by `SIGSTOP` where it says so; raw output and scripts are kept with the measurements, not in the
+repository. Do not change any rule here without measuring again.
 - **Measured facts it rests on.** A command call writes its message to LinuxCNC's FIFO
   command queue (one for all NML clients; the write assigns the serial) and then waits up to
   5.0 s for the task to echo it, returning as soon as the echo arrives. Nothing overtakes the
@@ -1264,13 +1272,6 @@ by `SIGSTOP` where it says so; raw output and scripts are not in the repository.
   6 s by a measuring hook, 14 jog starts held in their preparation, three E-stops 0.2 s apart,
   3 runs): the E-stops were written 2-57 ms after they were sent and all answered within 0.6 s,
   `acknowledged` unset; the jog starts were refused as overtaken.
-  One holder of that lock is the command ahead of the stop: it gives the turn back and then
-  makes its own blocking `acknowledged` read, at the moment the stop's call goes out. A test
-  that asserts a stop's `acknowledged` true must keep the two reads apart: hold the stop's own
-  call until the command ahead has answered (`answer_the_command_ahead_before_the_stop` and
-  `BlockingInProcessCommand.pass_the_block_to` in `tests/test_stop_priority.py`), and release
-  stops behind each other one at a time. Without that it fails about once in a few hundred runs
-  under load, with `acknowledged` unset.
 - **A dispatch the status cannot judge has an unknown outcome.** `_record_dispatch` with
   `accept_for_targeted_waits` false (another LinuxCNC's status, or LinuxCNC gone) also sets
   `_latest_outcome_unknown = WAIT_OUTCOME_NOT_JUDGED_MESSAGE`, in the success and the partial
@@ -1301,7 +1302,7 @@ by `SIGSTOP` where it says so; raw output and scripts are not in the repository.
   - **A stop sender thread with early answers** (stops accepted by the RPC, written by one
     sender thread, the RPC answered within a second with a progress value). Stops accepted but
     not yet written needed owners, recovery when the sender died, and a final publication of
-    each outcome, and repeated fixes could not make that sound: a stop could disappear
+    each outcome, and three rounds of fixes could not make that sound: a stop could disappear
     before its hand-over and hold for ever, recovery could report `not_sent` after another
     sender had written the same stop, and a partial recovery could give WaitComplete a false
     `RCS_DONE`.
@@ -1395,13 +1396,8 @@ of this without re-measuring):
   connected. Otherwise it runs the thread `linuxcnc-connection-waiter`: probe at once, then
   after 1, 2, 4 s, then every `MAX_WAIT_FOR_LINUXCNC_INTERVAL` (5 s); connect when the probe
   passes; then **the thread ends**.
-- **No background thread reconnects, by decision; the instance watch only stops.**
-  `_connected` only ever goes from False to True. The one reconnect is 1.0's RPC-side
-  `_reconnect` (below): GetStatus and StreamStatus call it when a status read raises
-  `linuxcnc.error` other than the read timeout (a timed-out read is `StatusUnreadable` and
-  replaces the status object instead). It is rare, and it gives up once LinuxCNC has been
-  declared gone; if no gone check has fired it can reach a LinuxCNC that started again
-  (`connection_replaced(new_linuxcnc)`). A watcher that reconnects (probe every 2 s,
+- **Nothing reconnects once connected, by decision; the instance watch only stops.**
+  `_connected` only ever goes from False to True. A watcher that reconnects (probe every 2 s,
   declare the connection lost after two failures, reconnect when the echo serial went
   backwards) is deliberately not part of the server: changing the connection from a
   background thread while RPC threads use it is hard to get right (a late probe result that
@@ -1546,9 +1542,8 @@ of this without re-measuring):
      (`nml_file.source_nml_file_path`), not from the private copy (same keys, but the log line
      names the file). No
      `/proc` (not Linux): check skipped, triggers 1 and 2 still work. Checked right after
-     every connect (`_connect`), before every command that is not a stop (inside the command
-     lock, before the last `_reason_not_to_send`; a stop only reads the gone flag, see "Stops
-     first"), and by the instance watch.
+     every connect (`_connect`), before every command (inside the command lock, before the
+     last `_reason_not_to_send`), and by the instance watch.
 - **The instance watch** (`start_watching_linuxcnc_instance`, thread
   `linuxcnc-instance-watch`, started by `create_server` after the waiting thread, never by
   the constructor): every `LINUXCNC_INSTANCE_CHECK_INTERVAL` (2 s), once connected, the
@@ -1638,14 +1633,13 @@ of this without re-measuring):
   process that never failed in-process can reconnect after a LinuxCNC restart.
 - `_connect_if_unchanged_since(snapshot)` is how the waiting thread and `_reconnect()`
   connect: the probe runs without the lock, so each takes `_connection_snapshot()`
-  (`_connected`, `_connection_generation`) first. The snapshot and the stop flag are
-  compared under the state lock before anything is built, and again in `_publish_connection`
-  with the state lock held and the turn taken; connects run one at a time
-  (`_connect_serializer`). Publishing waits for a command in progress to give back the turn
-  (seconds with a task that does not answer); that wait gives up when `close()` is called.
+  (`_connected`, `_connection_generation`) first, and the connect happens only if that is
+  still current and `close()` has not been called, checked in the same command-lock hold
+  (every connect takes the command lock, so no other connect can come between). It waits for
+  a command in progress, which takes seconds with a task that does not answer; the wait
+  gives up when `close()` is called.
 - `_reconnect(failed_connection)` is 1.0's RPC-side reconnect (GetStatus/StreamStatus call it
-  when a held `poll()` raises `linuxcnc.error` other than the read timeout, which per the
-  above rarely if ever happens).
+  when a held `poll()` raises `linuxcnc.error`, which per the above rarely if ever happens).
   It keeps its backoff loop but asks the probe before every connect. The callers take the
   snapshot in the lock hold of the poll that failed, so a reconnect for an old failure
   cannot replace a connection another RPC made since. Failing leaves `_connected` as it was.
@@ -1688,9 +1682,8 @@ of this without re-measuring):
   StreamStatus has no second poll: after a reconnect its loop polls again in the same inner
   `try`. With real gRPC `context.abort` raises
   a bare `Exception`, so an `except Exception` may only sit on a `try` whose body contains no
-  abort (direct or through `_abort_if_disconnected`): WaitComplete and GetMachineConfig have
-  it on their one `try`, GetStatus on both of its `try`s (the outer one and the inner one
-  around the poll after a reconnect; neither body contains an abort); ResolveFile has it on the inner `try` around
+  abort (direct or through `_abort_if_disconnected`): GetStatus, WaitComplete and
+  GetMachineConfig have it on their one `try`; ResolveFile has it on the inner `try` around
   the poll only (the outer one contains aborts and keeps catching just `ValueError` and
   `OSError`), with `except OSError: raise` before it so an `OSError` keeps its old message
   (StreamStatus's inner `try` has the same clause); StreamStatus records the failure in the inner `try`, breaks, and aborts after
@@ -1809,8 +1802,8 @@ only assigns: the three channels, `_latest_dispatch_record = None`, an empty
 echo serial behind the newest good read taken *before the new channel's first poll* means a
 LinuxCNC that started again; compared with a later one it could look backwards only because
 the old channel read on, `test_a_read_on_the_old_channel_during_the_connect_does_not_end_the_hold`),
-the newest good read, the INI settings read beforehand (`_read_ini_for_a_connect`, through `_admitted_ini_read`
-and `_read_ini_values`, outside every lock, or None when the new status shows the machine in cycle) and the auto error mode decided
+the newest good read, the INI settings read beforehand (`_read_ini_settings`, outside every
+lock, or None when the new status shows the machine in cycle) and the auto error mode decided
 from them (`_auto_error_mode_for`), `_connection_generation += 1`, and the health listener
 (`_set_connected`). A stop waits for a connect only for that. A failed attempt changes nothing and ends the helper it started; a successful one
 ends the previous helper. A connect that cannot publish (closed, gone, snapshot changed) ends
@@ -2405,6 +2398,522 @@ import `hal`; the service passes in what it read, so the mapper is testable with
 - In Node/TypeScript `s64_value`/`u64_value` are JavaScript numbers: exact up to 2^53, the
   nearest number beyond, never scaled (1.0 divided them by 1e6). See "Generating Protos".
 
+**WebSocket bridge (`websocket_bridge.py`, `websocket_client.py`)**: an optional WebSocket
+endpoint carrying the gRPC API for clients that cannot speak gRPC (web pages). Off unless
+`--websocket-port` is given. User docs: `docs/content/websocket.md`. The wire contract is
+the header of `proto/websocket.proto`; keep it, the docs and the code saying the same thing.
+- **A proxy to the gRPC port, not a second front end to the servicers (by decision).** The
+  bridge opens one gRPC channel to the server's own port and forwards raw bytes
+  (`channel.unary_unary(method).future(...)` / `unary_stream(method)` with no serializers).
+  It never calls a servicer. The servicers depend on real gRPC context behaviour: `abort`
+  raises, the return value of `add_callback`, `send_initial_metadata` in StreamErrors,
+  `set_code` in WatchValues. A proxy keeps all of it, needs no fake context, carries the
+  health service, and works in front of `tests/mock_server.py` unchanged. The cost is one
+  loopback hop per call. Do not add direct servicer dispatch. The channel sets
+  `grpc.enable_http_proxy` 0: the target is this machine.
+- `websocket_bridge.py` imports without `linuxcnc` or `hal`, so it does not import `server.py`
+  or the services. `test_bridge_and_client_import_without_linuxcnc_or_the_server` checks it.
+- **Envelope**: `proto/websocket.proto`, package `linuxcnc.websocket`. `ClientFrame{call_id,
+  start | cancel}`, `ServerFrame{call_id, headers | message | end}`. `end` (`CallEnd`, a gRPC
+  status code and message) is always the last frame of a call. `CallStart.timeout_ms` becomes
+  the gRPC deadline, counted from the frame's arrival; 0 ends the call at once with
+  `DEADLINE_EXCEEDED`. `websocket.proto` is generated for Python and Node only: it is not in
+  the Go or Rust generation and not in `packages/rust/proto`.
+- Methods are looked up in `build_method_table()`, built from the pb2 service descriptors
+  (LinuxCNCService, HalService, `grpc.health.v1.Health`), which says unary or
+  server-streaming: 23 methods (12 + 9 + Check and Watch). Client-streaming methods are left
+  out. A new RPC is carried without a change in the bridge; the browser client needs a typed
+  method added by hand (`browser/client.ts`). An unknown method ends the call with
+  `UNIMPLEMENTED`. `test_method_table_lists_every_rpc_with_its_kind`.
+- **Handshake**: subprotocol `WEBSOCKET_SUBPROTOCOL` (`linuxcnc-grpc.v1`), so the format can
+  change under a new name. A missing or different subprotocol is refused by `websockets`
+  with HTTP 400, a refused origin with HTTP 403 (both measured on websockets 15.0.1, 16.1.1
+  and 17.4). `compression=None`. `open_timeout` is `OPEN_TIMEOUT_SECONDS` (5.0).
+  `process_request` (`_refuse_handshake_when_full`) answers 503 over the connection limit.
+- **Close codes** (`_read_frames`, `_start_call`, `_handle_connection`): text frame 1003
+  (`binary frames only`), a frame that does not parse 1007 (`not a ClientFrame`), a
+  `ClientFrame` with neither `start` nor `cancel` (an empty frame included) 1007, a `start`
+  whose `call_id` is in use 1008, a message in more than `MAX_MESSAGE_FRAGMENTS` (64) plus one
+  per `_MIN_AVERAGE_FRAGMENT_BYTES` (1024) fragments 1008 (`message in too many fragments`;
+  `websockets` before 17.4 keeps every fragment of an unfinished message, empty ones
+  included, so `_receive_message` reads with `recv_streaming` and counts), a message over
+  `max_size` 1009 (from `websockets`), a connection not built on `QueuedWriteSocket` 1011
+  (`unsupported websockets version`), server shutdown 1001 (`server shutting down`). A
+  stalled client gets no close frame: its socket is shut down.
+- **`headers` is sent for streams only**, after `grpc_call.initial_metadata()` returns, unless
+  the call has already failed (then only `end`), or fails while the frame waits to be queued
+  (the frame is dropped; see "Sending"). StreamErrors sends its metadata explicitly
+  once subscribed. The other streams send it with their first message, so `headers` arrives
+  just before that message (for WatchValues, with the first change). Unary calls send
+  `message` and `end` only.
+- **A `start` whose `call_id` is in flight closes the connection (1008) (by decision).**
+  Answering on that id, as an `end` with `INVALID_ARGUMENT`, would give the client two `end`
+  frames for one id and no way to tell which call each belongs to. A call id belongs to its
+  call from the `start` until the call's `end` is in the send queue; both happen under
+  `_BridgeConnection._state`, so a later call with the same id has all its frames after that
+  `end` (`test_call_id_stays_taken_until_the_end_of_its_call_is_queued`). Both clients keep
+  an id until its `end` arrives once the `start` may have reached the server, also after a
+  local cancel, abort, timeout or stream overflow; a `start` that certainly did not (the
+  browser client's held for the open, the Python client's not yet begun by its writer) is
+  dropped and frees its id at once (see "Python client" below); `test_call_id_of_a_running_call_closes_the_connection` and the Node test "never
+  start a call on the id of a call given up locally" pin the two sides.
+- **One rule for the end of a connection, whoever ends it (by decision).** The client leaves
+  (close frame or dropped TCP), the server shuts down, the client breaks the protocol, or the
+  client takes no data: `_BridgeConnection.end()` sets `_ended` and `_ended_at` and cancels
+  the streams; `serve()` then runs `_let_unary_calls_finish`, which waits until
+  `_ended_at + peer_end_unary_grace_seconds` (`PEER_END_UNARY_GRACE_SECONDS`, 5.0) for the
+  connection's unary calls: those handed to gRPC finish, and those waiting for a place are
+  still handed on by the dispatcher if their turn comes in that time. Then it cancels the
+  handed-on calls still running and drops (`_end_waiting_call`, never forwarded) the ones
+  still waiting. `_read_frames` checks `_ended` after every message, so nothing read after
+  that point starts a call. Reason: a `SendCommand` is handed to gRPC as it is read (it
+  never waits), so a stop the client sent is already on its way when the connection ends,
+  and cancelling it because the bridge (not the client) ended the connection would turn
+  "stop, then a bad frame" into no stop. The bound keeps an endless WaitComplete from
+  holding a worker for a client that is gone, and keeps a connection's backlog of waiting
+  calls from running long after it left. A `cancel` read earlier still wins. Tests: `test_stop_followed_at_once_by_a_bad_frame_is_carried_out`,
+  `test_start_before_a_bad_frame_runs_and_start_after_it_does_not`,
+  `test_bad_frame_ends_the_streams_and_lets_unary_calls_finish`,
+  `test_command_sent_just_before_leaving_is_forwarded` (40 departures, close frame and TCP
+  drop), `test_frames_sent_after_the_bridge_began_closing_start_nothing`,
+  `test_unary_call_of_a_client_that_left_is_cancelled_after_the_grace_time`,
+  `test_cancel_frame_wins_over_the_grace_time`. A `cancel` can arrive after the call was
+  carried out; `websocket.proto` and the docs say so.
+- **Admission** (`_start_call`, under `_state`, in this order): `call_id` in flight (above),
+  `timeout_ms` 0 (`DEADLINE_EXCEEDED` "timeout_ms is 0: the deadline passed when the call
+  arrived, and it was not carried out"; handed to gRPC, a timeout of 0 would mean no
+  deadline), unknown method (`UNIMPLEMENTED` "Unknown method: ..."), request size (`max_request_bytes(method)`: `MAX_COMMAND_REQUEST_BYTES`
+  64 KiB for `SEND_COMMAND_METHOD`, the whole `max_message_bytes` for `UPLOAD_FILE_METHOD`,
+  `MAX_REQUEST_BYTES` 256 KiB for the rest; the bounds come from the 10000-character MDI line
+  and a 1000-name WatchValues of 127-character HAL names,
+  `test_request_limits_fit_what_the_methods_carry`), then `MAX_COMMANDS_PER_CONNECTION` (256)
+  for `SEND_COMMAND_METHOD` (`/linuxcnc.LinuxCNCService/SendCommand` only; HAL's
+  `SendCommand` is an ordinary short call), `MAX_STREAMS_PER_CONNECTION` (4) for a stream,
+  then the bridge-wide counts in `WebSocketBridge.take_call_slot` (True: a place was taken),
+  and last, for a short call that found no place, the two waiting limits
+  (`_reason_not_to_wait_locked`). Every refusal after the unknown method is
+  `RESOURCE_EXHAUSTED` with the limit in the message, and no refused request is forwarded.
+  A cancel for an unknown id is ignored. The gRPC call is created inside the `_state` hold
+  (neither line waits for the server), so whoever ends the connection finds it in
+  `_calls_by_id`; a waiting call is entered there too.
+  - The per-connection counts (`_stream_count`, `_command_count`) and the bridge-wide ones go
+    down in `_finish_call`, when gRPC has finished the call, whether or not the client has
+    read the answer: answers a client has not read never make the bridge refuse a stop
+    (`test_stop_is_not_refused_because_earlier_answers_were_not_read`).
+  - **`SendCommand` is outside both bridge-wide counts** (`take_call_slot` returns True at
+    once for it), so no number of other calls, on this connection or others, can hold up or
+    refuse a stop. Only its 256 per connection applies.
+  - **Long-running calls** (every server stream, and WaitComplete): at most
+    `max_long_running_calls` over all connections (`DEFAULT_MAX_LONG_RUNNING_CALLS` 6), and
+    one more is refused with `long_running_limit_message()` ("Too many streams and
+    WaitComplete calls through the WebSocket bridge (the limit is 6)"); it never waits,
+    WaitComplete included. Each holds one of the gRPC server's workers for as long as it runs.
+    One that ends `CANCELLED` or `DEADLINE_EXCEEDED` keeps its place for
+    `LONG_RUNNING_SLOT_LINGER_SECONDS` (0.3) in `_lingering_slot_free_times`: the handler on
+    the server holds its worker until it notices (the real server looks every 0.25 s at most,
+    `STREAM_ERRORS_WAIT_INTERVAL`), and the channel does not say when that has happened.
+    `test_long_running_slot_is_free_again_soon_after_its_call_was_cancelled`,
+    `test_cancelled_streams_started_over_and_over_do_not_take_every_worker`.
+  - **Short calls** (everything else): at most `max_short_calls` in flight over all
+    connections (`DEFAULT_MAX_SHORT_CALLS` 6). They sit in the gRPC server's queue ahead of a
+    SendCommand that arrives later, so the number bounds how long a stop can be held up by
+    them. Over the cap a short call waits (`add_waiting_call`) and is forwarded when a place
+    frees. A new short call never takes a place while others wait (`take_call_slot` returns
+    False whenever `_waiting_calls_by_connection` is not empty).
+  - **Waiting calls** live in `WebSocketBridge._waiting_calls_by_connection`, an
+    `OrderedDict` of one deque per connection: arrival order within a connection, and the
+    connections take turns (`_next_waiting_call_locked` moves the served connection to the
+    end). Thread `websocket-bridge-dispatcher` (`_dispatch_waiting_calls`) is the only place
+    a waiting call is handed on (`hand_on_waiting_call`, with the time its deadline leaves);
+    it also ends calls whose deadline passes while they wait, from a heap
+    (`_waiting_call_deadlines`, pruned by `_drop_stale_deadlines_locked`), with
+    `DEADLINE_EXCEEDED` "The deadline passed while the call waited in the WebSocket bridge;
+    it was not carried out". A `cancel` ends a waiting call `CANCELLED` ("Cancelled while
+    the call waited in the WebSocket bridge") without forwarding. `_BridgedCall.is_waiting`,
+    read and written under the connection's `_state`, decides who deals with a call: the
+    one that finds it True and sets it False (dispatcher, cancel, deadline, end of
+    connection). `test_connections_take_turns_and_each_keeps_its_order`,
+    `test_call_that_arrives_while_others_wait_does_not_go_ahead_of_them`,
+    `test_deadline_that_passes_while_waiting_ends_the_call_unforwarded`,
+    `test_cancel_frame_ends_a_waiting_call_unforwarded`,
+    `test_calls_waiting_when_the_connection_ends_are_still_handed_on`,
+    `test_calls_still_waiting_when_the_time_after_the_end_is_over_are_dropped`.
+  - **Waiting limits, per connection**: `MAX_WAITING_CALLS_PER_CONNECTION` (64; "Too many
+    calls of this connection are waiting in the WebSocket bridge (the limit is 64)") and
+    `max_waiting_request_bytes`, the bytes of the waiting requests together, equal to
+    `max_message_bytes` (11,535,360 as `server.py` wires it; "The requests of this
+    connection that are waiting in the WebSocket bridge would take more than N bytes"). One
+    request may always wait whatever its size, so an upload can wait. **Not bounded
+    bridge-wide (by decision)**: measured 639 MB server RSS under an 18-connection upload flood,
+    and 64 connections could hold about 740 MB waiting. A bridge-wide limit
+    would be one more refusal a page has to handle, and the server has no authentication
+    anyway, so anyone who can reach the port can do worse.
+    `test_one_more_than_the_waiting_calls_a_connection_may_have_is_refused`,
+    `test_waiting_requests_of_a_connection_are_bounded_in_bytes`.
+  - The refusals that remain for these limits are sent `REFUSAL_DELAY_SECONDS` (0.05) late
+    (the frame's `not_before`): the long-running cap and the two waiting limits, nothing
+    else. A client that answers every refusal with a new call then cannot keep the process
+    busy with refusals. The per-connection stream and command caps, the size checks, an
+    unknown method and `timeout_ms` 0 are answered at once.
+- **Reserved gRPC workers** (`server.py`): `GRPC_WORKER_THREADS` (10, also `create_server`'s
+  `max_workers` default) minus `WORKERS_KEPT_FOR_SHORT_CALLS` (4) gives both
+  `WEBSOCKET_LONG_RUNNING_CALLS` and `WEBSOCKET_SHORT_CALLS` (6): the 4 workers kept free get
+  through 6 queued short calls in two rounds. `test_bridge_leaves_grpc_workers_free_for_short_calls`
+  pins the numbers, `test_ten_waits_do_not_keep_a_stop_from_being_answered` and
+  `test_send_command_is_answered_while_streams_and_waits_fill_the_bridge` the effect. The mock
+  uses the same numbers (`MOCK_WEBSOCKET_LONG_RUNNING_CALLS`, `MOCK_WEBSOCKET_SHORT_CALLS`).
+- **Known limit, measured:** the caps count only the bridge's own calls. Streams opened
+  directly on the gRPC port take workers from the 4 kept free: 4 native StreamErrors plus 6
+  WebSocket streams made a stop time out after 5 s on both transports. Documented in
+  `websocket.md`, `server.md` and the changelog's Known issues; not fixed, because the bridge
+  cannot see the server's other clients.
+- **Health `Watch` through the bridge** is an ordinary stream for the bridge: it takes one of
+  the bridge's long-running places, and on the server one of the health service's watcher
+  places (see "Health service": at most 4, `UNIMPLEMENTED` beyond). The bridge's test
+  backend (`running_grpc_backend` in `tests/test_websocket_bridge.py`) uses
+  grpcio-health-checking's servicer in its blocking variant, because that library's default
+  `Watch` can deadlock gRPC's event thread when watches are started and cancelled at once,
+  which the random start/cancel test does.
+- **Measured stop latency** (macOS, mock server, a stop sent during the flood; median /
+  max). 18 connections each keeping 32 GetStatus going: 2 / 2 ms through the bridge, and
+  1 / 3 ms on the native gRPC port at the same time; 60 connections: 2 / 3 ms and 1 / 1 ms;
+  18 connections x 32 uploads: 18 / 20 ms and 9 / 13 ms. The same GetStatus floods made by
+  native gRPC clients instead: 64 / 68 ms (18 connections) and 212 / 218 ms (60). The floods
+  flowed at 3,400 to 3,800 answers per second with none refused. Why: only
+  `max_short_calls` (6) short calls reach the server at once, so its workers stay free for
+  the stop; a native flood fills the server's queue ahead of it. Linux was not measured with
+  calls waiting in the bridge.
+- **Connections**: at most `max_connections` (`DEFAULT_MAX_CONNECTIONS`, 64). Over it, up to
+  `REFUSED_HANDSHAKES_AT_ONCE` (8) are answered with HTTP 503 at once and any more are closed
+  without an answer. Measured before a connection's first call: four file descriptors with
+  websockets 17 (one with 16), so 64 connections stay far below the usual 1024
+  (`test_bridge_limits_are_well_below_a_file_descriptor_limit`).
+- **Accept loop**: the bridge uses `websockets`' `serve()` only to bind and to build the
+  per-connection handler, and runs its own loop in thread `websocket-bridge`
+  (`_accept_connections`): `serve_forever()` returns for good when `accept()` fails, and in
+  websockets 16 keeps no record of the threads it starts. The listening socket is
+  non-blocking (a client that connected and left before `accept()` must not block it) and a
+  socket pair wakes the loop for `close()`. A failed accept (typically no descriptor left) is
+  logged at most every `ACCEPT_FAILURE_LOG_INTERVAL_SECONDS` (30) and retried after
+  `ACCEPT_RETRY_PAUSE_SECONDS` (0.5); `test_accepting_resumes_after_accept_fails`. Accepted
+  sockets are set blocking: on BSD and macOS they inherit the listening socket's mode.
+- **Threads**: per connection `websocket-bridge-connection` (handshake, then `_read_frames`,
+  which deals with every `start` at once and in order: hands it to gRPC, puts it among the
+  waiting calls, or refuses it; it never sends or waits for the client), `websocket-bridge-sender` (`_send_queued_frames`, the only thread that sends on or
+  closes the WebSocket, since either can wait for the closing handshake) and
+  `websocket-bridge-writer` (`QueuedWriteSocket`), plus the two threads `websockets` runs.
+  Bridge-wide, `websocket-bridge` (the accept loop), `websocket-bridge-dispatcher`
+  (`_dispatch_waiting_calls`: hands on waiting short calls and ends those whose deadline
+  passed; started in `start()`, stopped in `close()` after the connections have ended, since
+  until then their waiting calls may still be handed on) and `websocket-bridge-stream_N`
+  (`stream_threads`, as many as
+  `max_long_running_calls`, so at most 6): a stream keeps its long-running place until its
+  thread is done, so there are never more streams than threads. **No thread per unary
+  call**: gRPC calls `_unary_call_done` from its done-callback, in a channel thread all calls
+  share, so it must not wait. `test_a_connection_has_four_bridge_threads_however_many_calls_it_makes`.
+- **Sending**: everything to send goes through `_frames_to_send`. Unary answers, refusals and
+  the close (`_QueuedClose`) are queued without waiting. A stream's frame waits in
+  `_queue_stream_frame` until the connection's queue is empty and no more than
+  `send_buffer_bytes` (`SEND_BUFFER_BYTES`, 1 MiB) waits in the writer; gRPC flow control
+  then holds the stream's server side back. The wait also ends when the gRPC call ends with
+  a status other than OK (a `cancel`, the deadline, the end of the connection):
+  `_stream_call_done`, the call's done-callback, sets `_BridgedCall.ended_with_an_error` and
+  wakes both waits (`wait_for_room`'s `stop_waiting`, `wake_room_waiters`). The frame is
+  dropped and the stream ends with the call's status, so a client that reads too slowly to
+  keep up cannot keep a stream's id, thread and long-running place after its call is over.
+  An OK end does not stop the wait: gRPC reports it only once every message has been read
+  from the call, and those are all forwarded.
+  `test_stream_waiting_for_a_client_that_is_behind_ends_at_a_cancel`,
+  `..._ends_at_its_deadline`. `_finish_call` acts only for the call that is in
+  `_calls_by_id` under its id, so a call is finished once: `ThreadPoolExecutor.submit()`
+  queues the work before it starts a thread, and when that thread does not start, the
+  work stays queued and a later thread runs it; `_forward_stream` then returns at once
+  (`test_stream_whose_thread_did_not_start_is_not_forwarded_by_a_later_thread`).
+  `max_unsent_bytes` = `send_buffer_bytes +
+  max_message_bytes + UNWAITED_WRITE_BUFFER_BYTES` (1 MiB), about 13 MiB, is the writer's
+  `max_pending_bytes`: more waiting ends the connection ("left more than N bytes waiting to
+  be read"). `_end_if_too_much_is_queued` applies the same bound while the sender is held in
+  a closing handshake.
+- **Writes are queued (`QueuedWriteSocket`) so a client that does not read cannot stop the
+  bridge reading it.** `websockets` (15, 16 and 17) holds the connection's protocol lock
+  across `socket.sendall`, and the thread that processes received bytes needs the same lock.
+  `connection_with_queued_writes` builds the `ServerConnection` on a `QueuedWriteSocket`,
+  whose `sendall` only queues. One write path for every platform and for TLS: the real socket
+  is non-blocking, the writer `send`s at most `_WRITE_CHUNK_BYTES` (16 KiB, one TLS record)
+  and waits with poll (`_WRITER_POLL_SECONDS` 0.25) but tries a send every round, since a
+  socket can take bytes before it is reported writable (Linux reports it at a third free).
+  `SO_SNDLOWAT` is set to 1 where the system allows it (BSD, macOS; Linux refuses it).
+  `recv` and `settimeout` are emulated on the non-blocking socket, so `websockets` sees a
+  blocking socket with its timeout; a read waits at most `_READER_POLL_SECONDS` (1.0) at a
+  time, because closing a descriptor does not wake a thread polling it. `_socket_use` is held
+  for each single `recv` and `send`: a non-blocking TLS socket cannot be read and written at
+  the same moment (measured: reads end with "EOF occurred in violation of protocol").
+  `ENOBUFS`/`ENOMEM` (macOS on a busy loopback) are retried; after a peer-gone error later
+  sends are dropped without an error, so `websockets` goes on reading what the peer sent
+  before it left. A queued `SHUT_WR` keeps the half-close behind the close frame. `close()`
+  joins the writer before closing the descriptor. This relies on `websockets` using the
+  socket only through `recv`, `sendall`, `settimeout`, `shutdown`, `close` and its
+  descriptor (true for 15.0.1, 16.1.1 and 17.4); `_handle_connection` refuses a connection
+  not built on the wrapper. `TestQueuedWriteSocket`, `TestClientOverTls`.
+- **Write tickets** (`WriteTicket`, `QueuedWriteSocket.ticketed_writes`, `withdraw`): for
+  taking a frame back after it was handed to `websockets` but before any byte of it left.
+  What a thread `sendall`s inside `ticketed_writes(ticket)` is queued under the ticket;
+  `withdraw(ticket)` removes all of it or nothing, and returns False once the writer has
+  taken the first entry (`transmission_begun`, set in the lock hold that takes it, because a
+  TLS send that took nothing must be repeated with the same bytes) or if nothing was queued
+  under it. A ticket's `expires_at`: the writer drops a frame it has not begun once the
+  ticket has expired, as `withdraw` would. Relies on `websockets` calling `sendall` in the
+  thread that called `send` (true of 15.0.1, 16.1.1 and 17.4). Used by the Python client
+  for its `start` frames (expiry = the call's send deadline); the bridge does not use
+  tickets. `wait_for_room(limit, timeout_seconds, stop_waiting=None)` waits until no more
+  than `limit` bytes wait, for at most `timeout_seconds` (None: no limit), and returns
+  False on a stopped writer, a timeout, or once `stop_waiting()` (asked under the writer's
+  lock before each wait; whoever makes it true calls `wake_room_waiters()`) is true
+  (`is_stopped` tells the first apart).
+- **Slow and stalled clients**: a client that takes no byte for `write_stall_timeout_seconds`
+  (`WRITE_STALL_TIMEOUT_SECONDS`, 30.0) while bytes wait is disconnected: `on_stall`
+  (`_end_after_write_stall`) logs "took no data for 30.0 s" and ends the connection, and the
+  socket is shut down. Slow is not stalled (`test_client_that_reads_slowly_is_not_disconnected`).
+  The time is long because TCP shows a reader's progress only when the receiver announces
+  room again, which it does only once a good part of its buffer is free. Measured on
+  loopback over four minutes: steady readers at 8 kB/s and 30 kB/s kept their connection on
+  Linux and macOS (a 30 kB/s reader showed no progress for up to 8 s at a time); 2 kB/s kept
+  it on macOS and lost it after 30 s on Linux; 500 B/s lost it on both. Loopback segments
+  are 16 to 64 kB, the hard case; real Ethernet and Wi-Fi were not measured. Keepalive pings
+  (`websockets` defaults, 20 s interval, 20 s timeout) wait behind pending data, so a client
+  more than about 20 s behind is probably closed with 1011 (reasoned, not measured). A stop
+  is forwarded at once whatever the backlog
+  (`test_stop_is_forwarded_while_the_client_does_not_read`), but its answer can queue behind
+  it.
+- **`close()`** is bounded and idempotent (`_close_lock`: a second caller returns when the
+  first is done), and must not run on a connection's own thread. Order: set `_closing` (a
+  connection finishing its handshake afterwards is closed with 1001), wake and join the accept
+  thread, close the listening socket, the wake pair and the descriptors `websockets` opened
+  for its unused `serve_forever`/`shutdown` (a pipe in 16, a socket pair in 17); shut down the
+  sockets of threads still in the handshake; `end_and_close(1001)` every connection (streams
+  cancelled at once, frees the gRPC server's workers; the sender sends the close), wait up to
+  `CONNECTION_CLOSE_TIMEOUT_SECONDS` (2.0, also the `websockets` `close_timeout`) + 1 s for
+  each to stop reading and shut down the socket of any that has not; then wait for each
+  connection to finish, which includes the grace time for its unary calls (up to
+  `peer_end_unary_grace_seconds` + `HANDLER_JOIN_TIMEOUT_SECONDS`), join the handler threads
+  (`HANDLER_JOIN_TIMEOUT_SECONDS`, 5.0; an error is logged for one that does not end), stop
+  and join the dispatcher (after the connections, since until each has ended its waiting
+  calls may still be handed on), close the channel and shut the stream pool down. So
+  close() waits up to 5 s for unary calls already handed on
+  (`test_close_waits_for_a_command_that_was_handed_on`).
+- **Shutdown time**: normally up to about 5 s for the bridge (the grace time counts from
+  `end_and_close`, so the closing handshakes run inside it) plus the server's own
+  `SHUTDOWN_GRACE_PERIOD` (5). What the code bounds: 3 s for the closing handshakes
+  (`CONNECTION_CLOSE_TIMEOUT_SECONDS` + 1), then `peer_end_unary_grace_seconds` +
+  `HANDLER_JOIN_TIMEOUT_SECONDS` (10 s) for the connections to finish, then
+  `HANDLER_JOIN_TIMEOUT_SECONDS` (5 s) for the handler threads; after `server.stop`,
+  `SHUTDOWN_WAIT_TIMEOUT` (15 s). The dispatcher join, `channel.close()` and
+  `stream_threads.shutdown(wait=True)` have no timeout (they end once the connections are
+  gone and the channel is closed), so there is no stated total bound.
+- **Sizes**: `max_size` and the loopback channel's send and receive limits are
+  `MAX_RECEIVE_MESSAGE_BYTES` + `WEBSOCKET_ENVELOPE_BYTES` (1024), passed in by `server.py`.
+  `WEBSOCKET_ENVELOPE_BYTES` is defined in both `server.py` and `websocket_bridge.py`, because
+  `server.py` must import without `websockets`. `DEFAULT_MAX_MESSAGE_BYTES` in the bridge is
+  the same sum written out. `test_bridge_sizes_agree_with_the_server`
+  (`tests/test_server_options.py`) pins both. Change them together.
+- **Origins: no list means no check (by decision).** The UI page is hosted elsewhere, so
+  there is no single origin to default to. The bridge logs a warning at `start()` when it
+  runs without a list. With `--websocket-origin` (`action="append"`, one origin per option),
+  `websockets` compares each value with the `Origin` header as an exact string, and `None`
+  is added to the list so a request with no `Origin` header (a non-browser client) is
+  accepted. An empty list means no check. Because of the open default, `websocket.md`,
+  `server.md` and the README state that any page in a browser that can reach the port can
+  command the machine, and that binding to `127.0.0.1` does not stop a browser on the same
+  machine. Keep those statements while the default stands.
+- **Disconnecting does not stop motion.** A connection that ends has its streams cancelled,
+  its received commands handed on (normally carried out; one still waiting for the server's
+  command turn when the grace time ends is cancelled, and the server then refuses it unsent
+  unless it only stops something) and its other received unary calls carried out if the
+  bridge gets to them within the grace time (above); a jog or a running program carries on.
+  No automatic stop on disconnect (see "No mode or teleop switching" for the reasoning). The
+  docs tell UIs to send their own stop.
+- **Listening address** (`_listen_address`): `::` or `[::]` listens on IPv6 with dual stack
+  where available (as gRPC does), a bracketed or colon-containing host is IPv6, anything
+  else is passed through.
+- **Server wiring** (`server.py`): `--websocket-port` (unset = no bridge, 0 = a free port,
+  logged), `--websocket-host` (default: the value of `--host`), `--websocket-origin`
+  (repeatable). `serve()` has the matching keyword arguments `websocket_port`,
+  `websocket_host`, `websocket_origins`.
+  - `validate_websocket_options(port, websocket_port, websocket_host, websocket_origins)` runs
+    first in both `main()` (a `ValueError` becomes `parser.error`, exit status 2) and
+    `serve()` (raises before anything starts, so no servicer thread exists yet). It refuses a
+    port outside 0-65535 (or not an int, or a bool), `--websocket-host` or
+    `--websocket-origin` without `--websocket-port` (they would do nothing), a WebSocket port
+    equal to `--port` unless both are 0, and an origin `_websocket_origin_problem` says can
+    match no browser: not lower-case `scheme://host[:port]`, white space, a path, trailing
+    slash, query or fragment, user info, the scheme's default port, or no host (so `null`
+    and `*` are refused). Messages name the flag. A missing `websockets`
+    (`_load_websocket_bridge_class`, `RuntimeError` naming the extra, also before anything
+    starts) and a port that cannot be bound exit 1.
+  - `create_server` sets `server.bound_port` (the result of `add_insecure_port`), and
+    `serve()` forwards to it when `port` is 0, so `--port 0` works with a WebSocket port.
+  - `websocket_grpc_target(host, port)` lives in `websocket_bridge.py` (imported lazily by
+    `serve()`, and used by the mock): a `--host` in `ALL_INTERFACES_HOSTS` (`""`, `0.0.0.0`,
+    `::`, `[::]`) means `127.0.0.1:<port>`, an unbracketed IPv6 address is bracketed,
+    anything else is `<host>:<port>`.
+  - **Order in `serve()`**: the bridge is built and started after `server.start()`, inside
+    the same `try` as the main loop, so a bridge that fails to start is closed and the server
+    stopped by the same `finally`
+    (`test_bridge_that_fails_to_start_is_closed_and_the_server_stopped`). In that `finally`
+    the bridge is closed **first**: it cancels the streams it forwarded and waits (up to 5 s)
+    for the unary calls it had handed on, so `server.stop` finds none of its calls left to
+    wait out its grace period for. A failure of `websocket_bridge.close()` (an interrupt
+    included) is kept and not raised until the server has stopped: main's stop sequence runs
+    unchanged, `server.stop(grace=SHUTDOWN_GRACE_PERIOD)` (which `create_server`'s wrapper
+    turns into health `NOT_SERVING` and `servicer.close()`, see "Starting without LinuxCNC")
+    and the wait bounded by `SHUTDOWN_WAIT_TIMEOUT`; then the kept bridge failure is raised;
+    the signal handlers are put back in the outer `finally` after all of that. **On the
+    unrecoverable path** (the loop ended because `on_unrecoverable` reported) a bridge
+    `Exception` is logged with `logger.exception` ("Closing the WebSocket bridge failed") and
+    not kept, so `serve()` raises `UnrecoverableConnectionError`, which a supervisor needs
+    to see; an interrupt (`KeyboardInterrupt`, a `BaseException` that is not an `Exception`)
+    is still raised there
+    (`test_unrecoverable_connection_wins_over_a_bridge_that_fails_to_close`). The signal handler still only records the signal
+    (`test_signal_handler_still_only_records_the_signal`); the bridge is closed in the main
+    thread, never in the handler. `test_bridge_starts_after_the_server_and_closes_before_it_stops`,
+    `test_server_still_stops_when_closing_the_bridge_fails`.
+- **`WebSocketBridge` keyword arguments**: `allowed_origins` (None or empty: no check),
+  `max_message_bytes` (default `DEFAULT_MAX_MESSAGE_BYTES`), and `max_long_running_calls`,
+  `max_short_calls`, `max_connections`, `write_stall_timeout_seconds`,
+  `peer_end_unary_grace_seconds`, `open_timeout_seconds`, `send_buffer_bytes`, for each of
+  which `None` means the module constant, read when the bridge is built (which is what tests
+  monkeypatch). `bound_port` is the port after `start()`.
+- **Optional extra**: `websocket` (`websockets>=15.0`), also in `dev`. 15.0 is the first
+  release whose threaded server has keepalive pings (`ping_interval=20`, the default, is
+  used). `uv.lock` resolves 16.1.1 for Python 3.10 and 17.4 for 3.11 and later (17 needs
+  3.11). `make install` runs `uv sync --no-dev`, so on a LinuxCNC machine the extra needs
+  `uv sync --no-dev --extra websocket`. Tested platforms: the whole Python suite ran on macOS
+  and in Linux containers with Python 3.12 and websockets 17.4 and with Python 3.10 and
+  16.1.1, and on macOS also with 15.0.1.
+- **`uv.lock`** is main's lock with only the `websockets` entries added, plus the
+  `resolution-markers` the two versions need and the extra's metadata. No other package
+  moved and the lock stays at `revision = 2`. Plain `uv lock` adds the same entries but also
+  rewrites `revision` (to 3 with uv 0.11.21, to 5 with 0.13.10, the version CI pins), so the
+  file was edited to the result above. `uv lock --check` passes.
+- **Python client** (`websocket_client.py`): `WebSocketClient(url, origin=None,
+  open_timeout=10, max_message_bytes=DEFAULT_MAX_MESSAGE_BYTES,
+  max_buffered_stream_messages=None, proxy=True)` over `websockets.sync.client` (passes
+  `legacy=True` where the library knows it), a context manager. `wss://` works: the
+  `QueuedWriteSocket` then wraps a TLS socket, and the certificate is checked against the
+  default trust store (`TestClientOverTls` trusts a self-signed one through `SSL_CERT_FILE`).
+  It writes through the same `QueuedWriteSocket` (thread `websocket-client-writer`, same
+  stall timeout and limits), so a server that is slow to read never keeps it from reading;
+  a stall gives `UNAVAILABLE` "the server took no data for 30.0 s". Threads:
+  `websocket-client-reader` routes frames by `call_id` and never waits for a consumer;
+  `websocket-client-sender` sends the `start` frames in order, each once
+  `wait_for_room(SEND_BUFFER_BYTES, time left)` allows (no more than 1 MiB waiting in the
+  writer), waiting at most the time left on that call's timeout (without a timeout, until
+  there is room or the writer stops), so one call cannot hold up the next beyond its own
+  deadline; `websocket-client-canceller` sends the cancels
+  of dropped and overflowed streams and of interrupted calls, because a finalizer may run on
+  any thread and the reader must not wait; `websocket-client-closer` runs the closing
+  handshake.
+  - Opening raises `websockets` exceptions or `OSError`, not `WebSocketRpcError`.
+  - `close()` returns within about `CLOSE_TIMEOUT_SECONDS` (5.0): the closing handshake runs
+    in `websocket-client-closer` with `CLOSE_HANDSHAKE_TIMEOUT_SECONDS` (2.0), and the socket
+    is shut down if it has not returned by then (`TestCloseFallback`).
+  - `WebSocketRpcError(code, details)` with a `grpc.StatusCode`. Not a `grpc.RpcError` (no
+    `code()`/`details()` methods; the docs say so), picklable through `__reduce__`. A closed
+    connection gives `UNAVAILABLE` with details from `_describe_close` (who closed it, the
+    code and reason, or the cause of a lost connection), or the write stall.
+  - `timeout_to_milliseconds`: `None` and infinity mean no deadline, NaN and negative raise
+    `ValueError`, a non-number (a bool included) `TypeError`, otherwise rounded up to whole
+    ms and clamped at `MAX_TIMEOUT_MILLISECONDS` (2^32 - 1, 49.7 days); the local deadlines
+    are computed from the number sent, so a huge timeout never makes a wait no thread can
+    do (`TestLargeTimeout`). With a timeout the call is given up locally
+    `LOCAL_DEADLINE_MARGIN_SECONDS` (1.0) after it (`DEADLINE_EXCEEDED`, and a cancel is
+    sent), so the server's own `DEADLINE_EXCEEDED` normally arrives first. The id stays taken
+    until the server's `end`. `wait_for_headers` ends at the same local deadline and gives
+    up the call the same way (`TestWaitForHeadersDeadline`).
+  - **The timeout bounds the send.** `_start_call` queues the start for the sender and waits
+    (`_wait_until_start_sent`) only until the send deadline (the call's start time plus the
+    timeout sent). A start not handed over by then is withdrawn (`_withdraw_start`: its id is
+    freed, the encoded frame dropped, the sender skips it) and the call raises
+    `DEADLINE_EXCEEDED` "... Nothing was sent" from `call_unary` or `call_stream`.
+    `timeout=0` always ends there (`test_zero_timeout_fails_with_nothing_sent`). A start
+    handed over but still in the writer's queue when the timeout passes is taken back too:
+    its `WriteTicket` expires at the send deadline, so the writer drops it, and
+    `_deadline_reached` withdraws it (`_take_back_unsent_start`); the call ends
+    `DEADLINE_EXCEEDED` "... Nothing was sent" and its id is freed. One whose transmission
+    began is sent whole, and the server's own deadline answers it.
+    `TestTimeoutBoundsTheSend`.
+  - **Interrupts** (`_give_up_on_start`, `_hand_over_start`): a start not yet handed over is
+    withdrawn and nothing is sent. One handed over is cancelled through `_send_cancel`,
+    which first tries `_take_back_unsent_start`: if the writer has not begun on it, it is
+    removed from the queue, nothing was sent and the id is freed. Otherwise it may have
+    reached the server, so the call ends `CANCELLED` locally, keeps its id until its `end`
+    or the end of the connection, and gets a cancel frame (by the sender right after the
+    hand-over, `cancel_after_start`, or by the canceller). An interrupt inside
+    `websockets`' `send` may leave the frame with `websockets`, which sends it with the next
+    frame; `withdraw` cannot tell that from "never sent" (nothing was queued under the
+    ticket), so that call keeps its id until the connection ends unless its `end` arrives.
+    A cancel never goes out before its start.
+    While a cancel frame is being handed over its id is not given to a new call
+    (`_call_ids_with_cancel_on_its_way`), so a cancel cannot reach a newer call with the same
+    id. `TestInterruptedSend`, `TestCancelReachesOnlyItsOwnCall`.
+  - A request whose `ClientFrame` exceeds `max_message_bytes` fails locally with
+    `RESOURCE_EXHAUSTED` and nothing is sent (the bridge would close the connection, 1009).
+  - Streams buffer at most `DEFAULT_MAX_BUFFERED_STREAM_MESSAGES` (1024; client
+    `max_buffered_stream_messages`, per call `max_buffered_messages`); one more ends the call
+    locally with `RESOURCE_EXHAUSTED` after the kept messages and cancels it. A
+    `WebSocketStream` that is garbage-collected before it ended cancels itself
+    (`weakref.finalize`, `atexit = False`). `wait_for_headers(timeout)` returns `True` on
+    headers, `False` on timeout or a normal end without headers, and raises the call's error
+    if it failed before any headers.
+  - `proxy=True` lets `websockets` follow the environment's proxy settings, except that a
+    loopback URL (`localhost`, 127/8, `::1`; `_is_loopback_url`) connects directly, as a
+    browser does; `None` never uses a proxy.
+  - `call_unary`, `call_stream`; `LinuxCNCWebSocketStub`, `HalWebSocketStub` and
+    `HealthWebSocketStub` are built from the service descriptors. Call ids count from 1 and
+    wrap at `MAX_CALL_ID` (2^32 - 1), skipping ids in flight.
+- **Browser client** (`packages/node/src/browser/client.ts`, exported through
+  `browser/index.ts` with the browser `linuxcnc.ts` and `hal.ts`, but not the frame types of
+  `websocket.ts`): `LinuxCNCWebSocketClient(url, { WebSocket?, maxBufferedStreamMessages? })`,
+  global `WebSocket` by default, `binaryType = 'arraybuffer'` (a Blob is read asynchronously
+  and could reorder frames). RPCs grouped as `client.linuxcnc.*` (12, `getServerInfo`
+  included) and `client.hal.*` (9), lower camel case, written out by hand in the constructor
+  and the two `*WebSocketMethods` interfaces: a new RPC needs a line in each and a test in
+  `websocket.test.ts`. Requests as `DeepPartial` objects, options `{ timeoutMs, signal,
+  maxBufferedMessages }` (`timeoutMs` a whole number 0..2^32-1, otherwise `RangeError`; only
+  the server enforces it, the client has no timer). Unary calls return a `Promise`. Streams
+  are `ServerStream` (async iterable, `cancel()`, `accepted`, and leaving the loop cancels).
+  `callUnary`/`callStream` take a method name and bytes (for the health service).
+  `opened()`, `close()` (code 1000), `isClosed`, `GrpcStatusCode`, `WebSocketRpcError`
+  (`code` number, `details`). A call stays in `activeCalls`, and so keeps its id, until the
+  server's `end` or the connection closes, whatever the caller did (abort, cancel, leaving
+  the loop, buffer overflow, a message it could not decode); only a start still held for the
+  open is dropped and frees its id at once. Start frames of calls made while the socket
+  connects are held by call id and sent on open. Unread stream messages are bounded:
+  `DEFAULT_MAX_BUFFERED_STREAM_MESSAGES` (1024), the client option `maxBufferedStreamMessages`
+  or the call option `maxBufferedMessages`. One more cancels the call and fails the stream
+  with `RESOURCE_EXHAUSTED` after the kept messages. No reconnect: after a close every call
+  fails with `UNAVAILABLE`. A frame it cannot read closes the socket with 4000.
+  `package.json` `exports` has `./browser`, and the `.` entry is unchanged. No released
+  version has `./browser` yet.
+- **Browser codegen** (`packages/node/src/browser/`): see "Generating Protos".
+- **Mock server** (`tests/mock_server.py --websocket-port PORT`): starts the same bridge in
+  front of the mock and prints `WEBSOCKET_READY:<port>` after `READY:<port>`, so the Python
+  and Node tests share one fixture. Both lines carry the port actually bound, so `--port 0
+  --websocket-port 0` works; the bridge's target is `websocket_grpc_target(--host, bound
+  port)`, and its limits are `MOCK_WEBSOCKET_LONG_RUNNING_CALLS` and
+  `MOCK_WEBSOCKET_SHORT_CALLS` (`MOCK_GRPC_WORKERS` 10 minus 4, as in the server).
+  `packages/node/src/__tests__/websocket.test.ts` starts it with `--host 127.0.0.1 --port 0
+  --websocket-port 0`. Its signal handler only appends to a list and the main thread polls
+  it every `SHUTDOWN_POLL_INTERVAL` (0.05 s), then closes the bridge and calls
+  `server.stop(grace=5).wait()` in a `finally`, as `serve()` does. Stopping the server inside
+  the handler can deadlock (see "`serve()`'s signal handler only appends to a list").
+- **e2e**: `TestE2EWebSocketBridge` in `tests/test_e2e.py` (six tests, listed in
+  `docs/content/e2e-testing.md`) runs against the real server started by `e2e.yml` with
+  `--websocket-port "$E2E_WEBSOCKET_PORT"` (8080); the tests read `E2E_WEBSOCKET_URL`, kept in
+  step with the port in the workflow's `env`. Its `websocket_client` fixture depends on the
+  gRPC stub, so without a server the tests skip like the rest, and with the server up but no
+  bridge they fail rather than skip.
+
 **Tests and servicer threads**: every `LinuxCNCServiceServicer` whose error-channel mode is
 not `off` starts the `linuxcnc-error-reader` thread in its constructor. The
 `linuxcnc-instance-watch` thread is started only by `create_server` (or a test calling
@@ -2423,8 +2932,7 @@ returns with the old data and leaves the object invalid; a new object holds zero
 succeeds; the error channel returns the -1 tuple), so every rule has a test: the timed-out read
 not served, two polls before trust, zeros never served, no reconnect and nothing reset, waits
 keeping their command, the stream skipping, the rate limit and the semaphore gate, the gone
-detection untouched, the fake error dropped, the NML file's `P xemc default`/`P default default` fallback lines and
-the private NML file the child processes use. The
+detection untouched, the fake error dropped, the fallback and the child processes' file. The
 service module's timings are patched small there (`FAKE_*`); `test_the_documented_values`
 pins the real ones. The e2e side is described under "A task stopped while it holds a
 buffer".
@@ -2439,9 +2947,7 @@ shared a port silently, and a test reached the other run's mock while it was sto
 start the mock with `--port 0` too and dial the port from its `READY:<port>` line; a mock
 that ends without that line is a failure in each (Rust used to treat it as success and dial
 a fixed port). The mock mirrors the server's stop rules for indexes (a stop is checked
-against LinuxCNC's fixed arrays, `LINUXCNC_JOINT_SLOT_COUNT`/`LINUXCNC_SPINDLE_SLOT_COUNT`) and
-refuses a stop with a bad index like any refused command: `RCS_ERROR` with its
-`command_rejection_message` text, `not_sent` true.
+against LinuxCNC's fixed arrays) and answers a refused stop `STOP_NOT_WRITTEN`.
 
 **Tests and helper processes**: an autouse fixture in `tests/conftest.py` (`helper_stand_in`)
 puts `tests/helper_stand_in/` first on `PYTHONPATH` for every test, so any helper a test starts
@@ -2481,24 +2987,28 @@ make proto-all     # All languages
 
 **Go prerequisites:**
 ```bash
-go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.9
-go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
 ```
-Use the versions pinned in `ci.yml` (proto-check); another version changes the generated Go
-code and fails the proto check.
 
 **Rust prerequisites:**
 ```bash
-cargo install --locked protoc-gen-prost --version 0.5.0
-cargo install --locked protoc-gen-tonic --version 0.5.0
+cargo install protoc-gen-prost protoc-gen-tonic
 ```
-The versions are `PROTOC_GEN_PROST_VERSION` and `PROTOC_GEN_TONIC_VERSION` in `ci.yml`.
 
 **Node.js/TypeScript prerequisites:**
 ```bash
 cd packages/node && npm install
 # or globally: npm install -g ts-proto
 ```
+
+**Node.js browser files (second ts-proto run)**: the generated `linuxcnc.ts` and `hal.ts`
+import `makeGenericClientConstructor` from `@grpc/grpc-js` at runtime, so they cannot be
+bundled for a browser. `generate-protos.sh --node` therefore runs ts-proto a second time with
+`outputServices=false` on `linuxcnc.proto`, `hal.proto` and `websocket.proto`, into
+`packages/node/src/browser/`. Every other option (`esModuleInterop=true`,
+`exportCommonSymbols=false`) must stay the same as in the first run, so both sets of codecs
+encode and decode alike. `websocket.proto` is generated only in this run.
 
 **Node.js 64-bit integers (post-processing in `generate-protos.sh`)**: ts-proto's
 `longToNumber` throws beyond +-2^53, and every int64/uint64 field is a `number` in the
@@ -2522,6 +3032,15 @@ the generated files:
   field and breaks every TypeScript user.
 - The step is a no-op on an already patched file (it also runs without `--node`) and exits
   with an error on a file it does not recognise.
+- It runs on five files: `src/linuxcnc.ts`, `src/hal.ts`, `src/browser/linuxcnc.ts`,
+  `src/browser/hal.ts` and `src/browser/websocket.ts`, so both entry points decode alike.
+  Every file must have `longToNumber`, as generated or patched, except
+  `browser/websocket.ts` (`FILE_WITHOUT_SIXTY_FOUR_BIT_FIELDS`): its frame messages have no
+  64-bit field. That file is accepted only if it has no `longToNumber`, no
+  `timestampToNumber` and no 64-bit read (`.int64(`, `.uint64(`, `.sint64(`, `.fixed64(`,
+  `.sfixed64(`), and defines the `ClientFrame` and `ServerFrame` codecs, so an empty or
+  unrelated file under that name fails. A file that already has the patched helpers must
+  also decode at least one timestamp field with `timestampToNumber`.
 - `packages/node/src/__tests__/int64.test.ts` pins the decoding: values unscaled, timestamps
   in milliseconds.
 
@@ -2532,7 +3051,11 @@ All generated code is **committed** so users don't need protoc:
 - **Python**: `packages/python/linuxcnc_pb/` (re-exported via `src/linuxcnc_grpc/_generated/` for backwards compatibility)
 - **Go**: `packages/go/*.pb.go` (package `pb`; `go.mod` and the `client.go` wrapper, package `linuxcnc`, which re-exports these types, are at the repo root)
 - **Rust**: Generated at build time via `build.rs` (proto files in `packages/rust/proto/`)
-- **Node.js**: `packages/node/src/linuxcnc.ts`, `packages/node/src/hal.ts`
+- **Node.js**: `packages/node/src/linuxcnc.ts`, `packages/node/src/hal.ts` (with the gRPC
+  service code), and `packages/node/src/browser/linuxcnc.ts`, `hal.ts`, `websocket.ts` (messages
+  only, for `linuxcnc-grpc/browser`). `browser/client.ts` and `browser/index.ts` are written by
+  hand.
+- **Python** also gets `websocket_pb2.py` (no `_grpc` file: `websocket.proto` has no service).
 
 ## Package READMEs
 
@@ -2583,7 +3106,7 @@ All automation scripts are in the `scripts/` directory:
 
 | Script | Purpose |
 |--------|---------|
-| `generate-protos.sh` | Generate protobuf code for all languages |
+| `generate-protos.sh` | Generate protobuf code for all languages. `--node` runs ts-proto twice: with the gRPC service code into `packages/node/src/`, and without it into `packages/node/src/browser/` |
 | `generate-package-readmes.sh` | Generate package READMEs for npm/crates.io from root README |
 | `build-python.sh` | Build Python wheel and sdist |
 | `build-node.sh` | Build Node.js/TypeScript package |
@@ -2672,9 +3195,9 @@ The CI workflow uses aggressive caching to minimize build times:
 | Cache | Key | Jobs |
 |-------|-----|------|
 | protoc binary | `protoc-{VERSION}-linux-x86_64-sha256-{PROTOC_SHA256}` | proto-check, test-rust, examples-rust |
-| uv cache | `astral-sh/setup-uv` with `enable-cache: true` (setup-uv's default key) | All jobs with Python |
+| pip packages | `pyproject.toml` hash | All jobs with Python |
 | npm packages | `package-lock.json` hash | test-node, examples-node |
-| Go modules | Built-in (`actions/setup-go`, `cache: true`) | test-go, examples-go |
+| Go modules | Built-in (setup-go@v5) | test-go, examples-go |
 | Cargo (Rust) | `Swatinem/rust-cache` with `shared-key: rust-ci` | test-rust, examples-rust |
 | Cargo bin plugins | `cargo-bin-proto-plugins-{OS}-prost-{VERSION}-tonic-{VERSION}-v2` | proto-check |
 
@@ -2716,12 +3239,12 @@ check fails if it changes. Run the generator afterwards and check nothing genera
 ### Changelog
 
 `CHANGELOG.md` at the repo root is the release notes. Every user-visible change adds an entry
-under `## Unreleased` in the same commit as the change (sections, in this order: Highlights,
-Added, Changed, Upgrade notes, Deprecated, Fixed, and where needed Known issues, then
-Documentation and, where needed, Maintainer tooling). Highlights is a short list of one-line
-items, what a user gets; every entry describes a difference from the previous release, never
-from a development state in between. The version bump commit renames `## Unreleased` to
-the version. The protos carry no version of their own (packages are plain `linuxcnc` and
+under `## Unreleased` in the same commit as the change (sections: Added, Changed, Upgrade
+notes, Deprecated, Fixed, Documentation, and where needed Known issues and Maintainer
+tooling). The version bump commit renames `## Unreleased` to
+the version. The WebSocket bridge ships after 1.1.0, so its entries are in a
+`## 1.2.0` section of their own above `## Unreleased`; they stay there when `## Unreleased`
+becomes 1.1.0. The protos carry no version of their own (packages are plain `linuxcnc` and
 `hal`, and renaming them would change every RPC path): the package version is the API version.
 Additive proto changes are a minor bump; anything wire-incompatible is a major one.
 
@@ -2782,6 +3305,7 @@ User-facing documentation is a Hugo static site in the `docs/` directory, deploy
 | [docs/content/examples.md](docs/content/examples.md) | Examples guide and walkthroughs |
 | [docs/content/tutorial.md](docs/content/tutorial.md) | Step-by-step tutorial |
 | [docs/content/e2e-testing.md](docs/content/e2e-testing.md) | E2E testing with LinuxCNC simulator |
+| [docs/content/websocket.md](docs/content/websocket.md) | WebSocket bridge: install, flags, frame protocol, limits, clients, security |
 | [docs/content/using-with-claude.md](docs/content/using-with-claude.md) | linuxcnc-mcp, an MCP server built on this API |
 
 ### Local docs development

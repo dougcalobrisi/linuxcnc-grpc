@@ -1,0 +1,1290 @@
+"""
+Python client for the WebSocket bridge.
+
+    from linuxcnc_pb import linuxcnc_pb2
+    from linuxcnc_grpc.websocket_client import WebSocketClient, LinuxCNCWebSocketStub
+
+    with WebSocketClient("ws://machine:8080") as client:
+        stub = LinuxCNCWebSocketStub(client)
+        status = stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
+        with stub.StreamStatus(linuxcnc_pb2.StreamStatusRequest(interval_ms=100)) as stream:
+            for status in stream:
+                ...
+
+A gRPC client is the better choice wherever gRPC is available; this one exists
+for places where only a WebSocket gets through, and to test the bridge. It
+needs the optional `websockets` package (`pip install linuxcnc-grpc[websocket]`).
+"""
+
+import collections
+import inspect
+import ipaddress
+import itertools
+import math
+import queue
+import socket
+import threading
+import time
+import weakref
+from urllib.parse import urlsplit
+
+import grpc
+from google.protobuf import message_factory
+from google.protobuf.message import DecodeError
+from grpc_health.v1 import health_pb2
+from websockets.exceptions import ConnectionClosed
+from websockets.frames import CloseCode
+from websockets.sync.client import ClientConnection, connect as connect_websocket
+
+from linuxcnc_pb import hal_pb2, linuxcnc_pb2, websocket_pb2
+
+from .websocket_bridge import (
+    DEFAULT_MAX_MESSAGE_BYTES,
+    SEND_BUFFER_BYTES,
+    UNWAITED_WRITE_BUFFER_BYTES,
+    WEBSOCKET_SUBPROTOCOL,
+    WRITE_STALL_TIMEOUT_SECONDS,
+    QueuedWriteSocket,
+    WriteTicket,
+    connection_with_queued_writes,
+)
+
+# call_id is a uint32 on the wire.
+MAX_CALL_ID = 2**32 - 1
+
+# The longest deadline a frame can carry: timeout_ms is a uint32 (49.7 days).
+MAX_TIMEOUT_MILLISECONDS = 2**32 - 1
+
+# Messages of one stream kept for a caller that has not read them yet. One
+# more ends the stream with RESOURCE_EXHAUSTED.
+DEFAULT_MAX_BUFFERED_STREAM_MESSAGES = 1024
+
+# A call made with a timeout is given up locally this long after the timeout,
+# so the server's own DEADLINE_EXCEEDED normally arrives first.
+LOCAL_DEADLINE_MARGIN_SECONDS = 1.0
+
+# How long close() lets the WebSocket closing handshake take.
+CLOSE_HANDSHAKE_TIMEOUT_SECONDS = 2.0
+
+# How long close() waits for that handshake to return before it shuts the
+# socket down instead.
+CLOSE_TIMEOUT_SECONDS = 5.0
+
+_STATUS_CODE_BY_NUMBER = {status_code.value[0]: status_code for status_code in grpc.StatusCode}
+
+_FRAME_HEADERS = "headers"
+_FRAME_MESSAGE = "message"
+_FRAME_END = "end"
+
+_CONNECTION_CLOSED = "WebSocket connection closed"
+
+# The `start_outcome` of a call whose `start` frame is with the connection.
+_START_SENT = "start sent"
+
+
+class WebSocketRpcError(Exception):
+    """
+    A call ended with a status other than OK.
+
+    This is not a `grpc.RpcError`: code written for a gRPC channel that
+    catches `grpc.RpcError` does not catch it. It has no `code()` or
+    `details()` methods; the status is in the two attributes.
+
+    Attributes:
+        code: The status, a `grpc.StatusCode`. UNAVAILABLE when the WebSocket
+            connection closed before the call ended; the details then say
+            how it closed.
+        details: The status message.
+    """
+
+    def __init__(self, code: grpc.StatusCode, details: str):
+        super().__init__(f"{code.name}: {details}")
+        self.code = code
+        self.details = details
+
+    def __reduce__(self):
+        # The default would rebuild the error from its one-string message.
+        return (type(self), (self.code, self.details))
+
+
+def timeout_to_milliseconds(timeout) -> int | None:
+    """
+    The `timeout_ms` to send for a `timeout` in seconds, or None for no deadline.
+
+    None and infinity mean no deadline. A timeout is rounded up to whole
+    milliseconds, and one longer than `MAX_TIMEOUT_MILLISECONDS` is sent as
+    that (49.7 days).
+
+    Raises:
+        ValueError: `timeout` is negative or not a number (NaN).
+    """
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError(f"timeout must be a number of seconds or None, not {timeout!r}")
+    if isinstance(timeout, int):
+        # Before the float checks: an int beyond the range of a float makes
+        # them raise OverflowError.
+        if timeout < 0:
+            # Without the value: the text of a huge int is refused too.
+            raise ValueError("timeout must not be negative")
+        return min(timeout * 1000, MAX_TIMEOUT_MILLISECONDS)
+    if math.isnan(timeout):
+        raise ValueError("timeout must be a number of seconds or None, not NaN")
+    if timeout < 0:
+        raise ValueError(f"timeout must not be negative: {timeout!r}")
+    if math.isinf(timeout):
+        return None
+    if timeout >= MAX_TIMEOUT_MILLISECONDS / 1000.0:
+        return MAX_TIMEOUT_MILLISECONDS
+    return math.ceil(timeout * 1000)
+
+
+def _is_loopback_url(url: str) -> bool:
+    host_name = urlsplit(url).hostname
+    if host_name is None:
+        return False
+    if host_name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host_name).is_loopback
+    except ValueError:
+        return False
+
+
+def _describe_close(connection_closed: ConnectionClosed) -> str:
+    """How the connection ended, for the details of the calls that fail with it."""
+    received_close = connection_closed.rcvd
+    sent_close = connection_closed.sent
+    server_closed_first = received_close is not None and (
+        sent_close is None or connection_closed.rcvd_then_sent
+    )
+    if server_closed_first:
+        description = f"the server closed it with code {received_close.code}"
+        close_reason = received_close.reason
+    elif sent_close is not None:
+        description = f"this client closed it with code {sent_close.code}"
+        close_reason = sent_close.reason
+    else:
+        description = "the connection was lost"
+        close_reason = ""
+        if connection_closed.__cause__ is not None:
+            close_reason = (
+                f"{type(connection_closed.__cause__).__name__}: {connection_closed.__cause__}"
+            )
+    if close_reason:
+        description += f" ({close_reason})"
+    return f"{_CONNECTION_CLOSED}: {description}"
+
+
+def _wait_on(condition: threading.Condition, is_done, until: float | None) -> bool:
+    """
+    Wait on `condition` (held by the caller) until `is_done()` or until the
+    `time.monotonic()` value `until` passes. Returns `is_done()`.
+
+    Each single wait is at most `threading.TIMEOUT_MAX`: a longer one raises
+    OverflowError ("timestamp out of range for platform time_t").
+    """
+    while not is_done():
+        if until is None:
+            condition.wait()
+            continue
+        seconds_left = until - time.monotonic()
+        if seconds_left <= 0:
+            return False
+        condition.wait(min(seconds_left, threading.TIMEOUT_MAX))
+    return True
+
+
+def _earliest_deadline(*deadlines: float | None) -> float | None:
+    """The earliest of the `time.monotonic()` values given; None stands for none."""
+    set_deadlines = [deadline for deadline in deadlines if deadline is not None]
+    return min(set_deadlines) if set_deadlines else None
+
+
+class _PendingCall:
+    """
+    One call of the client: frames received for it, waiting for the caller to
+    read them, and how far its `start` frame got.
+
+    The `start_*` and `cancel_after_start` attributes are read and written
+    under the client's `_lock`.
+    """
+
+    def __init__(self, call_id: int, max_buffered_messages: int):
+        self.call_id = call_id
+        self._max_buffered_messages = max_buffered_messages
+        self._state = threading.Condition()
+        self._buffered_messages = collections.deque()
+        self._headers_received = False
+        # (status code, details) once the call is over for the caller. Kept,
+        # so every reader of the call sees it.
+        self._final_status = None
+        # True once the caller will read no more messages: it dropped the
+        # stream, or the call ended locally. Messages still arriving are
+        # discarded. A plain attribute, so a finalizer can set it from any
+        # thread without taking a lock.
+        self.abandoned = False
+        # True once the sender thread has begun to hand the `start` frame to
+        # the connection. From then on the server may have the call, so its
+        # id stays taken until the call's `end` or the end of the connection.
+        self.start_handed_over = False
+        # True once the caller gave up on a `start` that was not handed over
+        # yet: the sender thread skips it.
+        self.start_withdrawn = False
+        # True if the caller gave up while the `start` was being handed
+        # over: the sender thread sends a cancel right after it.
+        self.cancel_after_start = False
+        # _START_SENT once the `start` is with the connection, or the
+        # exception that sending it raised. Also set under `_state`.
+        self.start_outcome = None
+        # The encoded `start` frame until it is handed over or withdrawn.
+        # Not kept in the sender's queue, so a withdrawn upload does not
+        # hold its memory while the sender waits for room.
+        self.encoded_start_frame = None
+        # What the `start` frame is queued under in the connection's writer,
+        # from the hand-over on: as long as the writer has not begun on it,
+        # the frame can be taken back (see `_take_back_unsent_start`).
+        self.write_ticket = None
+        # `time.monotonic()` values, None for a call without a timeout: when
+        # the timeout passes, and when the call is given up locally.
+        self.send_deadline = None
+        self.local_deadline = None
+        # True once a caller has looked, at `send_deadline`, whether the
+        # `start` was still waiting in the writer's queue. Set under
+        # `deadline_stage_lock`, which callers that reach a deadline at the
+        # same time take one after the other.
+        self.send_deadline_checked = False
+        self.deadline_stage_lock = threading.Lock()
+
+    @property
+    def wait_deadline(self) -> float | None:
+        """
+        Until when a caller waits for the call's next frame: the timeout,
+        and once that was dealt with (`WebSocketClient._deadline_reached`)
+        the local deadline.
+        """
+        return self.local_deadline if self.send_deadline_checked else self.send_deadline
+
+    @property
+    def is_over(self) -> bool:
+        """True once the call has a final status."""
+        return self._final_status is not None
+
+    @property
+    def final_status(self):
+        """(status code, details) once the call is over, else None."""
+        return self._final_status
+
+    def deliver_headers(self) -> None:
+        with self._state:
+            self._headers_received = True
+            self._state.notify_all()
+
+    def deliver_message(self, payload: bytes) -> bool:
+        """
+        Keep a message for the caller. Never waits.
+
+        Returns False if there was no room: the call has then ended locally
+        with RESOURCE_EXHAUSTED, after the messages already kept, and the
+        server still has to be told to cancel it.
+        """
+        with self._state:
+            if self.abandoned or self._final_status is not None:
+                return True
+            if len(self._buffered_messages) >= self._max_buffered_messages:
+                self.abandoned = True
+                self._final_status = (
+                    grpc.StatusCode.RESOURCE_EXHAUSTED,
+                    f"The stream was cancelled: {self._max_buffered_messages} messages "
+                    f"were waiting to be read and another arrived",
+                )
+                self._state.notify_all()
+                return False
+            self._buffered_messages.append(payload)
+            self._state.notify_all()
+            return True
+
+    def finish(self, status_code: grpc.StatusCode, status_message: str) -> None:
+        """Set the final status, unless the call already has one."""
+        with self._state:
+            if self._final_status is None:
+                self._final_status = (status_code, status_message)
+            self._state.notify_all()
+
+    def set_start_outcome(self, start_outcome) -> None:
+        """Called by the sender thread, with the client's `_lock` held."""
+        with self._state:
+            self.start_outcome = start_outcome
+            self._state.notify_all()
+
+    def wait_for_start_outcome(self, until: float | None, or_final_status: bool) -> None:
+        """
+        Wait until the `start` has an outcome, or until `until` passes; with
+        `or_final_status`, also until the call has a final status.
+        """
+        with self._state:
+            _wait_on(
+                self._state,
+                lambda: self.start_outcome is not None
+                or (or_final_status and self._final_status is not None),
+                until,
+            )
+
+    def next_frame(self, local_deadline: float | None = None):
+        """
+        The next buffered message, or the final status once all messages are
+        read: `(_FRAME_MESSAGE, payload)` or `(_FRAME_END, (code, details))`.
+        The final status is returned every time from then on.
+
+        Returns None if `local_deadline` (a `time.monotonic()` value) passes
+        first.
+        """
+        with self._state:
+            frame_available = _wait_on(
+                self._state,
+                lambda: bool(self._buffered_messages) or self._final_status is not None,
+                local_deadline,
+            )
+            if not frame_available:
+                return None
+            if self._buffered_messages:
+                return _FRAME_MESSAGE, self._buffered_messages.popleft()
+            return _FRAME_END, self._final_status
+
+    def wait_for_headers(self, until: float | None):
+        """
+        True once headers arrived; else the final status if any; else None
+        (`until`, a `time.monotonic()` value, passed).
+        """
+        with self._state:
+            _wait_on(
+                self._state,
+                lambda: self._headers_received or self._final_status is not None,
+                until,
+            )
+            if self._headers_received:
+                return True
+            return self._final_status
+
+
+def _cancel_dropped_stream(pending_call: _PendingCall, calls_to_cancel) -> None:
+    """
+    Finalizer of a `WebSocketStream` nobody holds any more.
+
+    Runs in whatever thread dropped the last reference, possibly in the
+    middle of something else, so it takes no lock and sends nothing itself.
+    """
+    if not pending_call.is_over:
+        pending_call.abandoned = True
+        calls_to_cancel.put(pending_call)
+
+
+class WebSocketStream:
+    """
+    The responses of a server-streaming call. Iterate it to receive them.
+
+    Iteration ends when the server ends the stream, and raises
+    `WebSocketRpcError` if the stream ends with an error, which includes
+    CANCELLED after `cancel()`. As a context manager it cancels the call on
+    exit. A stream that is dropped without being read to its end is cancelled
+    as well, as a gRPC stream is.
+
+    Messages the caller has not read yet are kept up to a limit (see
+    `WebSocketClient`). When one more arrives the call is cancelled, and
+    iteration raises RESOURCE_EXHAUSTED after the messages that were kept.
+    """
+
+    def __init__(self, client, pending_call: _PendingCall, response_type):
+        self._client = client
+        self._pending_call = pending_call
+        self._response_type = response_type
+        self._end_lock = threading.Lock()
+        self._end_reported = False
+        # Must not refer to this object, or it would never be collected.
+        self._cancel_when_dropped = weakref.finalize(
+            self, _cancel_dropped_stream, pending_call, client._calls_to_cancel
+        )
+        # At interpreter exit the connection is going away with the process.
+        self._cancel_when_dropped.atexit = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        while True:
+            received_frame = self._pending_call.next_frame(self._pending_call.wait_deadline)
+            if received_frame is None:
+                self._client._deadline_reached(self._pending_call)
+                continue
+            frame_kind, payload = received_frame
+            if frame_kind == _FRAME_MESSAGE:
+                return self._response_type.FromString(payload)
+            status_code, status_message = payload
+            with self._end_lock:
+                end_already_reported = self._end_reported
+                self._end_reported = True
+            if end_already_reported or status_code is grpc.StatusCode.OK:
+                raise StopIteration
+            raise WebSocketRpcError(status_code, status_message)
+
+    def wait_for_headers(self, timeout: float | None = None) -> bool:
+        """
+        Wait until the server has sent the call's response headers.
+
+        For StreamErrors that means the subscription is in place. The wait
+        ends at the call's own deadline too (the timeout of the call plus
+        `LOCAL_DEADLINE_MARGIN_SECONDS`): the call then ends here with
+        DEADLINE_EXCEEDED and is cancelled, as iterating it would.
+
+        Returns:
+            True when the headers have arrived. False if `timeout` seconds
+            pass first, or if the stream ended normally without sending any.
+
+        Raises:
+            WebSocketRpcError: The call ended with an error before any
+                headers (a stream that fails at once never sends them), or
+                its deadline passed. The same error is raised again when the
+                stream is iterated.
+        """
+        wait_ends_at = None if timeout is None else time.monotonic() + timeout
+        while True:
+            call_deadline = self._pending_call.wait_deadline
+            headers_or_final_status = self._pending_call.wait_for_headers(
+                _earliest_deadline(wait_ends_at, call_deadline)
+            )
+            if headers_or_final_status is True:
+                return True
+            if headers_or_final_status is not None:
+                status_code, status_message = headers_or_final_status
+                if status_code is not grpc.StatusCode.OK:
+                    raise WebSocketRpcError(status_code, status_message)
+                return False
+            if call_deadline is not None and time.monotonic() >= call_deadline:
+                self._client._deadline_reached(self._pending_call)
+                continue
+            return False
+
+    def cancel(self) -> None:
+        """Ask the server to cancel the call. Does nothing once it has ended."""
+        if not self._pending_call.is_over:
+            self._client._send_cancel(self._pending_call)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exception_type, exception, traceback):
+        self.cancel()
+        return False
+
+
+class WebSocketClient:
+    """
+    One WebSocket connection to the bridge. Calls can run on it concurrently
+    and from several threads.
+
+    Args:
+        url: The bridge's address, e.g. "ws://192.168.1.50:8080".
+        origin: Value for the `Origin` header. Not needed unless the server
+            restricts origins and should treat this client as a web page.
+        open_timeout: Seconds to wait for the connection to open.
+        max_message_bytes: Largest message accepted from the server, and the
+            largest this client sends: a request that would make a larger
+            WebSocket message fails with RESOURCE_EXHAUSTED and is not sent.
+            The bridge closes the connection on a larger message, so keep
+            this at or below the bridge's own limit (the default is the
+            bridge's default).
+        max_buffered_stream_messages: Messages of one stream kept for a
+            caller that has not read them yet. Default:
+            `DEFAULT_MAX_BUFFERED_STREAM_MESSAGES`.
+        proxy: True (the default) uses the proxy the environment or the
+            system configures for the address (`http_proxy`, `no_proxy`,
+            ...), except that a loopback address ("localhost", 127.x.x.x,
+            ::1) is always connected to directly, as a browser does. None
+            never uses a proxy. A string is the URL of the proxy to use.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        origin: str | None = None,
+        open_timeout: float | None = 10,
+        max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
+        max_buffered_stream_messages: int | None = None,
+        proxy: str | bool | None = True,
+    ):
+        self._max_message_bytes = max_message_bytes
+        if max_buffered_stream_messages is None:
+            max_buffered_stream_messages = DEFAULT_MAX_BUFFERED_STREAM_MESSAGES
+        self._max_buffered_stream_messages = max_buffered_stream_messages
+        build_queued_connection = connection_with_queued_writes(
+            ClientConnection,
+            WRITE_STALL_TIMEOUT_SECONDS,
+            thread_name="websocket-client-writer",
+            max_pending_bytes=SEND_BUFFER_BYTES + max_message_bytes + UNWAITED_WRITE_BUFFER_BYTES,
+        )
+        # The connection, once `websockets` has built it: its writer and
+        # receiving threads run from then on, before the opening handshake.
+        built_connections = []
+
+        def build_connection(*connection_arguments, **connection_options):
+            built_connection = build_queued_connection(
+                *connection_arguments, **connection_options
+            )
+            built_connections.append(built_connection)
+            return built_connection
+
+        connect_options = dict(
+            origin=origin,
+            subprotocols=[WEBSOCKET_SUBPROTOCOL],
+            compression=None,
+            open_timeout=open_timeout,
+            close_timeout=CLOSE_HANDSHAKE_TIMEOUT_SECONDS,
+            max_size=max_message_bytes,
+            # Writes go through a queue, so a server that is slow to read
+            # never keeps this client from reading (see QueuedWriteSocket).
+            create_connection=build_connection,
+        )
+        connect_parameters = inspect.signature(connect_websocket).parameters
+        # Newer `websockets` releases want to be told that the connection is
+        # not used as a context manager; older ones do not know the argument.
+        if "legacy" in connect_parameters:
+            connect_options["legacy"] = True
+        if "proxy" in connect_parameters:
+            if proxy is True and _is_loopback_url(url):
+                proxy = None
+            connect_options["proxy"] = proxy
+        try:
+            self._websocket = connect_websocket(url, **connect_options)
+        except BaseException:
+            # `websockets` closes the connection after an Exception in the
+            # opening handshake, not after an interrupt such as
+            # KeyboardInterrupt. Done here as `websockets` does it:
+            # `close_socket()` wakes the receiving thread (with `websockets`
+            # 17 it waits on the descriptor and on a socket pair, and only
+            # the pair wakes it once the descriptor is closed) and closes the
+            # socket, which ends its writer thread. Doing it twice does no
+            # harm.
+            for built_connection in built_connections:
+                built_connection.close_socket()
+                built_connection.recv_events_thread.join()
+            raise
+        self._writer = self._websocket.socket
+        if not isinstance(self._writer, QueuedWriteSocket):
+            self._websocket.close()
+            raise RuntimeError(
+                "This version of the websockets package did not build the connection "
+                "on the client's socket; it cannot be used"
+            )
+        self._writer.on_stall = self._note_write_stall
+
+        self._lock = threading.Lock()
+        self._pending_calls_by_id: dict[int, _PendingCall] = {}
+        # Ids of calls whose `cancel` frame is being handed to the connection,
+        # with how many are. Not given to a new call meanwhile even if the
+        # call's `end` arrives: the cancel would reach the new call.
+        self._call_ids_with_cancel_on_its_way = collections.Counter()
+        self._call_id_counter = itertools.count(1)
+        self._connection_closed = False
+        # Why calls fail once the connection has closed.
+        self._closed_details = _CONNECTION_CLOSED
+        # (pending call, send deadline) for the sender thread, which waits
+        # for room and sends the `start` frames in order. Callers wait for
+        # their own start only as long as its timeout allows.
+        self._starts_to_send = queue.SimpleQueue()
+        # Calls to cancel from a thread of its own: streams that were dropped
+        # (their finalizer may run anywhere), streams that overflowed
+        # (noticed by the reader thread, which must not wait) and calls whose
+        # caller was interrupted. The call objects, not their ids: an id may
+        # belong to a newer call by the time the cancel goes out.
+        self._calls_to_cancel = queue.SimpleQueue()
+        self._reader_thread = threading.Thread(
+            target=self._read_frames, name="websocket-client-reader", daemon=True
+        )
+        self._canceller_thread = threading.Thread(
+            target=self._send_queued_cancels, name="websocket-client-canceller", daemon=True
+        )
+        self._sender_thread = threading.Thread(
+            target=self._send_queued_starts, name="websocket-client-sender", daemon=True
+        )
+        self._reader_thread.start()
+        self._canceller_thread.start()
+        self._sender_thread.start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exception_type, exception, traceback):
+        self.close()
+        return False
+
+    def close(self) -> None:
+        """
+        Close the connection. Calls still running end with UNAVAILABLE.
+
+        Returns within about `CLOSE_TIMEOUT_SECONDS` whatever the server
+        does: if the closing handshake does not finish by then, the socket is
+        shut down.
+        """
+        closing_thread = threading.Thread(
+            target=self._close_websocket, name="websocket-client-closer", daemon=True
+        )
+        closing_thread.start()
+        closing_thread.join(CLOSE_TIMEOUT_SECONDS)
+        if closing_thread.is_alive():
+            try:
+                self._websocket.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            closing_thread.join()
+        self._calls_to_cancel.put(None)
+        self._starts_to_send.put(None)
+        for client_thread in (self._reader_thread, self._canceller_thread, self._sender_thread):
+            if threading.current_thread() is not client_thread:
+                client_thread.join()
+
+    def _close_websocket(self) -> None:
+        try:
+            self._websocket.close()
+        except Exception:
+            pass
+
+    def call_unary(self, method: str, request, response_type, timeout: float | None = None):
+        """
+        Make a unary call and return its response.
+
+        Args:
+            method: Full gRPC method name, e.g.
+                "/linuxcnc.LinuxCNCService/GetStatus".
+            request: The request message.
+            response_type: The class of the response message.
+            timeout: Deadline in seconds. None or infinity means no deadline.
+                It is sent to the server, which enforces it, rounded up to
+                whole milliseconds (see `timeout_to_milliseconds`). It also
+                bounds the wait to send the request: one that the connection
+                has not begun to write within it (the server is behind with
+                reading) fails with DEADLINE_EXCEEDED and is never sent; a
+                timeout of 0 always does. A request that is partly written
+                at that moment is completed, since a frame goes out whole.
+                If no answer has come `LOCAL_DEADLINE_MARGIN_SECONDS` after
+                the timeout, the call fails here with DEADLINE_EXCEEDED and
+                is cancelled.
+
+        A call interrupted (KeyboardInterrupt, for example) once its request
+        may have gone out is cancelled.
+
+        Raises:
+            WebSocketRpcError: The call ended with a status other than OK.
+                RESOURCE_EXHAUSTED without anything sent if the request is
+                larger than `max_message_bytes` allows.
+            ValueError: `timeout` is negative or NaN.
+        """
+        sent_calls = []
+        try:
+            pending_call = self._start_call(method, request, timeout, 1, sent_calls)
+            response_bytes = None
+            while True:
+                received_frame = pending_call.next_frame(pending_call.wait_deadline)
+                if received_frame is None:
+                    self._deadline_reached(pending_call)
+                    continue
+                frame_kind, payload = received_frame
+                if frame_kind == _FRAME_MESSAGE:
+                    response_bytes = payload
+                    continue
+                status_code, status_message = payload
+                if status_code is not grpc.StatusCode.OK:
+                    raise WebSocketRpcError(status_code, status_message)
+                if response_bytes is None:
+                    raise WebSocketRpcError(
+                        grpc.StatusCode.INTERNAL, "The call ended OK without a response"
+                    )
+                return response_type.FromString(response_bytes)
+        except BaseException:
+            for sent_call in sent_calls:
+                if not sent_call.is_over:
+                    self._abandon_call(
+                        sent_call, "The call was interrupted while it waited for its answer"
+                    )
+            raise
+
+    def call_stream(
+        self,
+        method: str,
+        request,
+        response_type,
+        timeout: float | None = None,
+        max_buffered_messages: int | None = None,
+    ) -> WebSocketStream:
+        """
+        Start a server-streaming call. Arguments as for `call_unary`, plus:
+
+        Args:
+            max_buffered_messages: Messages kept for a caller that has not
+                read them yet; None means the client's
+                `max_buffered_stream_messages`.
+
+        Returns once the request has been handed to the connection; errors of
+        the call are raised while iterating the result. A request that is too
+        large, a bad `timeout`, a request that could not be sent within its
+        timeout (DEADLINE_EXCEEDED) and a closed connection are raised here.
+        """
+        if max_buffered_messages is None:
+            max_buffered_messages = self._max_buffered_stream_messages
+        sent_calls = []
+        try:
+            pending_call = self._start_call(
+                method, request, timeout, max_buffered_messages, sent_calls
+            )
+            return WebSocketStream(self, pending_call, response_type)
+        except BaseException:
+            for sent_call in sent_calls:
+                if not sent_call.is_over:
+                    self._abandon_call(sent_call, "The call was interrupted while it started")
+            raise
+
+    def _start_call(self, method: str, request, timeout, max_buffered_messages: int,
+                    sent_calls: list):
+        """
+        Register the call, have the sender thread send its `start` frame and
+        wait until it has. Returns the pending call.
+
+        Once the `start` is with the connection the pending call is also
+        appended to `sent_calls`, the caller's list, before this returns: if
+        the return value never reaches the caller (an interrupt), the caller
+        still finds the call there and cancels it. Before that, a failure
+        here deals with the call itself (`_give_up_on_start`).
+        """
+        call_start = websocket_pb2.CallStart(
+            method=method, request=request.SerializeToString()
+        )
+        timeout_milliseconds = timeout_to_milliseconds(timeout)
+        call_started_at = time.monotonic()
+        send_deadline = None
+        local_deadline = None
+        if timeout_milliseconds is not None:
+            call_start.timeout_ms = timeout_milliseconds
+            # From the number sent, not the one given: a timeout beyond what
+            # a frame can carry would otherwise make a deadline no thread can
+            # wait for.
+            send_deadline = call_started_at + timeout_milliseconds / 1000.0
+            local_deadline = send_deadline + LOCAL_DEADLINE_MARGIN_SECONDS
+
+        pending_call = None
+        try:
+            with self._lock:
+                if self._connection_closed:
+                    raise WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, self._closed_details)
+                call_id = self._unused_call_id()
+                pending_call = _PendingCall(call_id, max_buffered_messages)
+                pending_call.send_deadline = send_deadline
+                pending_call.local_deadline = local_deadline
+                self._pending_calls_by_id[call_id] = pending_call
+            encoded_frame = websocket_pb2.ClientFrame(
+                call_id=call_id, start=call_start
+            ).SerializeToString()
+            if len(encoded_frame) > self._max_message_bytes:
+                raise WebSocketRpcError(
+                    grpc.StatusCode.RESOURCE_EXHAUSTED,
+                    f"The request makes a WebSocket message of {len(encoded_frame)} bytes; "
+                    f"the limit is {self._max_message_bytes}. Nothing was sent",
+                )
+            pending_call.encoded_start_frame = encoded_frame
+            self._starts_to_send.put((pending_call, send_deadline))
+            self._wait_until_start_sent(pending_call, send_deadline)
+            sent_calls.append(pending_call)
+        except BaseException:
+            if pending_call is not None:
+                self._give_up_on_start(pending_call)
+            raise
+        return pending_call
+
+    def _wait_until_start_sent(self, pending_call: _PendingCall, send_deadline) -> None:
+        """
+        Return once the `start` is with the connection.
+
+        Never waits beyond `send_deadline`.
+
+        Raises:
+            WebSocketRpcError: DEADLINE_EXCEEDED if `send_deadline` passed
+                before it was handed over, or why the connection ended; the
+                call is withdrawn then and nothing was sent. DEADLINE_EXCEEDED
+                also if it passed during the hand-over, which can wait for a
+                closing handshake: the caller then cancels the call (see
+                `_give_up_on_start`).
+            Exception: what sending it raised; the call is withdrawn.
+        """
+        while True:
+            pending_call.wait_for_start_outcome(send_deadline, or_final_status=True)
+            with self._lock:
+                start_outcome = pending_call.start_outcome
+                start_handed_over = pending_call.start_handed_over
+                if start_outcome is None and not start_handed_over:
+                    final_status = pending_call.final_status
+                    if final_status is not None:
+                        self._withdraw_start(pending_call)
+                        raise WebSocketRpcError(*final_status)
+                    if send_deadline is not None and time.monotonic() >= send_deadline:
+                        self._withdraw_start(pending_call)
+                        raise _deadline_passed_before_sending()
+                    continue
+            if start_outcome is None:
+                # Being handed over right now: the sender thread reports
+                # how that went, normally in a moment.
+                pending_call.wait_for_start_outcome(send_deadline, or_final_status=False)
+                if (
+                    pending_call.start_outcome is None
+                    and send_deadline is not None
+                    and time.monotonic() >= send_deadline
+                ):
+                    raise WebSocketRpcError(
+                        grpc.StatusCode.DEADLINE_EXCEEDED,
+                        "The timeout passed while the request was being sent; "
+                        "the call is cancelled",
+                    )
+                continue
+            if start_outcome is _START_SENT:
+                return
+            raise start_outcome
+
+    def _withdraw_start(self, pending_call: _PendingCall) -> None:
+        """
+        The `start` was not handed over and never will be: free the id.
+        Needs `_lock`.
+        """
+        pending_call.start_withdrawn = True
+        pending_call.encoded_start_frame = None
+        if self._pending_calls_by_id.get(pending_call.call_id) is pending_call:
+            del self._pending_calls_by_id[pending_call.call_id]
+
+    def _give_up_on_start(self, pending_call: _PendingCall) -> None:
+        """
+        `_start_call` is leaving with an exception (an error or an interrupt
+        such as KeyboardInterrupt).
+
+        A `start` that was not handed over is withdrawn, and its id is free
+        again. One that was, or is being, handed over may have reached the
+        server: the call is cancelled, which takes the `start` back if the
+        connection has not begun to write it and otherwise sends a cancel;
+        the call then keeps its id until its `end` or the end of the
+        connection.
+        """
+        with self._lock:
+            if not pending_call.start_handed_over:
+                self._withdraw_start(pending_call)
+                return
+            start_outcome = pending_call.start_outcome
+            if start_outcome is None:
+                pending_call.cancel_after_start = True
+        if start_outcome is None or start_outcome is _START_SENT:
+            pending_call.abandoned = True
+            pending_call.finish(
+                grpc.StatusCode.CANCELLED, "The call was interrupted while it was being sent"
+            )
+        if start_outcome is _START_SENT:
+            self._calls_to_cancel.put(pending_call)
+        # Otherwise the sender thread has dealt with it, or will right after
+        # the hand-over (cancel_after_start).
+
+    def _send_queued_starts(self) -> None:
+        """
+        Sender thread: send each queued `start`, in order, each once there is
+        room for it, unless its caller has withdrawn it or its timeout has
+        passed by then.
+        """
+        while True:
+            queued_start = self._starts_to_send.get()
+            if queued_start is None:
+                return
+            pending_call, send_deadline = queued_start
+            with self._lock:
+                start_is_wanted = self._start_is_wanted(pending_call)
+            if not start_is_wanted:
+                continue
+            try:
+                # While the server is behind with reading, wait here rather
+                # than queue without limit. The reader thread is not held up,
+                # and callers wait only as long as their timeouts allow. Nor
+                # does this thread wait for a call beyond its timeout: the
+                # next one in the queue may be content with less room later.
+                room_available = self._writer.wait_for_room(
+                    SEND_BUFFER_BYTES,
+                    None if send_deadline is None
+                    else max(0.0, send_deadline - time.monotonic()),
+                )
+                writer_is_stopped = self._writer.is_stopped
+            except Exception as room_error:
+                self._end_start_unsent(pending_call, room_error)
+                continue
+            if not room_available and not writer_is_stopped:
+                self._end_start_unsent(pending_call, _deadline_passed_before_sending())
+                continue
+            if not room_available:
+                with self._lock:
+                    closed_details = self._closed_details
+                self._end_start_unsent(
+                    pending_call, WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, closed_details)
+                )
+                continue
+            with self._lock:
+                if not self._start_is_wanted(pending_call):
+                    continue
+                if send_deadline is not None and time.monotonic() >= send_deadline:
+                    self._withdraw_start(pending_call)
+                    pending_call.set_start_outcome(_deadline_passed_before_sending())
+                    continue
+                pending_call.start_handed_over = True
+                encoded_frame = pending_call.encoded_start_frame
+                pending_call.encoded_start_frame = None
+                # The writer drops the frame by itself if it has not begun
+                # on it when the timeout passes.
+                pending_call.write_ticket = WriteTicket(expires_at=send_deadline)
+            self._hand_over_start(pending_call, encoded_frame)
+
+    def _start_is_wanted(self, pending_call: _PendingCall) -> bool:
+        """Needs `_lock`."""
+        return (
+            not pending_call.start_withdrawn
+            and self._pending_calls_by_id.get(pending_call.call_id) is pending_call
+        )
+
+    def _end_start_unsent(self, pending_call: _PendingCall, failure: BaseException) -> None:
+        """Sender thread: the `start` cannot be sent. Withdraw it and tell the caller."""
+        with self._lock:
+            if self._start_is_wanted(pending_call):
+                self._withdraw_start(pending_call)
+                pending_call.set_start_outcome(failure)
+
+    def _hand_over_start(self, pending_call: _PendingCall, encoded_frame: bytes) -> None:
+        """Sender thread: hand the `start` to the connection and report the outcome."""
+        start_may_have_gone_out = False
+        try:
+            with self._writer.ticketed_writes(pending_call.write_ticket):
+                self._websocket.send(encoded_frame)
+        except ConnectionClosed as connection_closed:
+            # The connection is over, and with it the call.
+            start_outcome = self._unavailable_error(connection_closed)
+        except Exception as send_error:
+            # `websockets` either left the connection as it was or ended it:
+            # the frame did not go out.
+            start_outcome = send_error
+        except BaseException as interruption:
+            # Interrupted somewhere inside the send: the frame may be in the
+            # writer's queue, from which the cancel below takes it back, or
+            # still with `websockets`, which then sends it along with the
+            # next frame. Nothing tells the second case from "never sent",
+            # so there the call keeps its id until the connection ends.
+            start_outcome = interruption
+            start_may_have_gone_out = True
+        else:
+            start_outcome = _START_SENT
+            start_may_have_gone_out = True
+        with self._lock:
+            if not start_may_have_gone_out:
+                self._withdraw_start(pending_call)
+            cancel_after_start = pending_call.cancel_after_start
+            pending_call.set_start_outcome(start_outcome)
+        try:
+            if start_may_have_gone_out and start_outcome is not _START_SENT:
+                pending_call.abandoned = True
+                pending_call.finish(
+                    grpc.StatusCode.CANCELLED, "The call was interrupted while it was being sent"
+                )
+                self._send_cancel(pending_call, start_may_be_queued=True)
+            elif cancel_after_start:
+                self._send_cancel(pending_call)
+        except Exception:
+            pass  # the reader thread ends the call when the connection ends
+
+    def _unused_call_id(self) -> int:
+        """
+        The next call id that no call is using and that no cancel is on its
+        way for. Needs `_lock`.
+        """
+        while True:
+            call_id = next(self._call_id_counter)
+            if call_id > MAX_CALL_ID:
+                self._call_id_counter = itertools.count(1)
+                continue
+            if (
+                call_id not in self._pending_calls_by_id
+                and call_id not in self._call_ids_with_cancel_on_its_way
+            ):
+                return call_id
+
+    def _take_back_unsent_start(self, pending_call: _PendingCall) -> bool:
+        """
+        If the call's `start` frame was handed over but the connection's
+        writer has not begun to write it, remove it from the writer's queue:
+        nothing of the call was or will be sent, and its id is free again.
+        Returns whether that is so. The caller ends the call.
+
+        A frame that waits there sits behind up to `SEND_BUFFER_BYTES` that
+        a slow server has not taken yet.
+        """
+        write_ticket = pending_call.write_ticket
+        if write_ticket is None or not self._writer.withdraw(write_ticket):
+            return False
+        with self._lock:
+            if self._pending_calls_by_id.get(pending_call.call_id) is pending_call:
+                del self._pending_calls_by_id[pending_call.call_id]
+        return True
+
+    def _deadline_reached(self, pending_call: _PendingCall) -> None:
+        """
+        A caller's wait for the call ran to `pending_call.wait_deadline`.
+
+        At the timeout: a `start` that has not left the writer's queue is
+        taken back, and the call ends with DEADLINE_EXCEEDED and nothing
+        sent. Otherwise the server has the call, or is getting it, and
+        enforces the timeout itself; the caller waits on for its answer
+        until the local deadline, where the call is given up and cancelled.
+
+        Several callers may wait for one call (`next(stream)` and
+        `wait_for_headers()`) and reach the timeout together: the first deals
+        with it, and the others then wait on as well.
+        """
+        with pending_call.deadline_stage_lock:
+            if not pending_call.send_deadline_checked:
+                pending_call.send_deadline_checked = True
+                if self._take_back_unsent_start(pending_call):
+                    pending_call.abandoned = True
+                    deadline_error = _deadline_passed_before_sending()
+                    pending_call.finish(deadline_error.code, deadline_error.details)
+                return
+        if time.monotonic() < pending_call.local_deadline:
+            return  # this caller waited for the timeout, which was dealt with
+        self._give_up_locally(pending_call)
+
+    def _give_up_locally(self, pending_call: _PendingCall) -> None:
+        """
+        The call's local deadline has passed without an answer: end it for
+        the caller with DEADLINE_EXCEEDED and tell the server to cancel it.
+
+        The call id stays taken until the server sends the call's `end`.
+        """
+        pending_call.finish(
+            grpc.StatusCode.DEADLINE_EXCEEDED,
+            "No answer from the WebSocket bridge within the timeout",
+        )
+        pending_call.abandoned = True
+        self._send_cancel(pending_call)
+
+    def _abandon_call(self, pending_call: _PendingCall, details: str) -> None:
+        """
+        The caller left a call that was sent (an interrupt, say): end it for
+        the caller with CANCELLED and have the canceller thread cancel it.
+        Takes no lock and sends nothing in the interrupted thread.
+        """
+        pending_call.abandoned = True
+        pending_call.finish(grpc.StatusCode.CANCELLED, details)
+        self._calls_to_cancel.put(pending_call)
+
+    def _send_cancel(self, pending_call: _PendingCall, start_may_be_queued: bool = False) -> None:
+        """
+        Cancel this call, if it is still running: take its `start` back if
+        the connection has not begun to write it (the call then ends here,
+        with CANCELLED unless it has a status already, and its id is free),
+        else send a `cancel` frame. Small, so it does not wait for room.
+
+        While the frame is being handed over the call's id is not given to a
+        new call, even if the call's `end` arrives meanwhile: the cancel goes
+        out before any `start` that reuses the id.
+        """
+        call_id = pending_call.call_id
+        if self._take_back_unsent_start(pending_call):
+            pending_call.abandoned = True
+            pending_call.finish(
+                grpc.StatusCode.CANCELLED, "The call was cancelled before its request was sent"
+            )
+            return
+        with self._lock:
+            if self._pending_calls_by_id.get(call_id) is not pending_call:
+                return
+            if not pending_call.start_handed_over:
+                return  # nothing went out; the caller withdraws it
+            if pending_call.start_outcome is None and not start_may_be_queued:
+                # The `start` is being handed over right now: the sender
+                # thread sends the cancel after it, never before.
+                pending_call.cancel_after_start = True
+                return
+            self._call_ids_with_cancel_on_its_way[call_id] += 1
+        try:
+            encoded_frame = websocket_pb2.ClientFrame(
+                call_id=call_id, cancel=websocket_pb2.CallCancel()
+            ).SerializeToString()
+            try:
+                self._websocket.send(encoded_frame)
+            except ConnectionClosed:
+                pass  # the connection has closed, and the reader thread ends the call
+        finally:
+            with self._lock:
+                self._call_ids_with_cancel_on_its_way[call_id] -= 1
+                if self._call_ids_with_cancel_on_its_way[call_id] <= 0:
+                    del self._call_ids_with_cancel_on_its_way[call_id]
+
+    def _send_queued_cancels(self) -> None:
+        """Canceller thread: send a cancel for each call handed to it."""
+        while True:
+            pending_call = self._calls_to_cancel.get()
+            if pending_call is None:
+                return
+            try:
+                self._send_cancel(pending_call)
+            except Exception:
+                pass  # the reader thread ends the call when the connection ends
+
+    def _unavailable_error(self, connection_closed: ConnectionClosed) -> WebSocketRpcError:
+        with self._lock:
+            closed_details = (
+                self._closed_details
+                if self._connection_closed
+                else _describe_close(connection_closed)
+            )
+        return WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, closed_details)
+
+    def _note_write_stall(self, what_the_server_did: str) -> None:
+        """Called by the connection's `QueuedWriteSocket`, which then shuts the socket down."""
+        with self._lock:
+            if not self._connection_closed:
+                self._closed_details = f"{_CONNECTION_CLOSED}: the server {what_the_server_did}"
+
+    def _read_frames(self) -> None:
+        """Reader thread: hand each server frame to the call it belongs to."""
+        closed_details = None
+        try:
+            while True:
+                websocket_message = self._websocket.recv()
+                if isinstance(websocket_message, str):
+                    closed_details = f"{_CONNECTION_CLOSED}: the server sent a text frame"
+                    self._close_after_unreadable_frame(CloseCode.UNSUPPORTED_DATA)
+                    break
+                server_frame = websocket_pb2.ServerFrame()
+                try:
+                    server_frame.ParseFromString(websocket_message)
+                except DecodeError:
+                    closed_details = (
+                        f"{_CONNECTION_CLOSED}: the server sent a frame that is not a ServerFrame"
+                    )
+                    self._close_after_unreadable_frame(CloseCode.INVALID_DATA)
+                    break
+                self._route_frame(server_frame)
+        except ConnectionClosed as connection_closed:
+            closed_details = _describe_close(connection_closed)
+        finally:
+            self._fail_pending_calls(closed_details)
+            # Nothing can be sent or cancelled any more: let those threads end.
+            self._calls_to_cancel.put(None)
+            self._starts_to_send.put(None)
+
+    def _close_after_unreadable_frame(self, close_code) -> None:
+        try:
+            self._websocket.close(close_code)
+        except Exception:
+            pass
+
+    def _route_frame(self, server_frame) -> None:
+        frame_kind = server_frame.WhichOneof("kind")
+        with self._lock:
+            if frame_kind == _FRAME_END:
+                # From here on the call id may be used for a new call.
+                pending_call = self._pending_calls_by_id.pop(server_frame.call_id, None)
+            else:
+                pending_call = self._pending_calls_by_id.get(server_frame.call_id)
+        if pending_call is None:
+            return
+        if frame_kind == _FRAME_HEADERS:
+            pending_call.deliver_headers()
+        elif frame_kind == _FRAME_MESSAGE:
+            if not pending_call.deliver_message(server_frame.message):
+                self._calls_to_cancel.put(pending_call)
+        elif frame_kind == _FRAME_END:
+            status_code = _STATUS_CODE_BY_NUMBER.get(
+                server_frame.end.status_code, grpc.StatusCode.UNKNOWN
+            )
+            pending_call.finish(status_code, server_frame.end.status_message)
+
+    def _fail_pending_calls(self, closed_details: str | None) -> None:
+        with self._lock:
+            self._connection_closed = True
+            if closed_details is not None and self._closed_details == _CONNECTION_CLOSED:
+                self._closed_details = closed_details
+            closed_details = self._closed_details
+            abandoned_calls = list(self._pending_calls_by_id.values())
+            self._pending_calls_by_id.clear()
+        for pending_call in abandoned_calls:
+            pending_call.finish(grpc.StatusCode.UNAVAILABLE, closed_details)
+
+
+def _deadline_passed_before_sending() -> WebSocketRpcError:
+    return WebSocketRpcError(
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+        "The timeout passed while the request waited to be sent (the server is behind "
+        "with reading). Nothing was sent",
+    )
+
+
+class _WebSocketStub:
+    """
+    One method per RPC of a service, named as in the gRPC stub.
+
+    A unary method is `method(request, timeout=None)` and returns the
+    response; a server-streaming one is
+    `method(request, timeout=None, max_buffered_messages=None)` and returns a
+    `WebSocketStream`.
+    """
+
+    _service_descriptor = None
+
+    def __init__(self, client: WebSocketClient):
+        for method_descriptor in self._service_descriptor.methods:
+            if method_descriptor.client_streaming:
+                continue
+            setattr(
+                self,
+                method_descriptor.name,
+                _stub_method(client, self._service_descriptor, method_descriptor),
+            )
+
+
+def _stub_method(client: WebSocketClient, service_descriptor, method_descriptor):
+    method_name = f"/{service_descriptor.full_name}/{method_descriptor.name}"
+    response_type = message_factory.GetMessageClass(method_descriptor.output_type)
+    if method_descriptor.server_streaming:
+
+        def call_method(
+            request, timeout: float | None = None, max_buffered_messages: int | None = None
+        ):
+            return client.call_stream(
+                method_name,
+                request,
+                response_type,
+                timeout=timeout,
+                max_buffered_messages=max_buffered_messages,
+            )
+
+    else:
+
+        def call_method(request, timeout: float | None = None):
+            return client.call_unary(method_name, request, response_type, timeout=timeout)
+
+    call_method.__name__ = method_descriptor.name
+    return call_method
+
+
+class LinuxCNCWebSocketStub(_WebSocketStub):
+    """`linuxcnc.LinuxCNCService` over a `WebSocketClient`."""
+
+    _service_descriptor = linuxcnc_pb2.DESCRIPTOR.services_by_name["LinuxCNCService"]
+
+
+class HalWebSocketStub(_WebSocketStub):
+    """`hal.HalService` over a `WebSocketClient`."""
+
+    _service_descriptor = hal_pb2.DESCRIPTOR.services_by_name["HalService"]
+
+
+class HealthWebSocketStub(_WebSocketStub):
+    """`grpc.health.v1.Health` over a `WebSocketClient`."""
+
+    _service_descriptor = health_pb2.DESCRIPTOR.services_by_name["Health"]

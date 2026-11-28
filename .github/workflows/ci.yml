@@ -336,7 +336,7 @@ jobs:
 
       - name: Start mock server
         run: |
-          uv run python tests/mock_server.py &
+          uv run python tests/mock_server.py --websocket-port 50052 &
           MOCK_PID=$!
           READY=false
           for i in {1..30}; do
@@ -344,7 +344,7 @@ jobs:
               echo "ERROR: Mock server process died"
               exit 1
             fi
-            if nc -z localhost 50051 2>/dev/null; then
+            if nc -z localhost 50051 2>/dev/null && nc -z localhost 50052 2>/dev/null; then
               echo "Mock server is ready"
               READY=true
               break
@@ -369,6 +369,7 @@ jobs:
             exit 1
           fi
           uv run python examples/python/hal_query.py --port 50051 status
+          uv run python examples/python/websocket_status.py --url ws://127.0.0.1:50052 --updates 3 --interval 100
 
   # Integration tests - Go examples against mock server
   examples-go:
@@ -470,7 +471,7 @@ jobs:
 
       - name: Start mock server
         run: |
-          uv run python tests/mock_server.py &
+          uv run python tests/mock_server.py --websocket-port 50052 &
           MOCK_PID=$!
           READY=false
           for i in {1..30}; do
@@ -478,7 +479,7 @@ jobs:
               echo "ERROR: Mock server process died"
               exit 1
             fi
-            if nc -z localhost 50051 2>/dev/null; then
+            if nc -z localhost 50051 2>/dev/null && nc -z localhost 50052 2>/dev/null; then
               echo "Mock server is ready"
               READY=true
               break
@@ -504,6 +505,7 @@ jobs:
             exit 1
           fi
           npx tsx hal_query.ts --port 50051 status
+          npx tsx websocket_status.ts --url ws://127.0.0.1:50052 --updates 3 --interval 100
 
   # Integration tests - Rust examples against mock server
   examples-rust:

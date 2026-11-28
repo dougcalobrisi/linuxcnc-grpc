@@ -1,7 +1,12 @@
 """Server-level gRPC options."""
 
+import logging
+import signal
+import socket
 import sys
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 
 def test_receive_limit_leaves_headroom_above_upload_cap():
@@ -88,3 +93,528 @@ def test_the_servicer_refuses_a_timeout_outside_the_range():
     for bad_value in (0.005, 4000, float("inf")):
         with pytest.raises(ValueError, match="from 0.01 to 3600 seconds"):
             nml_file.checked_status_read_timeout(bad_value)
+# =============================================================================
+# WebSocket bridge options
+# =============================================================================
+
+
+@pytest.fixture
+def server_module():
+    """`linuxcnc_grpc.server`, imported with stand-ins for `linuxcnc` and `hal`."""
+    with patch.dict(sys.modules, {"linuxcnc": MagicMock(), "hal": MagicMock()}):
+        from linuxcnc_grpc import server
+
+        yield server
+
+
+class ServeRun:
+    """
+    Runs `serve()` with the gRPC server and the bridge replaced by mocks, and
+    a shutdown signal delivered on the first wait. Records the order of the
+    start and stop calls in `events`.
+    """
+
+    def __init__(self, server_module):
+        self.server_module = server_module
+        self.events = []
+        self.grpc_server = MagicMock(name="grpc_server")
+        self.grpc_server.start.side_effect = lambda: self.events.append("server.start")
+        self.grpc_server.stop.side_effect = self._stop_grpc_server
+        # What create_server() records: the port the server really listens on.
+        self.grpc_server.bound_port = 54321
+        self.bridge = MagicMock(name="bridge")
+        self.bridge.start.side_effect = lambda: self.events.append("bridge.start")
+        self.bridge.close.side_effect = lambda: self.events.append("bridge.close")
+        self.bridge_class = MagicMock(name="WebSocketBridge", return_value=self.bridge)
+        self.installed_signal_handlers = {}
+        self.signal_registrations = []
+
+    def _stop_grpc_server(self, grace):
+        self.events.append("server.stop")
+        return MagicMock(name="stop_event")
+
+    def _record_signal_handler(self, signal_number, handler):
+        self.signal_registrations.append((signal_number, handler))
+        previous_handler = self.installed_signal_handlers.get(signal_number, "handler-before-serve")
+        self.installed_signal_handlers[signal_number] = handler
+        return previous_handler
+
+    def _deliver_shutdown_signal(self, seconds):
+        self.installed_signal_handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+    def run(self, **serve_options):
+        server = self.server_module
+        with patch.object(server, "create_server", return_value=self.grpc_server) as create_server, \
+                patch.object(
+                    server, "_load_websocket_bridge_class", return_value=self.bridge_class
+                ) as load_bridge_class, \
+                patch.object(server.signal, "signal", side_effect=self._record_signal_handler), \
+                patch.object(server.time, "sleep", side_effect=self._deliver_shutdown_signal):
+            self.create_server = create_server
+            self.load_bridge_class = load_bridge_class
+            server.serve(**serve_options)
+
+
+def test_websocket_flags_are_parsed_and_passed_to_serve(server_module):
+    command_line = [
+        "linuxcnc-grpc",
+        "--websocket-port", "8080",
+        "--websocket-host", "127.0.0.1",
+        "--websocket-origin", "http://panel.example:3000",
+        "--websocket-origin", "http://other.example",
+    ]
+    with patch.object(sys, "argv", command_line), \
+            patch.object(server_module, "serve") as serve:
+        server_module.main()
+
+    serve_options = serve.call_args.kwargs
+    assert serve_options["websocket_port"] == 8080
+    assert serve_options["websocket_host"] == "127.0.0.1"
+    assert serve_options["websocket_origins"] == [
+        "http://panel.example:3000",
+        "http://other.example",
+    ]
+
+
+def test_websocket_is_off_unless_the_port_flag_is_given(server_module):
+    with patch.object(sys, "argv", ["linuxcnc-grpc"]), \
+            patch.object(server_module, "serve") as serve:
+        server_module.main()
+
+    serve_options = serve.call_args.kwargs
+    assert serve_options["websocket_port"] is None
+    assert serve_options["websocket_host"] is None
+    assert serve_options["websocket_origins"] is None
+
+
+def test_no_bridge_is_created_without_a_websocket_port(server_module):
+    serve_run = ServeRun(server_module)
+
+    serve_run.run(host="127.0.0.1", port=50051)
+
+    serve_run.load_bridge_class.assert_not_called()
+    serve_run.bridge_class.assert_not_called()
+    assert serve_run.events == ["server.start", "server.stop"]
+
+
+def test_bridge_starts_after_the_server_and_closes_before_it_stops(server_module):
+    serve_run = ServeRun(server_module)
+
+    serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+
+
+def test_bridge_gets_the_loopback_target_when_the_server_listens_everywhere(server_module):
+    serve_run = ServeRun(server_module)
+
+    serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    bridge_options = serve_run.bridge_class.call_args.kwargs
+    assert bridge_options["grpc_target"] == "127.0.0.1:50051"
+    # --websocket-host defaults to --host.
+    assert bridge_options["host"] == "0.0.0.0"
+    assert bridge_options["port"] == 8080
+    assert bridge_options["allowed_origins"] is None
+    assert bridge_options["max_message_bytes"] == (
+        server_module.MAX_RECEIVE_MESSAGE_BYTES + server_module.WEBSOCKET_ENVELOPE_BYTES
+    )
+
+
+def test_bridge_gets_the_servers_own_address_when_it_is_specific(server_module):
+    serve_run = ServeRun(server_module)
+
+    serve_run.run(
+        host="192.168.1.50",
+        port=50052,
+        websocket_port=8080,
+        websocket_host="127.0.0.1",
+        websocket_origins=["http://panel.example:3000"],
+    )
+
+    bridge_options = serve_run.bridge_class.call_args.kwargs
+    assert bridge_options["grpc_target"] == "192.168.1.50:50052"
+    assert bridge_options["host"] == "127.0.0.1"
+    assert bridge_options["allowed_origins"] == ["http://panel.example:3000"]
+
+
+@pytest.mark.parametrize(
+    "host, expected_target",
+    [
+        ("0.0.0.0", "127.0.0.1:50051"),
+        ("::", "127.0.0.1:50051"),
+        ("[::]", "127.0.0.1:50051"),
+        ("", "127.0.0.1:50051"),
+        ("127.0.0.1", "127.0.0.1:50051"),
+        ("192.168.1.50", "192.168.1.50:50051"),
+        ("localhost", "localhost:50051"),
+        ("[::1]", "[::1]:50051"),
+        ("::1", "[::1]:50051"),
+    ],
+)
+def test_websocket_grpc_target(host, expected_target):
+    from linuxcnc_grpc import websocket_bridge
+
+    assert websocket_bridge.websocket_grpc_target(host, 50051) == expected_target
+
+
+def test_bridge_sizes_agree_with_the_server(server_module):
+    from linuxcnc_grpc import websocket_bridge
+
+    assert server_module.WEBSOCKET_ENVELOPE_BYTES == websocket_bridge.WEBSOCKET_ENVELOPE_BYTES
+    assert websocket_bridge.DEFAULT_MAX_MESSAGE_BYTES == (
+        server_module.MAX_RECEIVE_MESSAGE_BYTES + server_module.WEBSOCKET_ENVELOPE_BYTES
+    )
+
+
+def test_missing_websockets_package_names_the_extra_and_starts_nothing(server_module):
+    websockets_not_installed = {
+        "websockets": None,
+        "websockets.sync": None,
+        "websockets.sync.server": None,
+    }
+    with patch.dict(sys.modules, websockets_not_installed), \
+            patch.object(server_module, "create_server") as create_server:
+        with pytest.raises(RuntimeError) as error:
+            server_module.serve(host="127.0.0.1", port=50051, websocket_port=8080)
+
+    assert "linuxcnc-grpc[websocket]" in str(error.value)
+    create_server.assert_not_called()
+
+
+def test_missing_websockets_package_exits_with_the_message(server_module, caplog):
+    websockets_not_installed = {
+        "websockets": None,
+        "websockets.sync": None,
+        "websockets.sync.server": None,
+    }
+    with patch.dict(sys.modules, websockets_not_installed), \
+            patch.object(sys, "argv", ["linuxcnc-grpc", "--websocket-port", "8080"]), \
+            patch.object(server_module, "create_server") as create_server, \
+            caplog.at_level("ERROR", logger=server_module.logger.name):
+        with pytest.raises(SystemExit) as exit_request:
+            server_module.main()
+
+    assert exit_request.value.code == 1
+    assert "linuxcnc-grpc[websocket]" in caplog.text
+    create_server.assert_not_called()
+
+
+def test_websocket_bridge_class_loads_when_the_package_is_installed(server_module):
+    from linuxcnc_grpc.websocket_bridge import WebSocketBridge
+
+    assert server_module._load_websocket_bridge_class() is WebSocketBridge
+
+
+def test_bridge_forwards_to_the_port_the_server_chose_when_port_is_0(server_module):
+    serve_run = ServeRun(server_module)
+
+    serve_run.run(host="0.0.0.0", port=0, websocket_port=8080)
+
+    assert serve_run.bridge_class.call_args.kwargs["grpc_target"] == "127.0.0.1:54321"
+
+
+def test_create_server_records_the_port_it_bound(server_module):
+    with patch.object(server_module, "LinuxCNCServiceServicer"), \
+            patch.object(server_module, "HalServiceServicer"):
+        server = server_module.create_server(host="127.0.0.1", port=0)
+    try:
+        assert 0 < server.bound_port < 65536
+        # Really bound: nothing else can take it.
+        with pytest.raises(OSError):
+            with socket.socket() as second_socket:
+                second_socket.bind(("127.0.0.1", server.bound_port))
+    finally:
+        server.stop(grace=0).wait()
+
+
+def test_bridge_leaves_grpc_workers_free_for_short_calls(server_module):
+    """Streams and WaitCompletes through the bridge can never hold every worker."""
+    import inspect
+
+    assert server_module.GRPC_WORKER_THREADS == 10
+    assert server_module.WORKERS_KEPT_FOR_SHORT_CALLS == 4
+    assert server_module.WEBSOCKET_LONG_RUNNING_CALLS == (
+        server_module.GRPC_WORKER_THREADS - server_module.WORKERS_KEPT_FOR_SHORT_CALLS
+    )
+    assert server_module.WEBSOCKET_LONG_RUNNING_CALLS == 6
+    create_server_parameters = inspect.signature(server_module.create_server).parameters
+    assert create_server_parameters["max_workers"].default == server_module.GRPC_WORKER_THREADS
+
+    serve_run = ServeRun(server_module)
+    serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    # serve() builds the server with the default number of workers and gives
+    # the bridge the number that goes with it.
+    assert "max_workers" not in serve_run.create_server.call_args.kwargs
+    assert len(serve_run.create_server.call_args.args) == 2
+    assert serve_run.bridge_class.call_args.kwargs["max_long_running_calls"] == 6
+    # The same number bounds the short calls a stop can find ahead of it in
+    # the server's queue: the four workers kept free clear six in two rounds.
+    assert server_module.WEBSOCKET_SHORT_CALLS == 6
+    assert serve_run.bridge_class.call_args.kwargs["max_short_calls"] == 6
+
+
+def test_mock_server_wires_its_bridge_as_the_real_server_does(server_module):
+    """The bridge in front of the mock gets the numbers the real server gives its bridge."""
+    import mock_server
+
+    assert mock_server.MOCK_GRPC_WORKERS == server_module.GRPC_WORKER_THREADS
+    assert mock_server.MOCK_MAX_RECEIVE_MESSAGE_BYTES == server_module.MAX_RECEIVE_MESSAGE_BYTES
+    assert (
+        mock_server.MOCK_WEBSOCKET_LONG_RUNNING_CALLS == server_module.WEBSOCKET_LONG_RUNNING_CALLS
+    )
+    assert mock_server.MOCK_WEBSOCKET_SHORT_CALLS == server_module.WEBSOCKET_SHORT_CALLS
+
+
+INVALID_WEBSOCKET_OPTIONS = [
+    pytest.param(dict(websocket_port=-1), "--websocket-port", id="port-negative"),
+    pytest.param(dict(websocket_port=65536), "--websocket-port", id="port-too-large"),
+    pytest.param(dict(websocket_port=50051), "--port", id="same-port-as-grpc"),
+    pytest.param(dict(websocket_host="127.0.0.1"), "--websocket-host", id="host-without-port"),
+    pytest.param(
+        dict(websocket_origins=["http://panel.example"]),
+        "--websocket-origin",
+        id="origin-without-port",
+    ),
+    *[
+        pytest.param(
+            dict(websocket_port=8080, websocket_origins=[bad_origin]),
+            "scheme://host",
+            id=f"origin-{bad_origin}",
+        )
+        for bad_origin in (
+            "panel.example",
+            "panel.example:3000",
+            "http://panel.example/",
+            "http://panel.example:3000/index.html",
+            "http://panel.example?x=1",
+            "http://Panel.Example",
+            "http://panel.example:80",
+            "https://panel.example:443",
+            "http://user@panel.example",
+            "http://panel.example:port",
+            " http://panel.example",
+            "http://",
+            "*",
+        )
+    ],
+]
+
+
+@pytest.mark.parametrize("invalid_options, named_in_message", INVALID_WEBSOCKET_OPTIONS)
+def test_serve_refuses_websocket_options_that_cannot_work(
+    server_module, invalid_options, named_in_message
+):
+    with patch.object(server_module, "create_server") as create_server:
+        with pytest.raises(ValueError) as error:
+            server_module.serve(host="0.0.0.0", port=50051, **invalid_options)
+
+    assert named_in_message in str(error.value)
+    create_server.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid_options, named_in_message", INVALID_WEBSOCKET_OPTIONS)
+def test_command_line_refuses_websocket_options_that_cannot_work(
+    server_module, capsys, invalid_options, named_in_message
+):
+    command_line = ["linuxcnc-grpc", "--host", "0.0.0.0", "--port", "50051"]
+    if "websocket_port" in invalid_options:
+        command_line += [f"--websocket-port={invalid_options['websocket_port']}"]
+    if "websocket_host" in invalid_options:
+        command_line += ["--websocket-host", invalid_options["websocket_host"]]
+    for origin in invalid_options.get("websocket_origins", []):
+        command_line += [f"--websocket-origin={origin}"]
+
+    with patch.object(sys, "argv", command_line), \
+            patch.object(server_module, "serve") as serve:
+        with pytest.raises(SystemExit) as exit_request:
+            server_module.main()
+
+    # An argparse usage error, before anything is started.
+    assert exit_request.value.code == 2
+    assert named_in_message in capsys.readouterr().err
+    serve.assert_not_called()
+
+
+def test_same_port_is_refused_whatever_the_hosts(server_module):
+    with pytest.raises(ValueError, match="port of its own"):
+        server_module.validate_websocket_options(8080, 8080, "127.0.0.1", None)
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://panel.example",
+        "http://panel.example:3000",
+        "https://panel.example",
+        "https://panel.example:8443",
+        "http://192.168.1.20:3000",
+        "http://[::1]:3000",
+        "http://localhost",
+        "capacitor://localhost",
+    ],
+)
+def test_websocket_origins_a_browser_can_send_are_accepted(server_module, origin):
+    server_module.validate_websocket_options(50051, 8080, None, [origin])
+
+
+def test_websocket_port_0_and_both_ports_0_are_accepted(server_module):
+    server_module.validate_websocket_options(50051, 0, None, None)
+    server_module.validate_websocket_options(0, 0, None, None)
+
+
+def test_server_still_stops_when_closing_the_bridge_fails(server_module):
+    serve_run = ServeRun(server_module)
+
+    def fail_to_close():
+        serve_run.events.append("bridge.close")
+        raise RuntimeError("close failed")
+
+    serve_run.bridge.close.side_effect = fail_to_close
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+    # Both signal handlers were put back.
+    assert serve_run.signal_registrations[-2:] == [
+        (signal.SIGINT, "handler-before-serve"),
+        (signal.SIGTERM, "handler-before-serve"),
+    ]
+
+
+def test_server_still_stops_when_closing_the_bridge_is_interrupted(server_module):
+    serve_run = ServeRun(server_module)
+
+    def interrupted_close():
+        serve_run.events.append("bridge.close")
+        raise KeyboardInterrupt
+
+    serve_run.bridge.close.side_effect = interrupted_close
+
+    with pytest.raises(KeyboardInterrupt):
+        serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+    assert serve_run.signal_registrations[-2:] == [
+        (signal.SIGINT, "handler-before-serve"),
+        (signal.SIGTERM, "handler-before-serve"),
+    ]
+
+
+def test_bridge_that_cannot_be_built_leaves_the_server_stopped(server_module):
+    """A failure after server.start() and before the bridge exists."""
+    serve_run = ServeRun(server_module)
+    serve_run.bridge_class.side_effect = ValueError("no such option")
+
+    with pytest.raises(ValueError, match="no such option"):
+        serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    assert serve_run.events == ["server.start", "server.stop"]
+    assert serve_run.signal_registrations[-2:] == [
+        (signal.SIGINT, "handler-before-serve"),
+        (signal.SIGTERM, "handler-before-serve"),
+    ]
+
+
+def test_bridge_is_closed_before_the_server_stops_when_linuxcnc_is_out_of_reach_for_good(
+    server_module,
+):
+    """The unrecoverable-connection path stops things in the same order as a signal."""
+    serve_run = ServeRun(server_module)
+
+    def report_unrecoverable_connection(seconds):
+        report_to_serve = serve_run.create_server.call_args.kwargs["on_unrecoverable"]
+        report_to_serve("the connection attempt failed in this process")
+
+    serve_run._deliver_shutdown_signal = report_unrecoverable_connection
+
+    with pytest.raises(server_module.UnrecoverableConnectionError, match="failed in this process"):
+        serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+
+
+def test_unrecoverable_connection_wins_over_a_bridge_that_fails_to_close(server_module, caplog):
+    """The supervisor must see the error that says to restart, not the bridge's."""
+    serve_run = ServeRun(server_module)
+
+    def report_unrecoverable_connection(seconds):
+        report_to_serve = serve_run.create_server.call_args.kwargs["on_unrecoverable"]
+        report_to_serve("the connection attempt failed in this process")
+
+    def fail_to_close():
+        serve_run.events.append("bridge.close")
+        raise RuntimeError("close failed")
+
+    serve_run._deliver_shutdown_signal = report_unrecoverable_connection
+    serve_run.bridge.close.side_effect = fail_to_close
+
+    with caplog.at_level(logging.ERROR, logger=server_module.logger.name), \
+            pytest.raises(server_module.UnrecoverableConnectionError, match="failed in this process"):
+        serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+    bridge_failure_records = [
+        log_record for log_record in caplog.records
+        if log_record.getMessage() == "Closing the WebSocket bridge failed"
+    ]
+    assert len(bridge_failure_records) == 1
+    assert bridge_failure_records[0].exc_info[0] is RuntimeError
+    assert serve_run.signal_registrations[-2:] == [
+        (signal.SIGINT, "handler-before-serve"),
+        (signal.SIGTERM, "handler-before-serve"),
+    ]
+
+
+def test_options_are_checked_and_the_bridge_loaded_before_anything_is_started(server_module):
+    serve_run = ServeRun(server_module)
+    order_of_first_steps = []
+    real_validate = server_module.validate_websocket_options
+
+    def validate_and_record(*option_values):
+        order_of_first_steps.append("validate")
+        return real_validate(*option_values)
+
+    def record_signal_handler(signal_number, handler):
+        order_of_first_steps.append("signal handler")
+        return ServeRun._record_signal_handler(serve_run, signal_number, handler)
+
+    serve_run._record_signal_handler = record_signal_handler
+    with patch.object(server_module, "validate_websocket_options", side_effect=validate_and_record):
+        serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+    serve_run.load_bridge_class.assert_called_once()
+    assert order_of_first_steps[:2] == ["validate", "signal handler"]
+    assert serve_run.events[0] == "server.start"
+
+
+def test_bridge_that_fails_to_start_is_closed_and_the_server_stopped(server_module):
+    serve_run = ServeRun(server_module)
+
+    def fail_to_start():
+        serve_run.events.append("bridge.start")
+        raise OSError("address already in use")
+
+    serve_run.bridge.start.side_effect = fail_to_start
+
+    with pytest.raises(OSError, match="address already in use"):
+        serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+
+
+def test_signal_handler_still_only_records_the_signal(server_module):
+    """With the bridge running too, nothing is stopped from inside the handler."""
+    serve_run = ServeRun(server_module)
+    events_seen_by_the_handler = []
+
+    def deliver_signal_and_look(seconds):
+        serve_run.installed_signal_handlers[signal.SIGTERM](signal.SIGTERM, None)
+        events_seen_by_the_handler.extend(serve_run.events)
+
+    serve_run._deliver_shutdown_signal = deliver_signal_and_look
+
+    serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    assert events_seen_by_the_handler == ["server.start", "bridge.start"]

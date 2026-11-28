@@ -14,11 +14,13 @@ Example:
 
 import argparse
 import logging
+import re
 import signal
 import time
 import sys
 import threading
 from typing import Callable
+from urllib.parse import urlsplit
 
 import grpc
 
@@ -48,6 +50,11 @@ STATUS_READ_TIMEOUT_OFF = "off"
 
 # Upload cap plus 1 MB for the filename and protobuf framing.
 MAX_RECEIVE_MESSAGE_BYTES = MAX_UPLOAD_SIZE + 1024 * 1024
+
+# Room the WebSocket bridge adds for its frame around a request of the size
+# above. Equal to websocket_bridge.WEBSOCKET_ENVELOPE_BYTES, repeated here
+# because that module needs a package that may not be installed.
+WEBSOCKET_ENVELOPE_BYTES = 1024
 
 # Names the health service reports on, besides "" for the server as a whole.
 LINUXCNC_HEALTH_SERVICE = "linuxcnc.LinuxCNCService"
@@ -83,6 +90,26 @@ def command_limit(max_workers: int) -> int:
 # Longer than the grace period, and never for ever: a transport that never
 # finishes stopping must not keep the process from exiting.
 SHUTDOWN_WAIT_TIMEOUT = 15.0  # seconds
+
+# Worker threads of the gRPC server. A stream or a WaitComplete holds one for
+# as long as it runs.
+GRPC_WORKER_THREADS = 10
+# Workers the WebSocket bridge never fills with streams and WaitComplete
+# calls, so that a SendCommand (a stop) and other short calls find one free.
+WORKERS_KEPT_FOR_SHORT_CALLS = 4
+# Streams and WaitComplete calls the WebSocket bridge forwards at once, over
+# all its connections.
+WEBSOCKET_LONG_RUNNING_CALLS = GRPC_WORKER_THREADS - WORKERS_KEPT_FOR_SHORT_CALLS
+# Other calls, SendCommand excluded, the WebSocket bridge has in flight at
+# once, over all its connections; further ones wait in the bridge. Those in
+# flight wait in the server's queue ahead of a SendCommand that arrives
+# later; with this number the workers kept free above get through them in
+# two rounds.
+WEBSOCKET_SHORT_CALLS = GRPC_WORKER_THREADS - WORKERS_KEPT_FOR_SHORT_CALLS
+
+# The default ports browsers leave out of the Origin header.
+_DEFAULT_PORT_BY_SCHEME = {"http": 80, "https": 443}
+_ORIGIN_SCHEME_PATTERN = re.compile(r"[a-z][a-z0-9+.-]*")
 
 # Configure logging
 logging.basicConfig(
@@ -175,6 +202,9 @@ def create_server(
     when stop() is called on a server that was never started, so such a
     server keeps its port until the process exits or the object is
     collected.
+
+    The returned server's `bound_port` attribute is the port it listens on,
+    which is the one chosen when `port` is 0.
     """
     # Refused before anything is built (see nml_file for the range).
     status_read_timeout = checked_status_read_timeout(status_read_timeout)
@@ -338,7 +368,7 @@ def create_server(
         # nothing on it), so the port is only taken once nothing else can
         # fail. A bad address or a port in use fails here, and the cleanup
         # below stops what was built.
-        server.add_insecure_port(address)
+        server.bound_port = server.add_insecure_port(address)
     except BaseException:
         # No server will be returned, so nothing else would ever stop the
         # LinuxCNC servicer's background threads (an error reader that
@@ -365,6 +395,98 @@ def create_server(
     return server
 
 
+def _websocket_origin_problem(origin) -> str | None:
+    """What keeps `origin` from ever matching a browser's Origin header, or None."""
+    if not isinstance(origin, str):
+        return "it is not a string"
+    if origin != origin.strip() or any(character.isspace() for character in origin):
+        return "it contains white space"
+    try:
+        origin_parts = urlsplit(origin)
+        origin_port = origin_parts.port
+    except ValueError as error:
+        return str(error)
+    if not _ORIGIN_SCHEME_PATTERN.fullmatch(origin_parts.scheme) or not origin_parts.hostname:
+        return "it has no scheme or no host"
+    if "@" in origin_parts.netloc:
+        return "it contains a user name"
+    if origin != f"{origin_parts.scheme}://{origin_parts.netloc}":
+        return "it has a path, a trailing slash, a query or a fragment"
+    if origin != origin.lower():
+        return "browsers send the scheme and the host in lower case"
+    if origin_port is not None and origin_port == _DEFAULT_PORT_BY_SCHEME.get(origin_parts.scheme):
+        return f"browsers leave out the default port {origin_port}"
+    return None
+
+
+def validate_websocket_options(
+    port: int,
+    websocket_port: int | None,
+    websocket_host: str | None,
+    websocket_origins: list[str] | None,
+) -> None:
+    """
+    Check the WebSocket options of `serve()` and of the command line.
+
+    Raises:
+        ValueError: An option cannot work. The text names the command line
+            flag and says what is expected.
+    """
+    if websocket_port is None:
+        if websocket_host is not None:
+            raise ValueError(
+                "--websocket-host has no effect without --websocket-port: "
+                "give --websocket-port as well, or leave --websocket-host out"
+            )
+        if websocket_origins:
+            raise ValueError(
+                "--websocket-origin has no effect without --websocket-port: "
+                "give --websocket-port as well, or leave --websocket-origin out"
+            )
+        return
+    if (
+        isinstance(websocket_port, bool)
+        or not isinstance(websocket_port, int)
+        or not 0 <= websocket_port <= 65535
+    ):
+        raise ValueError(
+            f"--websocket-port must be a port number from 1 to 65535, or 0 for a "
+            f"free port, not {websocket_port!r}"
+        )
+    if websocket_port != 0 and websocket_port == port:
+        raise ValueError(
+            f"--websocket-port and --port are both {port}: the WebSocket endpoint "
+            f"needs a port of its own, whatever the two hosts are"
+        )
+    for origin in websocket_origins or []:
+        origin_problem = _websocket_origin_problem(origin)
+        if origin_problem is not None:
+            raise ValueError(
+                f"--websocket-origin {origin!r} can match no browser ({origin_problem}). "
+                f"Expected scheme://host or scheme://host:port with nothing after it, "
+                f"for example http://192.168.1.20:3000"
+            )
+
+
+def _load_websocket_bridge_class():
+    """
+    Import the WebSocket bridge, which needs the optional `websockets` package.
+
+    Raises:
+        RuntimeError: `websockets` is not installed. The text names the extra
+            to install.
+    """
+    try:
+        import websockets.sync.server  # noqa: F401
+    except ImportError:
+        raise RuntimeError(
+            "--websocket-port needs the 'websockets' package, which is not installed. "
+            "Install it with: pip install 'linuxcnc-grpc[websocket]'"
+        ) from None
+    from .websocket_bridge import WebSocketBridge
+    return WebSocketBridge
+
+
 def serve(
     host: str = "0.0.0.0",
     port: int = 50051,
@@ -373,6 +495,9 @@ def serve(
     require_linuxcnc: bool = False,
     command_helper: bool = True,
     status_read_timeout: float | None = DEFAULT_STATUS_READ_TIMEOUT,
+    websocket_port: int | None = None,
+    websocket_host: str | None = None,
+    websocket_origins: list[str] | None = None,
 ):
     """
     Start the gRPC server and run until interrupted.
@@ -389,14 +514,31 @@ def serve(
             create_server)
         status_read_timeout: Seconds a status or error read waits, or None
             for LinuxCNC's own NML file (see create_server)
+        websocket_port: Also serve the API over WebSocket on this port (0
+            picks a free one). None (the default) means no WebSocket endpoint
+        websocket_host: Address the WebSocket endpoint binds to; None means
+            the same as `host`
+        websocket_origins: Origins a web page may connect from, each as
+            scheme://host[:port]. None or empty allows every origin
 
     Raises:
+        ValueError: A WebSocket option cannot work (see
+            `validate_websocket_options`). Nothing has been started
         UnrecoverableConnectionError: after stopping the server, if this
             process can no longer connect to LinuxCNC, or the LinuxCNC it
             was attached to is gone, and it has to be restarted.
     """
     # Refused before anything is built (see nml_file for the range).
     status_read_timeout = checked_status_read_timeout(status_read_timeout)
+    # Checked before anything is started, so a bad option or a missing
+    # package stops the server before a servicer has begun a background thread.
+    validate_websocket_options(port, websocket_port, websocket_host, websocket_origins)
+    websocket_bridge_class = None
+    if websocket_port is not None:
+        websocket_bridge_class = _load_websocket_bridge_class()
+        from .websocket_bridge import websocket_grpc_target
+    websocket_bridge = None
+
     # Handle shutdown signals gracefully. The handler only records the
     # request: it runs in the main thread between two instructions of whatever
     # that thread was doing, so anything that takes a lock there (stopping the
@@ -447,13 +589,30 @@ def serve(
         logger.info("=" * 60)
         logger.info("LinuxCNC + HAL gRPC Server")
         logger.info("=" * 60)
-        logger.info(f"Listening on {host}:{port}")
+        # With port 0 the server chose one, which the bridge has to forward to.
+        grpc_port = server.bound_port if port == 0 else port
+        logger.info(f"Listening on {host}:{grpc_port}")
         logger.info("")
         logger.info("Services available:")
         logger.info("  - LinuxCNCService (linuxcnc.proto)")
         logger.info("  - HalService (hal.proto)")
         logger.info("  - Health (grpc.health.v1)")
         logger.info("")
+
+        # After the gRPC server: the bridge forwards every call to its port.
+        if websocket_bridge_class is not None:
+            websocket_bridge = websocket_bridge_class(
+                grpc_target=websocket_grpc_target(host, grpc_port),
+                host=host if websocket_host is None else websocket_host,
+                port=websocket_port,
+                allowed_origins=websocket_origins,
+                max_message_bytes=MAX_RECEIVE_MESSAGE_BYTES + WEBSOCKET_ENVELOPE_BYTES,
+                max_long_running_calls=WEBSOCKET_LONG_RUNNING_CALLS,
+                max_short_calls=WEBSOCKET_SHORT_CALLS,
+            )
+            websocket_bridge.start()
+            logger.info(f"WebSocket bridge on port {websocket_bridge.bound_port}")
+            logger.info("")
         logger.info("Press Ctrl+C to stop")
         logger.info("=" * 60)
 
@@ -475,6 +634,31 @@ def serve(
         # failed there is no server, and it has cleaned up after itself.
         try:
             try:
+                # The bridge first: it cancels the streams it forwarded and
+                # gives the unary calls of its connections up to 5 s. A
+                # command was handed on as it arrived; other unary calls go
+                # on at most 6 at a time, and those still waiting for a place
+                # in the bridge are handed on in that time or dropped. So the
+                # server below finds none of the bridge's calls left to wait
+                # for. Until it has returned, the gRPC server works as before
+                # and its health service still says SERVING: the calls the
+                # bridge is waiting for need it to.
+                bridge_close_failure = None
+                try:
+                    if websocket_bridge is not None:
+                        websocket_bridge.close()
+                except BaseException as close_failure:
+                    # The server must be stopped whatever the bridge did
+                    # (an interrupt included: the servicer's threads must
+                    # not outlive serve()); the failure is raised once it
+                    # has been. When the process can no longer connect to
+                    # LinuxCNC it is only logged: the caller has to see
+                    # UnrecoverableConnectionError, which tells a supervisor
+                    # to restart the process.
+                    if unrecoverable_errors and isinstance(close_failure, Exception):
+                        logger.exception("Closing the WebSocket bridge failed")
+                    else:
+                        bridge_close_failure = close_failure
                 if server is not None:
                     stopped = server.stop(grace=SHUTDOWN_GRACE_PERIOD)
                     # Bounded: a transport that never reports having stopped
@@ -485,6 +669,8 @@ def serve(
                             f"The gRPC server did not finish stopping within "
                             f"{SHUTDOWN_WAIT_TIMEOUT:g} seconds; not waiting any longer"
                         )
+                if bridge_close_failure is not None:
+                    raise bridge_close_failure
             finally:
                 for shutdown_signal, previous_handler in previous_signal_handlers.items():
                     # None means the previous handler was not set from
@@ -599,12 +785,45 @@ def main():
         ),
     )
     parser.add_argument(
+        "--websocket-port",
+        type=int,
+        default=None,
+        help=(
+            "Also serve the API over WebSocket on this port, for web pages. "
+            "Needs the 'websocket' extra: pip install 'linuxcnc-grpc[websocket]'. "
+            "0 picks a free port, which is logged. Not set: no WebSocket endpoint"
+        ),
+    )
+    parser.add_argument(
+        "--websocket-host",
+        default=None,
+        help="Host address the WebSocket endpoint binds to (default: the value of --host)",
+    )
+    parser.add_argument(
+        "--websocket-origin",
+        action="append",
+        default=None,
+        metavar="ORIGIN",
+        help=(
+            "Origin a web page may connect from, as scheme://host[:port] with no "
+            "path or trailing slash, e.g. http://192.168.1.20:3000. Repeat for several. Not set: every origin is allowed, so any web page "
+            "open on a machine that can reach the port can use the API"
+        ),
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Enable debug logging"
     )
 
     args = parser.parse_args()
+
+    try:
+        validate_websocket_options(
+            args.port, args.websocket_port, args.websocket_host, args.websocket_origin
+        )
+    except ValueError as invalid_option:
+        parser.error(str(invalid_option))
 
     if args.debug:
         logging.getLogger().setLevel(logging.DEBUG)
@@ -619,6 +838,9 @@ def main():
             require_linuxcnc=args.require_linuxcnc,
             command_helper=not args.in_process_commands,
             status_read_timeout=args.status_read_timeout,
+            websocket_port=args.websocket_port,
+            websocket_host=args.websocket_host,
+            websocket_origins=args.websocket_origin,
         )
     except Exception as e:
         logger.error(f"Server error: {e}")
