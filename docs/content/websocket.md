@@ -136,9 +136,27 @@ Each value is compared with the `Origin` header as an exact string. Write it
 the way the browser sends it: `scheme://host` or `scheme://host:port`, in
 lower case, with the port only if it is not the scheme's default (80 for
 `http`, 443 for `https`), and with no path, no trailing slash and no user
-name (`https://cnc-ui.example.lan`, `http://localhost:5173`). The server
-refuses to start with a value that breaks one of these rules, and with
-`null`, which has no scheme and no host. There are no wildcards, and
+name (`https://cnc-ui.example.lan`, `http://localhost:5173`). The host and
+the port must also be written as the browser normalizes them, which is what
+`new URL(...).origin` shows in a browser's console:
+
+- no colon without a port (`http://localhost:` is sent as `http://localhost`)
+  and no leading zeros in the port (`:03000` is sent as `:3000`);
+- a non-ASCII host name in its punycode form (`http://bücher.example` is
+  sent as `http://xn--bcher-kva.example`), and no percent-encoding in the
+  host;
+- an IPv6 address in its compressed form (`http://[0:0:0:0:0:0:0:1]:3000`
+  is sent as `http://[::1]:3000`, `[::ffff:1.2.3.4]` as `[::ffff:102:304]`);
+- an IPv4 address as four decimal numbers without leading zeros (`127.1`
+  and `0x7f.0.0.1` are sent as `127.0.0.1`, and `192.168.001.020` as
+  `192.168.1.16`, because a leading 0 makes a part octal);
+- no character a host cannot have (such as `<`, `^`, `|`), and no backslash
+  (`http://foo\bar` is read as `http://foo` with a path);
+- no default port for `ws` and `wss` either (80 and 443), nor for `ftp` (21).
+
+The server refuses to start with a value that breaks one of these rules and,
+where it can, names the form to write instead. It also refuses `null`, which
+has no scheme and no host. There are no wildcards, and
 `http://panel.example` does not match a page served from
 `http://panel.example:3000` or from `https://panel.example`. One option takes
 one origin. Repeat the option for more.

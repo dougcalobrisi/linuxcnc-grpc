@@ -953,7 +953,7 @@ commands.
 
 - Connecting to the bridge with a `ws://` URL
 - One `GetStatus` with a deadline
-- A `StreamStatus` that is cancelled after a few updates
+- A `StreamStatus` with a deadline, cancelled after a few updates
 - In Node.js, the browser client from `linuxcnc-grpc/browser`, the same code a
   web page would use
 
@@ -973,12 +973,16 @@ with WebSocketClient(url) as client:
     status = stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=5.0)
 
     request = linuxcnc_pb2.StreamStatusRequest(interval_ms=500)
+    received = 0
     # Leaving the `with` block cancels the stream.
-    with stub.StreamStatus(request) as updates:
-        for number, update in enumerate(updates, start=1):
+    with stub.StreamStatus(request, timeout=update_count * 0.5 + 5.0) as updates:
+        for update in updates:
+            received += 1
             print(update.position.actual_position.x)
-            if number == update_count:
+            if received == update_count:
                 break
+    if received < update_count:
+        ...  # the stream ended early
 ```
 {{%  /tab  %}}
 {{%  tab "Node.js / TypeScript"  %}}
@@ -990,12 +994,16 @@ try {
   const status = await client.linuxcnc.getStatus({}, { timeoutMs: 5000 });
 
   let received = 0;
+  const timeoutMs = updateCount * 500 + 5000;
   // Leaving the loop cancels the stream.
-  for await (const update of client.linuxcnc.streamStatus({ intervalMs: 500 })) {
+  for await (const update of client.linuxcnc.streamStatus({ intervalMs: 500 }, { timeoutMs })) {
     console.log(update.position?.actualPosition?.x);
     if (++received === updateCount) {
       break;
     }
+  }
+  if (received < updateCount) {
+    // the stream ended early
   }
 } finally {
   client.close();
@@ -1017,7 +1025,14 @@ npx tsx websocket_status.ts --url ws://localhost:8080 --updates 20 --interval 10
 `--url` is required: the bridge has no default port.
 
 Both exit 1 when the connection cannot be opened or a call fails, and 0 on
-Ctrl+C. The Node.js example imports `linuxcnc-grpc/browser`, which no
+Ctrl+C, whenever it comes (also while connecting or closing). They also exit
+1 when the stream ends before it delivered the requested number of updates,
+and when the updates have not all arrived within the stream's deadline: one
+interval per update plus 5 seconds. The Node.js example also gives up on each
+call (the first `GetStatus` included) one second after its deadline, since
+its client has no timer of its own, and refuses an `--updates` and
+`--interval` whose product is beyond the longest timer Node.js can set (about
+24 days). The Node.js example imports `linuxcnc-grpc/browser`, which no
 released version of the package has yet. It uses the `linuxcnc-grpc`
 package of this checkout (`file:../../packages/node`), so build that first:
 

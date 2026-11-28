@@ -13,6 +13,7 @@ Example:
 """
 
 import argparse
+import ipaddress
 import logging
 import re
 import signal
@@ -113,7 +114,7 @@ WORKERS_KEPT_FREE_OF_BRIDGE_CALLS = 1
 WEBSOCKET_SHORT_CALLS = WORKERS_KEPT_FOR_SHORT_CALLS - WORKERS_KEPT_FREE_OF_BRIDGE_CALLS
 
 # The default ports browsers leave out of the Origin header.
-_DEFAULT_PORT_BY_SCHEME = {"http": 80, "https": 443}
+_DEFAULT_PORT_BY_SCHEME = {"http": 80, "https": 443, "ws": 80, "wss": 443, "ftp": 21}
 _ORIGIN_SCHEME_PATTERN = re.compile(r"[a-z][a-z0-9+.-]*")
 
 # Configure logging
@@ -419,9 +420,197 @@ def _websocket_origin_problem(origin) -> str | None:
         return "it has a path, a trailing slash, a query or a fragment"
     if origin != origin.lower():
         return "browsers send the scheme and the host in lower case"
+    host_text, port_text = _split_origin_authority(origin_parts.netloc)
+    port_problem = _origin_port_problem(origin_parts.scheme, host_text, port_text)
+    if port_problem is not None:
+        return port_problem
     if origin_port is not None and origin_port == _DEFAULT_PORT_BY_SCHEME.get(origin_parts.scheme):
         return f"browsers leave out the default port {origin_port}"
+    canonical_host, host_problem = _canonical_origin_host(origin_parts.scheme, host_text)
+    if host_problem is not None:
+        return host_problem
+    if canonical_host != host_text:
+        port_suffix = f":{port_text}" if port_text else ""
+        if not host_text.isascii():
+            how_browsers_write_it = "browsers send a non-ASCII host name in its punycode form"
+        elif host_text.startswith("["):
+            how_browsers_write_it = "browsers send an IPv6 address in its compressed form"
+        else:
+            how_browsers_write_it = (
+                "browsers send an IPv4 address as four decimal numbers "
+                "(a part with a leading 0 is octal, one with 0x hexadecimal)"
+            )
+        return (
+            f"{how_browsers_write_it}: write "
+            f"{origin_parts.scheme}://{canonical_host}{port_suffix}"
+        )
     return None
+
+
+def _split_origin_authority(authority: str) -> tuple[str, str | None]:
+    """The host and the port text of `authority` (no user name); None: no colon."""
+    if authority.startswith("["):
+        closing_bracket = authority.find("]")
+        if closing_bracket == -1:
+            return authority, None
+        host_text = authority[: closing_bracket + 1]
+        rest = authority[closing_bracket + 1:]
+        return host_text, (rest[1:] if rest.startswith(":") else None)
+    if ":" in authority:
+        host_text, _, port_text = authority.rpartition(":")
+        return host_text, port_text
+    return authority, None
+
+
+def _origin_port_problem(scheme: str, host_text: str, port_text: str | None) -> str | None:
+    """What is wrong with the way the port is written, or None."""
+    if port_text is None:
+        return None
+    if port_text == "":
+        return (
+            f"it ends in a colon with no port, which browsers leave out: "
+            f"write {scheme}://{host_text}"
+        )
+    if not (port_text.isascii() and port_text.isdigit()):
+        return "its port is not a number"
+    if len(port_text) > 1 and port_text.startswith("0"):
+        return (
+            f"browsers write the port without leading zeros: "
+            f"write {scheme}://{host_text}:{int(port_text)}"
+        )
+    return None
+
+
+# The URL standard's special schemes: their hosts are domains or IP addresses,
+# which browsers normalize. Other schemes (capacitor:// for example) keep the
+# host as written.
+_SPECIAL_URL_SCHEMES = frozenset({"ftp", "file", "http", "https", "ws", "wss"})
+# Characters IDNA 2003 (Python's idna codec) maps differently from the UTS #46
+# processing browsers use: ß, final sigma, zero width non-joiner and joiner.
+_IDNA_DEVIATION_CHARACTERS = frozenset("\u00df\u03c2\u200c\u200d")
+# The URL standard's forbidden host code points, and its forbidden domain
+# code points (special schemes): a URL with one of them in its host is
+# invalid, so no page has such an origin. "%" has a check of its own.
+_FORBIDDEN_HOST_CHARACTERS = frozenset("\x00\t\n\r #/:<>?@[\\]^|")
+_FORBIDDEN_DOMAIN_CHARACTERS = (
+    _FORBIDDEN_HOST_CHARACTERS | frozenset(chr(code) for code in range(0x20)) | {"\x7f"}
+)
+_IPV4_PART_PATTERNS = (
+    (re.compile(r"0x([0-9a-f]*)"), 16),
+    (re.compile(r"0([0-7]+)"), 8),
+    (re.compile(r"(0|[1-9][0-9]*)"), 10),
+)
+
+
+def _canonical_origin_host(scheme: str, host_text: str) -> tuple[str | None, str | None]:
+    """
+    The host as a browser serializes it in an Origin header, or a problem.
+
+    Returns (canonical host, None), or (None, what is wrong) when no browser
+    can have a page at this host or the canonical form cannot be worked out
+    here. Follows the URL standard's host parser for what an origin list
+    can get wrong: IPv6 compression, IPv4 in other forms than four decimal
+    numbers (special schemes only), percent-encoding and non-ASCII names.
+    """
+    if "\\" in host_text and scheme in _SPECIAL_URL_SCHEMES:
+        return None, "browsers read \\ as / in this scheme, so it has a path"
+    if not host_text.startswith("["):
+        forbidden_characters = (
+            _FORBIDDEN_DOMAIN_CHARACTERS if scheme in _SPECIAL_URL_SCHEMES
+            else _FORBIDDEN_HOST_CHARACTERS
+        )
+        bad_characters = sorted(set(host_text) & forbidden_characters)
+        if bad_characters:
+            return None, (
+                f"its host contains {', '.join(repr(character) for character in bad_characters)}, "
+                f"which no host can have"
+            )
+    if not host_text.isascii():
+        if scheme not in _SPECIAL_URL_SCHEMES:
+            return None, "browsers percent-encode a non-ASCII host of this scheme: write it in ASCII"
+        if not _IDNA_DEVIATION_CHARACTERS.intersection(host_text):
+            try:
+                return host_text.encode("idna").decode("ascii"), None
+            except UnicodeError:
+                pass
+        return None, (
+            "browsers send a non-ASCII host name in its punycode (xn--) form: "
+            "write that form, as new URL(...).origin in a browser shows it"
+        )
+    if "%" in host_text:
+        return None, "browsers decode a percent-encoded host: write the host without %"
+    if host_text.startswith("["):
+        if not host_text.endswith("]"):
+            return None, "its IPv6 address has no closing bracket"
+        try:
+            address = ipaddress.IPv6Address(host_text[1:-1])
+        except ValueError:
+            return None, "it is not a valid IPv6 address"
+        return f"[{_url_standard_ipv6_text(address)}]", None
+    if scheme in _SPECIAL_URL_SCHEMES and _ends_in_a_number(host_text):
+        ipv4_text = _url_standard_ipv4_text(host_text)
+        if ipv4_text is None:
+            return None, "it is not a valid IPv4 address"
+        return ipv4_text, None
+    return host_text, None
+
+
+def _url_standard_ipv6_text(address: ipaddress.IPv6Address) -> str:
+    """IPv6 serialization of the URL standard: hex pieces, longest zero run compressed."""
+    pieces = [int.from_bytes(address.packed[index:index + 2], "big") for index in range(0, 16, 2)]
+    best_start, best_length = -1, 1
+    run_start = None
+    for index, piece in enumerate(pieces + [1]):
+        if piece == 0 and index < 8:
+            if run_start is None:
+                run_start = index
+        elif run_start is not None:
+            if index - run_start > best_length:
+                best_start, best_length = run_start, index - run_start
+            run_start = None
+    if best_start == -1:
+        return ":".join(f"{piece:x}" for piece in pieces)
+    before = ":".join(f"{piece:x}" for piece in pieces[:best_start])
+    after = ":".join(f"{piece:x}" for piece in pieces[best_start + best_length:])
+    return f"{before}::{after}"
+
+
+def _ends_in_a_number(host_text: str) -> bool:
+    """The URL standard's "ends in a number" test: such a host is parsed as IPv4."""
+    parts = host_text.split(".")
+    if parts[-1] == "" and len(parts) > 1:
+        parts.pop()
+    last_part = parts[-1]
+    if last_part and last_part.isascii() and last_part.isdigit():
+        return True
+    return re.fullmatch(r"0x[0-9a-f]*", last_part) is not None
+
+
+def _url_standard_ipv4_text(host_text: str) -> str | None:
+    """Four decimal numbers, as the URL standard's IPv4 parser gives them, or None."""
+    parts = host_text.split(".")
+    if parts[-1] == "" and len(parts) > 1:
+        parts.pop()
+    if len(parts) > 4:
+        return None
+    numbers = []
+    for part in parts:
+        for part_pattern, base in _IPV4_PART_PATTERNS:
+            part_match = part_pattern.fullmatch(part)
+            if part_match is not None:
+                digits = part_match.group(1)
+                numbers.append(int(digits, base) if digits else 0)
+                break
+        else:
+            return None
+    if any(number > 255 for number in numbers[:-1]):
+        return None
+    if numbers[-1] >= 256 ** (5 - len(numbers)):
+        return None
+    address_value = numbers[-1]
+    for index, number in enumerate(numbers[:-1]):
+        address_value += number * 256 ** (3 - index)
+    return str(ipaddress.IPv4Address(address_value))
 
 
 def validate_websocket_options(

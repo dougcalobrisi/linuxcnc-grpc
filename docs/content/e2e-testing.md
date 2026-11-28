@@ -29,9 +29,9 @@ The suite has about 70 tests organized into these areas:
 - **Streaming** — StreamStatus, StreamErrors
 - **HAL** — GetSystemStatus, QueryPins/Signals/Components/Params, GetValue, StreamStatus, SendCommand, WatchValues
 - **File management** — upload/list/delete cycle, reading a file back whole and in chunks, resolving the loaded program
-- **A task that does not respond** — the test freezes LinuxCNC's task process (`milltask`) with `SIGSTOP` for about 5 seconds and always continues it afterwards. It checks that a command sent meanwhile returns with `acknowledged` false after about 5 seconds, that `GetServerInfo`, `GetStatus` and the health check, made at the same time while the command waits, all answer before it returns (each has a 3-second deadline), and that the command takes effect once the task runs again. It needs the tests to run on the same host and as the same user as LinuxCNC (as in CI), and is skipped otherwise. Against a server started with `--in-process-commands` it fails, as it should
-- **Stops first** — with the task frozen (at a moment it holds none of LinuxCNC's buffers), an E-stop is sent behind a blocked mode command, with a feed override sent behind that command. The E-stop is written next (its serial is the mode command's plus one); the feed override is refused with `not_sent` (overtaken or held by the stop) and never reaches LinuxCNC; the E-stop's RPC answers after LinuxCNC's waits (more than 5 s) with `acknowledged` false; while the task stays frozen `GetServerInfo` counts the stop as not taken and a command is refused. After the task runs again the server is read until the count is 0, the blocked command has taken effect before the E-stop, and a command is accepted. The order inside the server is read from its answers, not inferred from the pauses between the sends: a round in which the E-stop arrived before the mode command had its turn (the mode command is then refused as overtaken) is run again, up to three rounds. Every round continues the task on every way out, reads the server until the E-stop has been taken, then puts the machine back on and fails if that fails. A second test has one client stream feed overrides while another sends 30 jog start and jog stop pairs: every command is either sent or refused with `not_sent`, every accepted command is taken (the final echo reaches the highest accepted serial), most jogs are seen moving, the axis stops after every jog stop and after the final one, and an error in the streaming client fails the test. The first needs the same host and user as LinuxCNC, like the test above.
-- **WebSocket bridge** — GetStatus over WebSocket against GetStatus over gRPC, StreamStatus and its cancel, a HAL call, error statuses passing through (`NOT_FOUND`, `INVALID_ARGUMENT`), and an E-stop answered promptly while a StreamStatus and a long WaitComplete run on the same WebSocket connection
+- **A task that does not respond** — the test freezes LinuxCNC's task process (`milltask`) with `SIGSTOP` for about 5 seconds and always continues it afterwards. It checks that a command sent meanwhile returns with `acknowledged` false after about 5 seconds, that `GetServerInfo`, `GetStatus` and the health check, made at the same time while the command waits, all answer before it returns (each has a 3-second deadline), and that the command takes effect once the task runs again. It signals only the process named by `E2E_LINUXCNC_TASK_PID` and `E2E_LINUXCNC_TASK_START_TIME`, which whoever started the simulator sets (CI does), only through a pidfd, and only with an `E2E_GRPC_TARGET` that is exactly one loopback endpoint (`localhost`, `127.x.x.x` or `[::1]`, with a port); that process must also be the only `milltask` on the host, be called `milltask` and run the INI file the server reports, and the tests must run as the same user as LinuxCNC. Otherwise it is skipped (see [Freezing the task](#freezing-the-task)). Against a server started with `--in-process-commands` it fails, as it should
+- **Stops first** — with the task frozen (at a moment it holds none of LinuxCNC's buffers), an E-stop is sent behind a blocked mode command, with a feed override sent behind that command. The E-stop is written next (its serial is the mode command's plus one); the feed override is refused with `not_sent` (overtaken or held by the stop) and never reaches LinuxCNC; the E-stop's RPC answers after LinuxCNC's waits (more than 5 s) with `acknowledged` false; while the task stays frozen `GetServerInfo` counts the stop as not taken and a command is refused. After the task runs again the server is read until the count is 0, the blocked command has taken effect before the E-stop, and a command is accepted. The order inside the server is read from its answers, not inferred from the pauses between the sends: a round in which the E-stop arrived before the mode command had its turn (the mode command is then refused as overtaken) is run again, up to three rounds. Every round continues the task on every way out, reads the server until the E-stop has been taken, then puts the machine back on and fails if that fails. A second test has one client stream feed overrides while another sends 30 jog start and jog stop pairs: every command is either sent or refused with `not_sent`, every accepted command is taken (the final echo reaches the highest accepted serial), most jogs are seen moving, the axis stops after every jog stop and after the final one, and an error in the streaming client fails the test. The first freezes the task the same way as the test above, under the same conditions, and is skipped otherwise.
+- **WebSocket bridge** — GetStatus over WebSocket against GetStatus over gRPC, StreamStatus and its cancel, a HAL call, error statuses passing through (`NOT_FOUND`, `INVALID_ARGUMENT`), and an E-stop answered promptly while a StreamStatus and a long WaitComplete run on the same WebSocket connection. Before that E-stop, a short probe wait on the same dwell, sent after the long wait on the same connection, must time out (`RCS_EXEC`), which shows the long wait was forwarded while the dwell still ran; afterwards the long wait must answer after the E-stop, with a command status rather than its timeout. The server's handler for the long wait starting is not observed directly
 
 These tests catch issues that mock-based tests cannot:
 
@@ -54,7 +54,9 @@ The workflow:
    everything down when it does, so a persistent headless script keeps components alive
 4. Patches `sim/axis/axis.ini` to use `DISPLAY = headless` instead of `axis`
 5. Starts LinuxCNC with the patched simulator config
-6. Waits for LinuxCNC readiness via `scripts/wait-for-linuxcnc.py`
+6. Waits for LinuxCNC readiness via `scripts/wait-for-linuxcnc.py`, then
+   records the pid of its `milltask` in `E2E_LINUXCNC_TASK_PID` and that
+   process's start time in `E2E_LINUXCNC_TASK_START_TIME`
 7. Starts the real gRPC server connected to the simulator, with the
    [WebSocket bridge](websocket.md) on port 8080 (`--websocket-port`), and
    waits until both ports accept connections
@@ -67,12 +69,64 @@ environment variables:
 |----------|---------|----------|
 | `E2E_GRPC_TARGET` | `localhost:50051` | Every test (gRPC) |
 | `E2E_WEBSOCKET_URL` | `ws://localhost:8080` | `TestE2EWebSocketBridge` |
+| `E2E_LINUXCNC_TASK_PID` | unset (the test skips) | `TestE2EUnresponsiveTask` |
+| `E2E_LINUXCNC_TASK_START_TIME` | unset (the test skips) | `TestE2EUnresponsiveTask` |
+
+**Set `E2E_GRPC_TARGET` and `E2E_WEBSOCKET_URL` together, to the gRPC port
+and the WebSocket bridge of one server, or leave both unset.** The WebSocket
+tests set the machine up and recover it over gRPC and command it (a dwell, an
+E-stop) over WebSocket, so the two must reach one machine. Two checks make
+sure of that:
+
+- **At the start of the session**, if any WebSocket test is selected and only
+  one of the two variables is set, the whole run fails, every test with the
+  same message, before anything has been changed (the other default would
+  point at whatever runs on localhost).
+- **For each WebSocket test, on the connection the test then uses**, before
+  the machine is set up: `StreamErrors` is opened over that WebSocket
+  connection, an operator message with random text is sent over gRPC, and it
+  must arrive on the stream within 10 seconds. LinuxCNC has one error
+  channel, so only a server attached to the same LinuxCNC can deliver it. A
+  shared NC files directory or the same version prove nothing of the kind.
+  The message also appears in LinuxCNC's own error display. The check needs
+  the server's error channel on (`on-demand`, the default and what CI uses,
+  or `always`): with `--error-channel off` the WebSocket tests fail and say
+  why.
+
+Runs without WebSocket tests (`-k "not WebSocket"`) make neither check and
+need neither the bridge nor `E2E_WEBSOCKET_URL`.
 
 Without a reachable gRPC server every test skips ("gRPC server not
 available"). With the gRPC server up but no bridge at `E2E_WEBSOCKET_URL`,
 or without the `websockets` package, the WebSocket tests **fail** rather
 than skip, so CI cannot pass with the bridge missing. Start the server with
 `--websocket-port 8080`, or deselect them with `-k "not WebSocket"`.
+
+### Freezing the task
+
+`TestE2EUnresponsiveTask` sends `SIGSTOP` to LinuxCNC's task process. Nothing
+the server reports ties it to a process: a process name and an INI path are
+the same on another machine or in another container, and a `localhost`
+target can be an SSH tunnel to another machine. So the test does not look for
+the process by itself. It signals only the process given by
+`E2E_LINUXCNC_TASK_PID` and `E2E_LINUXCNC_TASK_START_TIME` (field 22 of
+`/proc/<pid>/stat`), set by whoever started the simulator for this run and
+nobody else, and only when `E2E_GRPC_TARGET` is exactly one loopback endpoint:
+`localhost`, `127.x.x.x` or `[::1]` with a port, optionally behind `dns:///`,
+`ipv4:` or `ipv6:` (names are not looked up, and an address list does not
+count). It opens a pidfd for the process and, through it, checks that the
+start time is still the one given (so a process that has since taken over the
+pid is not signalled), that it is the only `milltask` on the host, still
+called `milltask`, and runs the INI file the server reports. It skips if any
+of that fails, and also where a pidfd cannot be opened (Linux before 5.3), since
+a plain `kill` could reach a process that reused the pid. CI sets both
+variables after starting the simulator and fails the job if the test skips.
+Locally, set them only for a simulator you started yourself:
+
+```bash
+export E2E_LINUXCNC_TASK_PID=$(pgrep -x milltask)
+export E2E_LINUXCNC_TASK_START_TIME=$(sed 's/.*) //' /proc/$E2E_LINUXCNC_TASK_PID/stat | awk '{print $20}')
+```
 
 ## Running Locally
 
@@ -90,7 +144,8 @@ python3 scripts/wait-for-linuxcnc.py
 uv run python -m linuxcnc_grpc.server --nc-files /tmp/e2e-nc-files \
   --websocket-port 8080 &
 
-# 4. Run e2e tests
+# 4. Run e2e tests (with the two E2E_LINUXCNC_TASK_* variables of
+#    "Freezing the task" exported, or the freeze test skips)
 uv run pytest tests/test_e2e.py -v -m e2e
 ```
 

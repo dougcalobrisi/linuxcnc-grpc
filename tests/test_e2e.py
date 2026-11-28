@@ -6,12 +6,17 @@ These tests require:
 - The real gRPC server connected to it on localhost:50051 (E2E_GRPC_TARGET)
 - For TestE2EWebSocketBridge, the server's WebSocket bridge
   (`--websocket-port 8080`) at ws://localhost:8080 (E2E_WEBSOCKET_URL) and
-  the `websockets` package
+  the `websockets` package. Set both variables or neither: the WebSocket
+  tests check that the two reach the same server before they change anything.
+- For TestE2EUnresponsiveTask, E2E_LINUXCNC_TASK_PID: the pid of the
+  simulator's `milltask`, set only by whoever started that simulator (the
+  test freezes that process), and a loopback E2E_GRPC_TARGET
 
 Run with: pytest tests/test_e2e.py -v -m e2e
 """
 
 import os
+import re
 import signal
 import sys
 import threading
@@ -36,6 +41,20 @@ E2E_TARGET = os.environ.get("E2E_GRPC_TARGET", f"localhost:{E2E_PORT}")
 
 # The server's WebSocket bridge, started with --websocket-port.
 E2E_WEBSOCKET_URL = os.environ.get("E2E_WEBSOCKET_URL", "ws://localhost:8080")
+
+# Which of the two addresses were given. With only one of them, the other
+# default points at whatever runs on localhost, which may be another server
+# and another machine; the WebSocket tests refuse that.
+E2E_ADDRESS_VARIABLES = ("E2E_GRPC_TARGET", "E2E_WEBSOCKET_URL")
+
+# The task process of the simulator the server at E2E_TARGET talks to, given
+# by whoever started that simulator (e2e.yml does). The test that freezes
+# LinuxCNC's task signals only this process, and only when E2E_TARGET is on
+# this host.
+E2E_LINUXCNC_TASK_PID_VARIABLE = "E2E_LINUXCNC_TASK_PID"
+# Its start time, field 22 of /proc/<pid>/stat, so that a process that took
+# the id over is not mistaken for it.
+E2E_LINUXCNC_TASK_START_TIME_VARIABLE = "E2E_LINUXCNC_TASK_START_TIME"
 
 # Timeout for waiting on state changes (seconds)
 STATE_TIMEOUT = 10.0
@@ -188,16 +207,13 @@ def hal_stub(grpc_channel):
     return hal_pb2_grpc.HalServiceStub(grpc_channel)
 
 
-@pytest.fixture
-def websocket_client(linuxcnc_stub):
+def connect_websocket_client():
     """
-    A WebSocketClient connected to the server's WebSocket bridge.
+    A WebSocketClient connected to E2E_WEBSOCKET_URL, or a test failure.
 
-    Depends on linuxcnc_stub so that, without a server, the test skips for
-    the same reason as every other e2e test. With the gRPC server up, a
-    missing bridge or a missing `websockets` package fails the test instead:
-    the e2e workflow starts the server with the bridge, and a skip there
-    would hide that it is not running.
+    A missing bridge or a missing `websockets` package fails rather than
+    skips: the e2e workflow starts the server with the bridge, and a skip
+    there would hide that it is not running.
     """
     try:
         from linuxcnc_grpc.websocket_client import WebSocketClient
@@ -207,20 +223,149 @@ def websocket_client(linuxcnc_stub):
             f"(pip install 'linuxcnc-grpc[websocket]'): {import_error}"
         )
     try:
-        client = WebSocketClient(E2E_WEBSOCKET_URL, open_timeout=10)
+        return WebSocketClient(E2E_WEBSOCKET_URL, open_timeout=10)
     except Exception as connect_error:
         pytest.fail(
             f"The gRPC server is up but its WebSocket bridge is not reachable at "
             f"{E2E_WEBSOCKET_URL} (start the server with --websocket-port, or set "
             f"E2E_WEBSOCKET_URL): {type(connect_error).__name__}: {connect_error}"
         )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def e2e_addresses_are_paired(request):
+    """
+    With WebSocket tests in the run, E2E_GRPC_TARGET and E2E_WEBSOCKET_URL
+    are set both or neither, or the whole run fails.
+
+    With only one set, the other default points at whatever runs on
+    localhost, which may be another server and another machine. Checked once,
+    at the start of the session and before any fixture that changes the
+    machine (autouse and session-scoped, so it is set up first, and every
+    test errors with this message), so no earlier test turns a machine on
+    for a run that cannot be right.
+    """
+    uses_the_bridge = any(
+        "websocket_client" in getattr(item, "fixturenames", ())
+        for item in request.session.items
+    )
+    given_variables = [name for name in E2E_ADDRESS_VARIABLES if name in os.environ]
+    if uses_the_bridge and len(given_variables) == 1:
+        missing_variable = next(
+            name for name in E2E_ADDRESS_VARIABLES if name not in given_variables
+        )
+        pytest.fail(
+            f"{given_variables[0]} is set but {missing_variable} is not: set both, to "
+            f"the gRPC port and the WebSocket bridge of the same server, or neither"
+        )
+
+
+def prove_the_connection_reaches_this_linuxcnc(client, linuxcnc_stub):
+    """
+    Fail unless `client` reaches the LinuxCNC the gRPC server at E2E_TARGET
+    talks to.
+
+    StreamErrors is opened on this very connection, an operator message with
+    random text is sent over gRPC, and it must arrive on the stream. LinuxCNC
+    has one error channel, so only a server attached to the same LinuxCNC
+    can deliver it; sharing a file system or a version proves nothing of the
+    kind. The connection checked is the one the test then commands through.
+
+    Needs the server's error channel on (on-demand, the default, or always):
+    with --error-channel off, StreamErrors is refused and the test fails
+    saying so. In on-demand mode the open stream is what makes the server
+    read. The message also reaches LinuxCNC's own error display.
+    """
+    from linuxcnc_grpc.websocket_client import LinuxCNCWebSocketStub
+
+    identity_text = f"e2e identity check {os.urandom(16).hex()}"
+    error_stream = LinuxCNCWebSocketStub(client).StreamErrors(
+        linuxcnc_pb2.StreamErrorsRequest(), timeout=WEBSOCKET_CALL_TIMEOUT * 2
+    )
+    reader_thread, received_messages, stream_outcome = start_websocket_stream_reader(
+        error_stream
+    )
+    try:
+        # The server sends the headers once it has subscribed, so a message
+        # posted afterwards is delivered.
+        try:
+            subscribed = error_stream.wait_for_headers(WEBSOCKET_CALL_TIMEOUT)
+        except Exception as stream_error:
+            pytest.fail(
+                f"Cannot check that {E2E_WEBSOCKET_URL} reaches the LinuxCNC of "
+                f"{E2E_TARGET}: StreamErrors over WebSocket failed (the check needs the "
+                f"error channel on, not --error-channel off): "
+                f"{type(stream_error).__name__}: {stream_error}"
+            )
+        if not subscribed:
+            pytest.fail(
+                f"Cannot check that {E2E_WEBSOCKET_URL} reaches the LinuxCNC of "
+                f"{E2E_TARGET}: StreamErrors over WebSocket did not start: {stream_outcome}"
+            )
+        linuxcnc_stub.SendCommand(
+            linuxcnc_pb2.LinuxCNCCommand(
+                operator_message=linuxcnc_pb2.OperatorMessageCommand(
+                    type=linuxcnc_pb2.OperatorMessageCommand.ERROR, message=identity_text
+                )
+            ),
+            timeout=WEBSOCKET_CALL_TIMEOUT,
+        )
+        deadline = time.monotonic() + WEBSOCKET_CALL_TIMEOUT
+        while time.monotonic() < deadline:
+            if any(identity_text in message.message for message in received_messages):
+                return
+            if not reader_thread.is_alive():
+                break
+            time.sleep(0.05)
+        pytest.fail(
+            f"{E2E_WEBSOCKET_URL} does not reach the LinuxCNC of {E2E_TARGET}: an operator "
+            f"message sent over gRPC did not arrive on StreamErrors over WebSocket within "
+            f"{WEBSOCKET_CALL_TIMEOUT}s ({stream_outcome or 'the stream stayed open'})"
+        )
+    finally:
+        error_stream.cancel()
+        reader_thread.join(timeout=WEBSOCKET_CALL_TIMEOUT)
+        # A cancelled stream keeps its place among the bridge's long-running
+        # calls for a moment (LONG_RUNNING_SLOT_LINGER_SECONDS). Waiting it
+        # out leaves the test all six places, as it had before the check.
+        from linuxcnc_grpc.websocket_bridge import LONG_RUNNING_SLOT_LINGER_SECONDS
+
+        time.sleep(LONG_RUNNING_SLOT_LINGER_SECONDS + 0.2)
+
+
+@pytest.fixture
+def websocket_client(linuxcnc_stub):
+    """
+    A WebSocketClient connected to the server's WebSocket bridge, proven to
+    reach the LinuxCNC the gRPC server talks to.
+
+    Depends on linuxcnc_stub so that, without a server, the test skips for
+    the same reason as every other e2e test. The check
+    (prove_the_connection_reaches_this_linuxcnc) runs on this connection,
+    before machine_on changes anything, and the test uses the same
+    connection.
+    """
+    client = connect_websocket_client()
+    try:
+        prove_the_connection_reaches_this_linuxcnc(client, linuxcnc_stub)
+    except BaseException:
+        client.close()
+        raise
     yield client
     client.close()
 
 
 @pytest.fixture(autouse=True)
-def machine_on(linuxcnc_stub):
-    """Ensure machine is ON and in MANUAL mode before each test."""
+def machine_on(request, linuxcnc_stub):
+    """
+    Ensure machine is ON and in MANUAL mode before each test.
+
+    For a test that uses the WebSocket bridge the bridge is checked first,
+    so a bridge in front of another machine fails the test before this
+    machine is changed.
+    """
+    if "websocket_client" in request.fixturenames:
+        request.getfixturevalue("websocket_client")
     ensure_machine_on(linuxcnc_stub)
 
 
@@ -2133,27 +2278,26 @@ def ini_file_of_process(process_id):
 
 class SignalTarget:
     """
-    One process to signal. With a pidfd (Linux 5.3 and newer) a signal
+    One process to signal, through a pidfd (Linux 5.3 and newer): a signal
     can only reach the process the pidfd was opened for, even if its
-    process id is reused; otherwise os.kill is used.
+    process id is reused. Without pidfd support there is no SignalTarget
+    (PidfdUnavailable); a plain os.kill could reach a process that took
+    the id over.
     """
 
     def __init__(self, process_id):
         self.process_id = process_id
-        self._pidfd = None
-        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
-            try:
-                self._pidfd = os.pidfd_open(process_id)
-            except ProcessLookupError:
-                raise
-            except OSError:
-                self._pidfd = None  # not supported here
+        if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+            raise PidfdUnavailable("this Python has no os.pidfd_open")
+        try:
+            self._pidfd = os.pidfd_open(process_id)
+        except ProcessLookupError:
+            raise
+        except OSError as open_error:
+            raise PidfdUnavailable(f"pidfd_open failed: {open_error}") from open_error
 
     def send(self, signal_number):
-        if self._pidfd is not None:
-            signal.pidfd_send_signal(self._pidfd, signal_number)
-        else:
-            os.kill(self.process_id, signal_number)
+        signal.pidfd_send_signal(self._pidfd, signal_number)
 
     def continue_if_alive(self):
         """SIGCONT; a task that has exited meanwhile needs none."""
@@ -2168,25 +2312,139 @@ class SignalTarget:
             self._pidfd = None
 
 
+class PidfdUnavailable(Exception):
+    """This system cannot open a pidfd, so a process cannot be signalled safely."""
+
+
+# A gRPC target that is exactly one loopback endpoint: localhost, 127.x.x.x
+# or [::1], with a port, optionally behind one of gRPC's dns:///, ipv4: or
+# ipv6: schemes. Anything else (an address list, another authority, a name
+# that resolves to loopback) does not match.
+_LOOPBACK_GRPC_TARGET_PATTERN = re.compile(
+    r"(?:dns:///|ipv4:)?(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d{1,5}"
+    r"|(?:dns:///|ipv6:)?\[::1\]:\d{1,5}"
+)
+
+
+def grpc_target_is_loopback(target):
+    """
+    Whether a gRPC target is exactly one endpoint on this host's loopback.
+
+    Only the literal forms count (see _LOOPBACK_GRPC_TARGET_PATTERN);
+    nothing is looked up, so a name that happens to resolve to loopback, an
+    address list (ipv6:[::1]:1,[2001:db8::2]:1) or anything else counts as
+    remote.
+    """
+    if not _LOOPBACK_GRPC_TARGET_PATTERN.fullmatch(target):
+        return False
+    address_match = re.search(r"127\.(\d+)\.(\d+)\.(\d+)", target)
+    if address_match and any(int(part) > 255 for part in address_match.groups()):
+        return False
+    return int(target.rpartition(":")[2]) <= 65535
+
+
+def process_start_time(process_id):
+    """Field 22 of /proc/<pid>/stat (start time in clock ticks since boot), or None."""
+    try:
+        stat_text = Path(f"/proc/{process_id}/stat").read_text()
+    except OSError:
+        return None
+    # The name (field 2) is in parentheses and may contain spaces; count
+    # the fields after its closing parenthesis, which start at field 3.
+    fields_after_name = stat_text.rpartition(")")[2].split()
+    if len(fields_after_name) < 20:
+        return None
+    return fields_after_name[19]
+
+
+def task_process_given_by_the_runner():
+    """
+    (pid, start time) from E2E_LINUXCNC_TASK_PID and
+    E2E_LINUXCNC_TASK_START_TIME, or a skip.
+
+    Freezing a process is only safe for the one whose simulator this run
+    owns, and nothing the server reports ties it to a process: a name and an
+    INI path are the same on another machine or in another container, and a
+    loopback target can be a tunnel. So whoever started the simulator says
+    which process it is, with its start time so that a process that took
+    the id over later is told apart, and the target must also be on this
+    host.
+    """
+    given_process_id = os.environ.get(E2E_LINUXCNC_TASK_PID_VARIABLE, "")
+    given_start_time = os.environ.get(E2E_LINUXCNC_TASK_START_TIME_VARIABLE, "")
+    if not given_process_id or not given_start_time:
+        pytest.skip(
+            f"Cannot freeze LinuxCNC's task: {E2E_LINUXCNC_TASK_PID_VARIABLE} and "
+            f"{E2E_LINUXCNC_TASK_START_TIME_VARIABLE} are not both set. Set them to the "
+            f"pid of the '{TASK_PROCESS_NAME}' of the simulator you started for this run "
+            f"and to field 22 of its /proc/<pid>/stat, and only then"
+        )
+    if not given_process_id.isdigit() or int(given_process_id) <= 0:
+        pytest.fail(
+            f"{E2E_LINUXCNC_TASK_PID_VARIABLE}={given_process_id!r} is not a process id"
+        )
+    if not given_start_time.isdigit():
+        pytest.fail(
+            f"{E2E_LINUXCNC_TASK_START_TIME_VARIABLE}={given_start_time!r} is not a "
+            f"start time (field 22 of /proc/<pid>/stat)"
+        )
+    if not grpc_target_is_loopback(E2E_TARGET):
+        pytest.skip(
+            f"Cannot freeze LinuxCNC's task: the gRPC target {E2E_TARGET!r} is not "
+            f"exactly one of localhost, 127.x.x.x or [::1] with a port, so its "
+            f"LinuxCNC need not be on this host"
+        )
+    return int(given_process_id), given_start_time
+
+
 def task_of_this_linuxcnc(ini_filename):
     """
     The task process of the LinuxCNC the server talks to, or a skip.
 
-    It must be the only process of that name on this host, and its command
-    line must name the INI file the server's status reports. The check is
-    made after the pidfd is opened, so it is about the process the pidfd
-    will signal.
+    It must be the process E2E_LINUXCNC_TASK_PID names (with a loopback
+    target, see task_process_given_by_the_runner) and have been started at
+    E2E_LINUXCNC_TASK_START_TIME, be called TASK_PROCESS_NAME, be the only
+    process of that name on this host, and its command line must name the
+    INI file the server's status reports. The checks are made after the
+    pidfd is opened, so they are about the process the pidfd will signal;
+    without pidfd support the test skips. Nothing is signalled before they
+    pass.
     """
+    given_process_id, given_start_time = task_process_given_by_the_runner()
     candidates = task_process_ids()
-    if len(candidates) != 1:
+    if candidates != [given_process_id]:
         pytest.skip(
             f"Cannot freeze LinuxCNC's task: expected one '{TASK_PROCESS_NAME}' "
-            f"process on this host, found {len(candidates)}"
+            f"process on this host, pid {given_process_id} "
+            f"({E2E_LINUXCNC_TASK_PID_VARIABLE}), found {candidates}"
         )
     try:
-        target = SignalTarget(candidates[0])
+        target = SignalTarget(given_process_id)
     except ProcessLookupError:
         pytest.skip(f"Cannot freeze LinuxCNC's task: '{TASK_PROCESS_NAME}' ended")
+    except PidfdUnavailable as unavailable:
+        pytest.skip(
+            f"Cannot freeze LinuxCNC's task: no pidfd ({unavailable}), and without "
+            f"one a signal could reach a process that reused the id"
+        )
+    start_time_now = process_start_time(target.process_id)
+    if start_time_now != given_start_time:
+        target.close()
+        pytest.skip(
+            f"Cannot freeze LinuxCNC's task: pid {target.process_id} started at "
+            f"{start_time_now}, not at {given_start_time} "
+            f"({E2E_LINUXCNC_TASK_START_TIME_VARIABLE}): it is another process"
+        )
+    try:
+        process_name = Path(f"/proc/{target.process_id}/comm").read_text().strip()
+    except OSError:
+        process_name = None
+    if process_name != TASK_PROCESS_NAME:
+        target.close()
+        pytest.skip(
+            f"Cannot freeze LinuxCNC's task: pid {target.process_id} is "
+            f"{process_name!r} now, not '{TASK_PROCESS_NAME}'"
+        )
     task_ini_file = ini_file_of_process(target.process_id)
     if not ini_filename or task_ini_file != os.path.realpath(ini_filename):
         target.close()
@@ -2888,6 +3146,11 @@ WEBSOCKET_CALL_TIMEOUT = 10.0
 # that does not echo after about 5 s, so this bound also stays below that.
 WEBSOCKET_ESTOP_RESPONSE_BOUND_SECONDS = 3.0
 
+# Timeout of the probe wait sent after the long WaitComplete in the E-stop
+# test: long enough that an RCS_EXEC after it means the server waited on a
+# running dwell, short beside the 20 s dwell.
+WAIT_PROBE_TIMEOUT_SECONDS = 0.5
+
 
 def start_websocket_stream_reader(websocket_stream):
     """
@@ -3062,6 +3325,22 @@ class TestE2EWebSocketBridge:
         With a StreamStatus and a WaitComplete (on a 20 s dwell, with a 60 s
         timeout) open on one WebSocket connection, an E-stop SendCommand on
         that same connection is answered promptly and the status shows E-stop.
+
+        What it proves about the overlap: the long wait's start frame was
+        with the connection before a short probe wait on the same dwell was
+        sent; the bridge reads a connection's frames in order and forwards a
+        WaitComplete as it reads it, so the long wait had been forwarded to
+        the server when the probe was answered, and the probe's RCS_EXEC
+        after its full timeout shows the dwell still running there. The long
+        wait then answers only after the E-stop was sent, with a command
+        status rather than its timeout. What it does not observe is the
+        server's handler for the long wait starting: nothing reports that.
+        That it was running is inferred from the order the bridge's channel
+        sends calls in and the gRPC server's free workers taking them in
+        turn. The strict property, a stop answered while waits hold every
+        place, is tested against a backend that holds them at a barrier
+        (test_ten_waits_do_not_keep_a_stop_from_being_answered in
+        tests/test_websocket_bridge.py).
         """
         from linuxcnc_grpc.websocket_client import LinuxCNCWebSocketStub
 
@@ -3083,17 +3362,16 @@ class TestE2EWebSocketBridge:
         )
         wait_outcome = {}
 
-        def wait_for_the_dwell(dwell_serial):
+        def read_the_wait_answer(wait_call):
+            # WaitComplete is unary; started with call_stream (see below), its
+            # answer is the one message of the call.
             try:
-                wait_outcome["response"] = websocket_stub.WaitComplete(
-                    linuxcnc_pb2.WaitCompleteRequest(
-                        linuxcnc_serial=dwell_serial, timeout=60.0
-                    ),
-                    timeout=90.0,
-                )
+                wait_outcome["responses"] = list(wait_call)
             except Exception as wait_error:
                 wait_outcome["error"] = wait_error
+            wait_outcome["answered_at"] = time.monotonic()
 
+        wait_call = None
         wait_thread = None
         try:
             wait_until(
@@ -3111,14 +3389,48 @@ class TestE2EWebSocketBridge:
             assert dwell_response.status != linuxcnc_pb2.RCS_ERROR, dwell_response.error_message
             assert dwell_response.HasField("linuxcnc_serial")
 
+            # call_stream returns once the start frame is with the
+            # connection, which call_unary (blocking until the answer) does
+            # not tell its caller. That is what orders it before the probe.
+            dwell_serial = dwell_response.linuxcnc_serial
+            wait_call = websocket_client.call_stream(
+                "/linuxcnc.LinuxCNCService/WaitComplete",
+                linuxcnc_pb2.WaitCompleteRequest(linuxcnc_serial=dwell_serial, timeout=60.0),
+                linuxcnc_pb2.CommandResponse,
+                timeout=90.0,
+            )
+            wait_started = time.monotonic()
             wait_thread = threading.Thread(
-                target=wait_for_the_dwell,
-                args=(dwell_response.linuxcnc_serial,),
+                target=read_the_wait_answer,
+                args=(wait_call,),
                 name="e2e-websocket-wait-complete",
                 daemon=True,
             )
             wait_thread.start()
-            time.sleep(1.0)
+
+            # The probe: a second wait on the dwell, sent after the long one
+            # on the same connection, with a short timeout. The bridge reads
+            # a connection's frames in order and hands a WaitComplete on to
+            # the server as it reads it, so by the time the probe is answered
+            # the long wait has been forwarded, and RCS_EXEC after the probe's
+            # whole timeout says the dwell was still running on the server
+            # then: the long wait cannot have finished by itself.
+            probe_started = time.monotonic()
+            probe_response = websocket_stub.WaitComplete(
+                linuxcnc_pb2.WaitCompleteRequest(
+                    linuxcnc_serial=dwell_serial, timeout=WAIT_PROBE_TIMEOUT_SECONDS
+                ),
+                timeout=WEBSOCKET_CALL_TIMEOUT,
+            )
+            probe_seconds = time.monotonic() - probe_started
+            assert probe_response.status == linuxcnc_pb2.RCS_EXEC, (
+                f"the probe wait on the dwell answered {probe_response.status} "
+                f"({probe_response.error_message!r}): the dwell is not running"
+            )
+            assert probe_seconds >= WAIT_PROBE_TIMEOUT_SECONDS * 0.9, (
+                f"the probe wait answered RCS_EXEC after {probe_seconds:.2f}s, before "
+                f"its {WAIT_PROBE_TIMEOUT_SECONDS}s timeout"
+            )
             assert wait_thread.is_alive(), (
                 f"WaitComplete on the dwell ended early: {wait_outcome}"
             )
@@ -3151,12 +3463,27 @@ class TestE2EWebSocketBridge:
                 timeout=5.0,
                 description="E-stop in the StreamStatus updates",
             )
+
+            # E-stop ends the dwell, so the long wait answers soon after it:
+            # with a status of the command (RCS_DONE or RCS_ERROR, which one
+            # is not asserted), not its 60 s timeout (RCS_EXEC), and long
+            # before the 20 s dwell would have ended.
+            wait_thread.join(timeout=10.0)
+            assert not wait_thread.is_alive(), "WaitComplete did not end after the E-stop"
+            assert "error" not in wait_outcome, wait_outcome
+            assert len(wait_outcome["responses"]) == 1, wait_outcome
+            wait_status = wait_outcome["responses"][0].status
+            assert wait_status in (linuxcnc_pb2.RCS_DONE, linuxcnc_pb2.RCS_ERROR), wait_outcome
+            assert wait_outcome["answered_at"] > estop_started
+            assert wait_outcome["answered_at"] - wait_started < 15.0, (
+                f"WaitComplete answered {wait_outcome['answered_at'] - wait_started:.1f}s "
+                f"after it was started"
+            )
         finally:
             status_stream.cancel()
             stream_reader_thread.join(timeout=10.0)
             if wait_thread is not None:
-                # E-stop ends the dwell, so the wait ends soon after. How it
-                # ends (RCS_DONE or RCS_ERROR) is not asserted.
+                wait_call.cancel()
                 wait_thread.join(timeout=10.0)
             # Recovery goes over gRPC, so it does not depend on the bridge.
             # E-stop again in case the test failed before its own: that ends

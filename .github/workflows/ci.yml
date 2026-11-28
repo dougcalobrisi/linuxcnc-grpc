@@ -369,7 +369,10 @@ jobs:
             exit 1
           fi
           uv run python examples/python/hal_query.py --port 50051 status
-          uv run python examples/python/websocket_status.py --url ws://127.0.0.1:50052 --updates 3 --interval 100
+          # Exits 0 only once all 3 updates arrived; a stream that ends early or
+          # runs past its own deadline (3 x 100 ms + 5 s) exits 1. The outer
+          # timeout only bounds a hang elsewhere (connecting, closing).
+          timeout 60 uv run python examples/python/websocket_status.py --url ws://127.0.0.1:50052 --updates 3 --interval 100
 
   # Integration tests - Go examples against mock server
   examples-go:
@@ -505,7 +508,10 @@ jobs:
             exit 1
           fi
           npx tsx hal_query.ts --port 50051 status
-          npx tsx websocket_status.ts --url ws://127.0.0.1:50052 --updates 3 --interval 100
+          # Exits 0 only once all 3 updates arrived; a stream that ends early or
+          # runs past its own deadline (3 x 100 ms + 5 s) exits 1. The outer
+          # timeout only bounds a hang elsewhere (connecting, closing).
+          timeout 60 npx tsx websocket_status.ts --url ws://127.0.0.1:50052 --updates 3 --interval 100
 
   # Integration tests - Rust examples against mock server
   examples-rust:

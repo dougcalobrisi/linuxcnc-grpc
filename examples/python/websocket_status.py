@@ -45,14 +45,29 @@ CONNECT_TIMEOUT = 10.0  # seconds
 MIN_INTERVAL_MS = 1
 MAX_INTERVAL_MS = 60000
 
+# Time the stream gets beyond one interval per update: the first update comes
+# at once, so this is room for a slow start.
+STREAM_DEADLINE_MARGIN = 5.0  # seconds
+
 
 def format_position(position) -> str:
     """Format a position for display."""
     return f"X:{position.x:8.3f} Y:{position.y:8.3f} Z:{position.z:8.3f}"
 
 
+def stream_deadline_seconds(update_count: int, interval_ms: int) -> float:
+    """How long the stream may take to deliver update_count updates."""
+    return update_count * interval_ms / 1000.0 + STREAM_DEADLINE_MARGIN
+
+
 def websocket_status(url: str, update_count: int, interval_ms: int) -> int:
-    """Print the status once, then the given number of streamed updates. Returns the exit code."""
+    """
+    Print the status once, then the given number of streamed updates.
+
+    Returns the exit code: 0 once all the updates arrived (or on Ctrl+C), 1 if
+    anything failed, including a stream that ended, or ran past its deadline,
+    before it delivered them all.
+    """
     try:
         # Opening the connection fails with an OSError (refused, timed out) or
         # a websockets exception (a bad URL, a refused handshake such as HTTP
@@ -74,15 +89,24 @@ def websocket_status(url: str, update_count: int, interval_ms: int) -> int:
             print(f"  State: {linuxcnc_pb2.TaskState.Name(status.task.task_state)}")
             print(f"  Position: {format_position(status.position.actual_position)}")
 
-            # A stream: take a few updates. Leaving the `with` block cancels it.
+            # A stream: take a few updates, with a deadline so that a stream
+            # that sends nothing cannot keep the example waiting. Leaving the
+            # `with` block cancels it.
             print(f"\nStreaming {update_count} updates (interval: {interval_ms}ms)")
             request = linuxcnc_pb2.StreamStatusRequest(interval_ms=interval_ms)
-            with stub.StreamStatus(request) as updates:
-                for number, update in enumerate(updates, start=1):
+            received = 0
+            stream_timeout = stream_deadline_seconds(update_count, interval_ms)
+            with stub.StreamStatus(request, timeout=stream_timeout) as updates:
+                for update in updates:
+                    received += 1
                     position = format_position(update.position.actual_position)
-                    print(f"  [{number}] {position} V:{update.trajectory.current_vel:7.2f}")
-                    if number == update_count:
+                    print(f"  [{received}] {position} V:{update.trajectory.current_vel:7.2f}")
+                    if received == update_count:
                         break
+            if received < update_count:
+                print(f"The stream ended after {received} of {update_count} updates",
+                      file=sys.stderr)
+                return 1
         except WebSocketRpcError as error:
             print(f"RPC error: {error.code.name}: {error.details}", file=sys.stderr)
             return 1
@@ -110,7 +134,13 @@ def main():
               file=sys.stderr)
         sys.exit(1)
 
-    sys.exit(websocket_status(args.url, args.updates, args.interval))
+    try:
+        exit_code = websocket_status(args.url, args.updates, args.interval)
+    except KeyboardInterrupt:
+        # Ctrl+C while connecting or closing the connection: stopping is
+        # what was asked for, as during the calls.
+        exit_code = 0
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

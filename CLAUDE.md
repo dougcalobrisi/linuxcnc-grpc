@@ -172,7 +172,13 @@ Measured on the 2.9 simulator: a continuous jog at velocity 1 moved 0.53 units i
 units per minute). The examples use 1.
 
 Python and Node also have `websocket_status`: one GetStatus and a few StreamStatus updates
-through the WebSocket bridge, read-only. It takes `--url`, which is required because the bridge has no
+through the WebSocket bridge, read-only. The stream has a deadline (`--updates` x
+`--interval` + 5 s), and the example exits 1 if the stream ends or times out before all the
+updates arrived, so CI's smoke run cannot pass on a missing stream. Node gives up each call
+(GetStatus too) locally 1 s after its deadline, since its client has no timer, and refuses
+`--updates` x `--interval` above what `setTimeout` can wait (2^31-1 ms less the margins).
+Ctrl+C exits 0 at any point, also while connecting or closing (Python catches
+`KeyboardInterrupt` in `main`). It takes `--url`, which is required because the bridge has no
 default port. The Node one uses `linuxcnc-grpc/browser` and needs Node 22 for the global `WebSocket`.
 `examples/node` depends on `file:../../packages/node`, and no released version of the package
 has the `./browser` export, so `packages/node` must be built (`npm run build`) before the
@@ -2800,7 +2806,21 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     equal to `--port` unless both are 0, and an origin `_websocket_origin_problem` says can
     match no browser: not lower-case `scheme://host[:port]`, white space, a path, trailing
     slash, query or fragment, user info, the scheme's default port, or no host (so `null`
-    and `*` are refused). Messages name the flag. A missing `websockets`
+    and `*` are refused), and any origin not written the way a browser serializes it
+    (the URL standard's host parser, `_canonical_origin_host`): an empty port (trailing
+    colon), a port with leading zeros, a non-ASCII host (special schemes: the punycode form
+    is suggested, from Python's IDNA 2003 codec, except for the four characters where that
+    differs from the UTS #46 processing browsers use, `_IDNA_DEVIATION_CHARACTERS`), a
+    percent-encoded host, an IPv6 address not in the URL standard's compressed form
+    (`_url_standard_ipv6_text`; not Python's `compressed`, which keeps an embedded IPv4
+    dotted), and, for special schemes only, a host that "ends in a number" but is not four
+    decimal numbers (`127.1`, `0x7f.0.0.1`, leading-zero octal parts) or is no valid IPv4
+    at all, and a host with a character the URL standard forbids in a host
+    (`_FORBIDDEN_HOST_CHARACTERS`; for special schemes `_FORBIDDEN_DOMAIN_CHARACTERS`, and a
+    backslash, which they read as `/`). Default ports are refused for http, https, ws, wss
+    and ftp. Where there is one right form the message says `write <origin>`. The cases
+    were checked against Node's `new URL(...).origin`; matching at the handshake stays an
+    exact string compare. Messages name the flag. A missing `websockets`
     (`_load_websocket_bridge_class`, `RuntimeError` naming the extra, also before anything
     starts) and a port that cannot be bound exit 1.
   - `create_server` sets `server.bound_port` (the result of `add_insecure_port`), and
@@ -2989,6 +3009,41 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   step with the port in the workflow's `env`. Its `websocket_client` fixture depends on the
   gRPC stub, so without a server the tests skip like the rest, and with the server up but no
   bridge they fail rather than skip.
+  - **Same LinuxCNC, checked before anything changes**: the session-scoped autouse
+    fixture `e2e_addresses_are_paired` fails the whole run (every test, before any
+    machine change) when a selected test uses `websocket_client` and only one of
+    `E2E_GRPC_TARGET` / `E2E_WEBSOCKET_URL` is set. Then for each WebSocket test the
+    `websocket_client` fixture runs `prove_the_connection_reaches_this_linuxcnc` on the
+    connection the test will use (`machine_on` requests `websocket_client` first):
+    StreamErrors over that WebSocket connection, an operator message with random text
+    over gRPC, and the text must arrive within 10 s. One error channel per LinuxCNC, so
+    this ties the connection to the LinuxCNC itself; a file round trip (tried first) only
+    proved a shared NC files directory. Needs the error channel on (`on-demand`, what
+    `e2e.yml` uses, or `always`); it relies on LinuxCNC taking an operator message in
+    E-stop (not measured). After cancelling the stream it sleeps
+    `LONG_RUNNING_SLOT_LINGER_SECONDS` + 0.2 s, because the cancelled stream holds a
+    bridge long-running place that long and the fast mock run of the class otherwise hit
+    the cap of 6 in the E-stop test. `e2e.yml` sets both variables.
+  - **The E-stop test's overlap**: the long WaitComplete is started with
+    `websocket_client.call_stream` (it returns once the start frame is with the
+    connection; the bridge's method table still treats the call as unary, so the answer
+    is its one message), then a 0.5 s targeted probe wait on the same dwell, on the same
+    connection, must answer `RCS_EXEC` after its whole timeout, and after the E-stop the
+    long wait must answer `RCS_DONE`/`RCS_ERROR` after the E-stop was sent. The server's
+    handler for the long wait starting is inferred from ordering, not observed; the
+    docstring says so.
+- **Freezing LinuxCNC's task (`TestE2EUnresponsiveTask`)** signals only the process in
+  `E2E_LINUXCNC_TASK_PID` with the start time in `E2E_LINUXCNC_TASK_START_TIME` (field 22
+  of `/proc/<pid>/stat`), which `e2e.yml` sets from `pgrep -x milltask` after LinuxCNC is
+  ready, and only when `E2E_GRPC_TARGET` is exactly one literal loopback endpoint
+  (`grpc_target_is_loopback`: `localhost`, `127.x.x.x`, `[::1]` with a port, optionally
+  `dns:///`, `ipv4:`, `ipv6:`; no lookup, no address lists). `SignalTarget` only signals
+  through a pidfd: without one (`PidfdUnavailable`) the test skips rather than use
+  `os.kill`, which could reach a process that reused the pid. After the pidfd is open the
+  start time, the name, being the only `milltask` and the server's INI are checked.
+  Otherwise it skips, and that skip is not in `TOLERATED_SKIP_REASONS`, so CI fails if the
+  variables are lost. Do not go back to finding the process by name and INI path alone:
+  those are the same on another machine, and a loopback target can be a tunnel.
 
 **Tests and servicer threads**: every `LinuxCNCServiceServicer` whose error-channel mode is
 not `off` starts the `linuxcnc-error-reader` thread in its constructor. The

@@ -477,6 +477,98 @@ def test_websocket_origins_a_browser_can_send_are_accepted(server_module, origin
     server_module.validate_websocket_options(50051, 8080, None, [origin])
 
 
+# Origins written in a form a browser never sends, with what the browser
+# sends instead (as new URL(origin).origin serializes it; checked against
+# Node 26's URL parser, which follows the URL standard as browsers do).
+# None: there is no single form to suggest.
+NON_CANONICAL_ORIGINS = [
+    ("http://localhost:", "http://localhost"),
+    ("http://[::1]:", "http://[::1]"),
+    ("capacitor://localhost:", "capacitor://localhost"),
+    ("http://localhost:03000", "http://localhost:3000"),
+    ("http://panel.example:00", "http://panel.example:0"),
+    ("http://bücher.example", "http://xn--bcher-kva.example"),
+    ("http://bücher.example:3000", "http://xn--bcher-kva.example:3000"),
+    ("http://straße.de", None),
+    ("http://[0:0:0:0:0:0:0:1]:3000", "http://[::1]:3000"),
+    ("http://[2001:db8:0:0:1:0:0:1]", "http://[2001:db8::1:0:0:1]"),
+    ("http://[2001:0db8::1]", "http://[2001:db8::1]"),
+    ("http://[::ffff:1.2.3.4]", "http://[::ffff:102:304]"),
+    ("http://127.1", "http://127.0.0.1"),
+    ("http://0x7f.0.0.1", "http://127.0.0.1"),
+    ("http://192.168.001.020:3000", "http://192.168.1.16:3000"),
+    ("http://1.2.3.4.", "http://1.2.3.4"),
+    ("http://a%41.example", None),
+]
+
+
+@pytest.mark.parametrize("origin, origin_a_browser_sends", NON_CANONICAL_ORIGINS)
+def test_websocket_origins_not_written_as_browsers_write_them_are_refused(
+    server_module, origin, origin_a_browser_sends
+):
+    with pytest.raises(ValueError, match="--websocket-origin") as error:
+        server_module.validate_websocket_options(50051, 8080, None, [origin])
+
+    if origin_a_browser_sends is not None:
+        assert f"write {origin_a_browser_sends})" in str(error.value)
+        # The suggestion itself passes.
+        server_module.validate_websocket_options(50051, 8080, None, [origin_a_browser_sends])
+
+
+@pytest.mark.parametrize(
+    "origin",
+    ["http://08.1.1.1", "http://256.1.1.1", "http://1.2.3.4.5", "http://example.123",
+     "http://[1:2:3]", "http://[fe80::1%25eth0]",
+     # Characters no host can have (the URL standard's forbidden host and
+     # domain code points), and a backslash, which http reads as "/".
+     "http://a<.example", "http://a^b.example", "http://a|b", "capacitor://a<b",
+     "http://foo\\bar"],
+)
+def test_websocket_origins_no_url_can_have_are_refused(server_module, origin):
+    with pytest.raises(ValueError, match="can match no browser"):
+        server_module.validate_websocket_options(50051, 8080, None, [origin])
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://[2001:db8:0:1:1:1:1:1]",
+        "http://[::]",
+        "http://xn--bcher-kva.example",
+        "http://example.com.",
+        "http://1e2.example",
+        "http://localhost:0",
+        "capacitor://0x7f",
+    ],
+)
+def test_websocket_origins_in_canonical_form_are_accepted(server_module, origin):
+    server_module.validate_websocket_options(50051, 8080, None, [origin])
+
+
+@pytest.mark.parametrize(
+    "origin, default_port",
+    [
+        ("http://example.org:80", 80),
+        ("https://example.org:443", 443),
+        ("ws://example.org:80", 80),
+        ("wss://example.org:443", 443),
+        ("ftp://example.org:21", 21),
+    ],
+)
+def test_websocket_origins_with_their_schemes_default_port_are_refused(
+    server_module, origin, default_port
+):
+    with pytest.raises(ValueError, match=f"default port {default_port}"):
+        server_module.validate_websocket_options(50051, 8080, None, [origin])
+
+
+@pytest.mark.parametrize("origin", ["ws://example.org:8080", "wss://example.org", "http://a_b.example"])
+def test_websocket_origins_with_other_ports_and_allowed_characters_are_accepted(
+    server_module, origin
+):
+    server_module.validate_websocket_options(50051, 8080, None, [origin])
+
+
 def test_websocket_port_0_and_both_ports_0_are_accepted(server_module):
     server_module.validate_websocket_options(50051, 0, None, None)
     server_module.validate_websocket_options(0, 0, None, None)
