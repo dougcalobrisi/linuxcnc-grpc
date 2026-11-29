@@ -37,9 +37,10 @@ documentation says why.
   (`linuxcnc.command().serial`). A LinuxCNC whose Python module has no such
   serial is refused when the server connects: `LinuxCNC 2.9 or newer is
   required: this LinuxCNC's Python module has no command.serial`. With
-  `--require-linuxcnc` the server exits at start; otherwise it logs the error,
-  stays `NOT_SERVING` and `serve()` exits with status 1, as for the other
-  conditions that need a restart.
+  `--require-linuxcnc` the server exits at start; otherwise it logs the error
+  and stays `NOT_SERVING`, and `serve()` stops the server and raises
+  `UnrecoverableConnectionError` (`linuxcnc-grpc` exits with status 1), as for
+  the other conditions that need a restart.
 
 ## Installation
 
@@ -69,10 +70,10 @@ python -m linuxcnc_grpc.server --host 0.0.0.0 --port 50051
 |--------|---------|-------------|
 | `--host` | `0.0.0.0` | Address to bind to. Use `127.0.0.1` for local-only access |
 | `--port` | `50051` | Port number to listen on |
-| `--nc-files` | `/home/linuxcnc/linuxcnc/nc_files` | Directory for G-code file operations |
+| `--nc-files` | `$LINUXCNC_NC_FILES`, else `/home/linuxcnc/linuxcnc/nc_files` | Directory for G-code file operations |
 | `--error-channel` | `auto` | When to read LinuxCNC's error channel: `auto`, `on-demand`, `always` or `off`. `auto` reads as `on-demand` when the INI file's `[DISPLAY]DISPLAY` is a GUI that reads LinuxCNC's errors itself, and as `always` otherwise (also until the INI file has been read, when the server connected while the machine was in cycle). See [Error messages and the GUI](#error-messages-and-the-gui) |
 | `--require-linuxcnc` | off | Exit with an error if LinuxCNC is not running at startup, as versions up to 1.0 did. See [Starting before LinuxCNC](#starting-before-linuxcnc) |
-| `--status-read-timeout SECONDS\|off` | 0.1 | How long a read of LinuxCNC's status or error buffer waits for the buffer's lock. `off` uses LinuxCNC's own NML file unchanged, as 1.0 did. See [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status) |
+| `--status-read-timeout SECONDS\|off` | 0.1 | How long a read of LinuxCNC's status or error buffer waits for the buffer's lock: 0.01 to 3600 seconds, or `off`, which uses LinuxCNC's own NML file unchanged, as 1.0 did. See [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status) |
 | `--in-process-commands` | off | Send commands to LinuxCNC from the server's own process, as versions up to 1.0 did, instead of from its command helper process. See [A LinuxCNC task that does not respond](#a-linuxcnc-task-that-does-not-respond) |
 | `--debug` | off | Enable debug logging |
 
@@ -261,9 +262,16 @@ does.
 
 ### When the server finds its LinuxCNC gone
 
-The server never reconnects to a LinuxCNC that was restarted: LinuxCNC's
+The server does not reconnect to a LinuxCNC that was restarted: LinuxCNC's
 Python module, once connected in a process, cannot be trusted with a new
-LinuxCNC there. A server that lives on across a LinuxCNC shutdown or restart
+LinuxCNC there, so the server stops instead and a supervisor starts a fresh
+process. It reconnects in one case only: when a status read in `GetStatus` or
+`StreamStatus` raises LinuxCNC's own error (`linuxcnc.error`) other than the
+status read timeout, which is rare (a read that times out replaces the status
+object instead, see
+[A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status)).
+That reconnect gives up once the server has found its LinuxCNC gone; if none
+of the checks below has fired, it can reach a LinuxCNC that started again. A server that lives on across a LinuxCNC shutdown or restart
 (because a supervisor started it too soon, see
 [Method 3: systemd Service](#method-3-systemd-service), or because a program
 that embeds it does not end on `SIGTERM`) used to give wrong answers. It now
@@ -803,9 +811,10 @@ The hold ends only on evidence: a good status read whose `echo_serial_number`
 has reached the newest stop the server wrote (compared as a signed 32-bit
 difference). It never ends because time has passed. A reconnect to the same
 LinuxCNC (the server replaces a status channel that failed) keeps it: the
-stops may still be in its queue. Only a reconnect to a LinuxCNC that started
-again, whose echo serial is behind the one seen before the new connection's
-first read, ends it. The echo serial is all the server has to tell the two
+stops may still be in its queue. Only a reconnect whose first read shows an
+echo serial behind the one seen before ends it: that is a LinuxCNC that
+started again, which the server normally finds gone and stops for instead
+(see [When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone)). The echo serial is all the server has to tell the two
 apart, and it cannot prove that the LinuxCNC is the same: one that started
 again and whose echo serial is already past the old value is taken for the
 same one, and the hold then lasts until a stop is taken. After any reconnect
@@ -824,10 +833,8 @@ Measured: the hold was kept across the reconnect 6 of 6, a feed override was ref
 is the number of stops the server wrote that no good status read has shown
 taken, plus each stop lost with the command helper process, counted one
 each. It is computed from the hold on every call and read without any lock
-a blocked send or a status read can hold. Measured with two clients each
-sending a stop every 20 ms for 3 s to a frozen task:
+a blocked send or a status read can hold.
 Measured with two clients each sending a stop every 20 ms for 3 s to a frozen task (three runs, 258 to 268 stops): every stop was written once the task ran, each answered with `acknowledged` true, and the echo reached the last one 6.8 to 7.2 s after the task was continued. `stops_not_taken` stayed 0 throughout: it counts only stops whose call has returned with the echo behind them, and stops waiting for their turn are not counted (they go ahead of every command by priority instead).
-A server that does not send stops first reports 0.
 
 **`SendCommand` has threads of its own.** Every RPC in progress holds a
 worker thread, and one that finds none free waits before it starts, where the
@@ -930,7 +937,7 @@ On a healthy simulator: the medians of 100 commands, the previous release and th
 - **A stop is not faster than a status read that waits.** While the server
   reads the status of a task that stopped holding the status buffer, the whole
   server process waits for up to the status read timeout (0.1 s by default;
-  `--status-read-timeout` up to 60 s). A stop that arrives then is handed over
+  `--status-read-timeout` up to 3600 s). A stop that arrives then is handed over
   when the read ends.
 - **A stop is not faster than the INI file read either.** LinuxCNC's INI
   reader keeps the whole server process waiting while it reads, so on a
@@ -966,9 +973,11 @@ On a healthy simulator: the medians of 100 commands, the previous release and th
 - **`--in-process-commands`** applies stops first as well (the order does not
   depend on the helper), but a send waiting for the task stalls the whole
   server process.
-- **A reconnect** to the same LinuxCNC keeps the hold of stops already
-  written; one to a LinuxCNC that started again ends it (their serials mean
-  nothing there). The server tells the two apart by the echo serial alone,
+- **A reconnect** (rare, see
+  [When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone))
+  to the same LinuxCNC keeps the hold of stops already written; one that
+  reaches a LinuxCNC that started again ends it (their serials mean nothing
+  there). The server tells the two apart by the echo serial alone,
   which cannot prove identity (see above).
 - **A flood of `SendCommand` calls can delay a stop.** gRPC hands a call to
   the `SendCommand` pool before the request is read, so the server cannot
@@ -1200,8 +1209,8 @@ behind a stop and refused, too many commands were waiting, no command helper
 could be started, or LinuxCNC took none of its messages. Sending it again
 cannot run it twice. False means the server cannot rule out that something
 was written: a LinuxCNC call that failed during a send, a command of several
-messages that failed part-way, a helper lost with the command, or bindings
-without a serial. A 1.0 server never sets it.
+messages that failed part-way, a helper lost with the command, or a reply
+from the helper without a usable serial. A 1.0 server never sets it.
 
 ### The response serial is the server's, not LinuxCNC's
 
@@ -1274,8 +1283,9 @@ latest one:
   Copy the field only when the response has it set (`HasField` in Python),
   because an unset field reads as 0.
 - If the server reconnects to LinuxCNC during the wait, the result is
-  `RCS_ERROR` with a message saying the outcome is unknown: LinuxCNC may have
-  restarted and begun counting serials again. A reconnect in the instant
+  `RCS_ERROR` with a message saying the outcome is unknown: the new
+  connection may be to a LinuxCNC that started again and counts serials from
+  the start. A reconnect in the instant
   between the wait's last look at the status and its answer is not noticed,
   and the answer can then still be `RCS_DONE`.
 
@@ -1315,7 +1325,8 @@ The rest of this section describes the wait without `linuxcnc_serial`.
   (`The latest command sent through this server was lost with the command
   helper process; its outcome is not known`), never `RCS_DONE` about the
   command before it. A wait made afterwards answers the same, until the next
-  command has been sent and recorded, or the server reconnects. The same
+  command has been sent and recorded (a reconnect to the same LinuxCNC does
+  not end it; one that reaches a LinuxCNC that started again does). The same
   holds for a stop lost that way, and for a command whose helper replied
   without a usable serial (not a signed 32-bit number). The `SendCommand` of
   a lost command itself says it may have been sent (`not_sent` false).
@@ -1338,19 +1349,20 @@ The rest of this section describes the wait without `linuxcnc_serial`.
 - If the server reconnects to LinuxCNC while a wait is in progress, the wait
   switches to the most recent command sent since the reconnect, or returns
   `RCS_DONE` if there is none. Check the status rather than rely on
-  `WaitComplete` across a LinuxCNC restart.
+  `WaitComplete` across a reconnect.
 - The server polls status about every 50 ms while it waits. A wait in
   progress does not hold the server's internal lock, so an estop sent from
   another client or thread is not queued behind it. (Up to 1.0.0 it was:
   every other RPC waited until the `WaitComplete` returned.)
-- Each waiting `WaitComplete` still occupies one of the server's worker
-  threads (32 by default) until it returns, and the server does not limit how
-  many there are. Don't park many long waits at once, or new RPCs, stops
-  included, will have to queue for a free thread.
-- A stop answered before LinuxCNC's task took it (see
-  [Stops go first](#stops-go-first)) counts as the latest command: an
-  untargeted wait made after that answer waits until the stop has been
-  written and its send has returned, then judges the stop.
+- Each waiting `WaitComplete` occupies one of the server's general worker
+  threads (32 by default) until it returns. Streams and `WaitComplete` calls
+  together may hold 26 of them with the default 32 workers; one more is
+  refused with `RESOURCE_EXHAUSTED` before it starts (see
+  [Thread Pool](#thread-pool)). `SendCommand`, stops included, runs in a pool
+  of its own and does not wait for these threads.
+- A stop counts as the latest command like any other. Its `SendCommand`
+  answers only once its LinuxCNC call has returned, so an untargeted wait
+  made after that answer judges the stop.
 
 ### Error messages and the GUI
 
@@ -1416,7 +1428,8 @@ The `--error-channel` option chooses when the server reads:
 
 How `auto` decides:
 
-- When the server connects to LinuxCNC, and again on every reconnect, it
+- When the server connects to LinuxCNC, and again on a reconnect (rare, see
+  [Reconnection](#reconnection)), it
   reads `[DISPLAY]DISPLAY` from the INI file LinuxCNC's status names, unless
   the machine is in cycle then (see below). It takes the first word of the value (the program LinuxCNC's launcher starts;
   the rest are its arguments), without its directory, in lower case.
@@ -1613,13 +1626,17 @@ The server automatically handles LinuxCNC connection issues:
 
 - Starts without LinuxCNC and connects when it comes up
 - Stops with LinuxCNC on a normal shutdown (run it under a supervisor to come back)
-- Does not detect a crashed LinuxCNC (see "What happens when LinuxCNC stops")
+- Does not detect a crashed LinuxCNC, unless its task died holding the status
+  buffer (see [What happens when LinuxCNC stops](#what-happens-when-linuxcnc-stops)
+  and [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status))
 - Stops, with exit status 1, if it finds that the LinuxCNC it is attached to
   has shut down or been restarted (see
   [When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone))
 - Returns `UNAVAILABLE` to clients and `NOT_SERVING` from the health service
   while disconnected
-- Reconnects if a status poll raises LinuxCNC's own error (rare: see below)
+- Reconnects in one case only: a status read in `GetStatus` or `StreamStatus`
+  that raises LinuxCNC's own error (`linuxcnc.error`), which is rare (see
+  [When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone))
 
 See [Starting before LinuxCNC](#starting-before-linuxcnc) for the details and
 for what a LinuxCNC shutdown does to the server.
@@ -1656,8 +1673,8 @@ change is not sent again. Changes in quick succession can arrive as one
 message with the newest status.
 
 A `Watch` over the limit ends at once with `UNIMPLEMENTED` and a message
-saying that the watcher limit is reached (or, with one worker, that `Watch`
-is not available) and to use `Check`. A slot is free again as soon as a
+saying that the watcher limit is reached (or, with 3 workers or fewer, that
+`Watch` is not available) and to use `Check`. A slot is free again as soon as a
 watcher's call ends (cancel, disconnect, deadline), but a refused client is
 not told. What that means for gRPC's client-side health checking (a channel
 configured with a `healthCheckConfig`): a client whose `Watch` gets

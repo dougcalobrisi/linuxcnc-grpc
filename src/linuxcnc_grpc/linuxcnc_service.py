@@ -736,9 +736,11 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
     _linuxcnc_is_reachable). The thread then gives up and reports it through
     on_unrecoverable; the servicer stays disconnected.
 
-    Once connected, the servicer never reconnects to a LinuxCNC that was
-    restarted. If it finds that the LinuxCNC it is attached to is gone (see
-    _declare_linuxcnc_gone), it reports that through on_unrecoverable too,
+    Once connected, no background thread reconnects. The one reconnect is
+    _reconnect, which GetStatus and StreamStatus call when a status read
+    raises linuxcnc.error other than the read timeout (rare); it gives up
+    once LinuxCNC has been declared gone. If the servicer finds that the
+    LinuxCNC it is attached to is gone (see _declare_linuxcnc_gone), it reports that through on_unrecoverable too,
     and the RPCs that need LinuxCNC answer UNAVAILABLE until the process is
     replaced.
     """
@@ -1640,9 +1642,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         False without connecting in that case, or if the servicer is closing:
         replacing a connection another thread has just made would clear its
         dispatch tracking and make a WaitComplete in progress report a false
-        RCS_DONE. The check and the connect happen in one hold of the
-        command lock, which every connect takes, so no other connect can
-        come between them. Raises what _connect() raises.
+        RCS_DONE. Raises what _connect() raises.
 
         The snapshot is compared once before anything is built and again in
         the step that publishes (with the state lock and the turn held), so
