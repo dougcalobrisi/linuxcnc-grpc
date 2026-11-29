@@ -194,6 +194,27 @@ def block_next_call(helper_stand_in, method_name):
     helper_stand_in.set_behaviour(method_name, "block")
 
 
+def answer_the_command_ahead_before_the_stop(helper_stand_in, stop_method, command_ahead):
+    """
+    Release the blocked command ahead of a stop, and hold the stop's own call
+    until that command has answered; then let the stop's call go on.
+
+    The command ahead reads the status once more after it gives the turn
+    back, waiting for the state lock. The stop behind it only tries for that
+    lock after its call, and leaves acknowledged unset if the lock is taken
+    (by design). Without this the two reads can meet, and a test asserting
+    the stop's acknowledged true fails now and then. Returns the response of
+    the command ahead.
+    """
+    block_next_call(helper_stand_in, stop_method)
+    helper_stand_in.release()
+    command_ahead_response = command_ahead.result(timeout=THREAD_WAIT_TIMEOUT)
+    assert helper_stand_in.wait_until_entered() == stop_method
+    helper_stand_in.set_behaviour(stop_method, "")
+    helper_stand_in.release()
+    return command_ahead_response
+
+
 class TestStopsFirst:
     def test_a_stop_is_written_next_ahead_of_waiting_commands(
         self, stop_service, helper_stand_in, worker_threads, service_module
@@ -210,9 +231,11 @@ class TestStopsFirst:
 
         stop = worker_threads.submit(stop_service.SendCommand, estop_command(), active_context())
         refused = [send.result(timeout=THREAD_WAIT_TIMEOUT) for send in waiting]
-        helper_stand_in.release()
+        blocked_response = answer_the_command_ahead_before_the_stop(
+            helper_stand_in, "state", blocked
+        )
 
-        assert blocked.result(timeout=THREAD_WAIT_TIMEOUT).status == linuxcnc_pb2.RCS_DONE
+        assert blocked_response.status == linuxcnc_pb2.RCS_DONE
         stop_response = stop.result(timeout=THREAD_WAIT_TIMEOUT)
         assert stop_response.status == linuxcnc_pb2.RCS_DONE
         assert stop_response.acknowledged is True
@@ -271,10 +294,23 @@ class TestStopsFirst:
         other_axis = worker_threads.submit(stop_service.SendCommand, jog_stop(1), active_context())
         wait_until(stop_service, lambda s: s.stops_waiting == 3)
 
+        # One call at a time, each stop answered before the next call
+        # returns, so no stop's status read meets another read (see
+        # answer_the_command_ahead_before_the_stop). The two identical stops
+        # may go in either order.
+        block_next_call(helper_stand_in, "jog")
         helper_stand_in.release()
         blocked.result(timeout=THREAD_WAIT_TIMEOUT)
-        first, second = [send.result(timeout=THREAD_WAIT_TIMEOUT) for send in stops]
-        other_axis.result(timeout=THREAD_WAIT_TIMEOUT)
+        unanswered = {*stops, other_axis}
+        for _ in range(3):
+            assert helper_stand_in.wait_until_entered() == "jog"
+            helper_stand_in.release()
+            answered, unanswered = futures.wait(
+                unanswered, timeout=THREAD_WAIT_TIMEOUT, return_when=futures.FIRST_COMPLETED
+            )
+            assert len(answered) == 1
+        assert not unanswered
+        first, second = [send.result() for send in stops]
 
         assert names_of_calls(helper_stand_in) == ["mode", "jog", "jog", "jog"]
         assert (first.serial, second.serial) == (41, 42)
@@ -426,8 +462,7 @@ class TestWhatAStopOvertakes:
         stop = worker_threads.submit(stop_service.SendCommand, jog_stop(), active_context())
 
         start_response = start.result(timeout=THREAD_WAIT_TIMEOUT)
-        helper_stand_in.release()
-        busy.result(timeout=THREAD_WAIT_TIMEOUT)
+        answer_the_command_ahead_before_the_stop(helper_stand_in, "jog", busy)
         stop_response = stop.result(timeout=THREAD_WAIT_TIMEOUT)
 
         assert start_response.error_message == STOP_OVERTOOK_COMMAND_MESSAGE
@@ -473,8 +508,9 @@ class TestWhatAStopOvertakes:
         stop = worker_threads.submit(stop_service.SendCommand, estop_command(), active_context())
         wait_until(stop_service, lambda s: s.stops_waiting == 1)
 
-        helper_stand_in.release()
-        open_response = program_open.result(timeout=THREAD_WAIT_TIMEOUT)
+        open_response = answer_the_command_ahead_before_the_stop(
+            helper_stand_in, "state", program_open
+        )
         stop_response = stop.result(timeout=THREAD_WAIT_TIMEOUT)
 
         assert open_response.status == linuxcnc_pb2.RCS_DONE, open_response.error_message
@@ -907,6 +943,14 @@ class BlockingInProcessCommand(InProcessCommand):
 
         return blocking_method
 
+    def pass_the_block_to(self, method_name):
+        """Let the call waiting now go on; calls of method_name wait from now on."""
+        waiting_call_go = self.go
+        self.block_method = method_name
+        self.entered = threading.Event()
+        self.go = threading.Event()
+        waiting_call_go.set()
+
 
 class TestInProcess:
     def test_stops_go_first_and_overtaken_commands_are_refused(
@@ -924,9 +968,13 @@ class TestInProcess:
         wait_until(service, lambda s: s.commands_waiting == 1)
         stop = worker_threads.submit(service.SendCommand, estop_command(), active_context())
         refused = waiting.result(timeout=THREAD_WAIT_TIMEOUT)
-        command_object.go.set()
+        # The stop's call waits until the mode change has answered, its last
+        # status read included (see answer_the_command_ahead_before_the_stop).
+        command_object.pass_the_block_to("state")
 
         assert blocked.result(timeout=THREAD_WAIT_TIMEOUT).status == linuxcnc_pb2.RCS_DONE
+        assert command_object.entered.wait(THREAD_WAIT_TIMEOUT)
+        command_object.go.set()
         assert stop.result(timeout=THREAD_WAIT_TIMEOUT).acknowledged is True
         assert refused.error_message == STOP_OVERTOOK_COMMAND_MESSAGE
         assert [name for name, _ in command_object.calls] == ["mode", "state"]
