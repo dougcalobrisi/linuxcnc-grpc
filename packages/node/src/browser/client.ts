@@ -970,7 +970,7 @@ export class LinuxCNCWebSocketClient {
               reject(
                 new WebSocketRpcError(
                   GrpcStatusCode.INTERNAL,
-                  `Could not decode the response message: ${describeThrownValue(decodeError)}`
+                  `Could not decode a response message: ${describeThrownValue(decodeError)}`
                 )
               );
             }

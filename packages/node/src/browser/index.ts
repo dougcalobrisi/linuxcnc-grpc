@@ -9,7 +9,7 @@
  * ```typescript
  * import { LinuxCNCWebSocketClient } from 'linuxcnc-grpc/browser';
  *
- * const client = new LinuxCNCWebSocketClient('ws://localhost:50052');
+ * const client = new LinuxCNCWebSocketClient('ws://localhost:8080');
  * const status = await client.linuxcnc.getStatus();
  * ```
  */
