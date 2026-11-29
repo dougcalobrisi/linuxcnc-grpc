@@ -180,7 +180,9 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     end). Thread `websocket-bridge-dispatcher` (`_dispatch_waiting_calls`) is the only place
     a waiting call is handed on (`hand_on_waiting_call`, with the time its deadline leaves);
     it also ends calls whose deadline passes while they wait, from a heap
-    (`_waiting_call_deadlines`, pruned by `_drop_stale_deadlines_locked`), with
+    (`_waiting_call_deadlines`, pruned by `_drop_stale_deadlines_locked` on every pass, not
+    only before it sleeps: under steady load it never sleeps
+    (`test_deadlines_of_calls_handed_on_do_not_pile_up_while_a_place_is_always_free`)), with
     `DEADLINE_EXCEEDED` "The deadline passed while the call waited in the WebSocket bridge;
     it was not carried out". A `cancel` ends a waiting call `CANCELLED` ("Cancelled while
     the call waited in the WebSocket bridge") without forwarding. `_BridgedCall.is_waiting`,

@@ -2016,6 +2016,11 @@ class WebSocketBridge:
                             or self._dispatcher_thread is not dispatcher_thread
                         ):
                             return
+                        # On every pass, not only before sleeping: while a
+                        # place is always free the dispatcher never sleeps,
+                        # and the heap would keep every call it hands on.
+                        # May replace the heap, so it is read after.
+                        self._drop_stale_deadlines_locked()
                         now = time.monotonic()
                         call_deadlines = self._waiting_call_deadlines
                         while call_deadlines and call_deadlines[0][0] <= now:
@@ -2029,9 +2034,6 @@ class WebSocketBridge:
                             call_to_hand_on = self._next_waiting_call_locked()
                             self._short_call_count += 1
                             break
-                        # May replace the heap, so it is read again below.
-                        self._drop_stale_deadlines_locked()
-                        call_deadlines = self._waiting_call_deadlines
                         self._dispatcher_wake.wait(
                             min(call_deadlines[0][0] - now, threading.TIMEOUT_MAX)
                             if call_deadlines else None

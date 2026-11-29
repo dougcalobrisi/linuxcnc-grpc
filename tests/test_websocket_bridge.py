@@ -2001,6 +2001,61 @@ class TestShortCallsWait:
 
         assert linuxcnc_servicer.short_calls_received == ["status", "status"]
 
+    def test_deadlines_of_calls_handed_on_do_not_pile_up_while_a_place_is_always_free(self):
+        """
+        Under steady load the dispatcher never sleeps: each call it hands on
+        ends at once and another one is waiting already. The deadlines of
+        the calls it handed on must not stay in its heap.
+        """
+        bridge = WebSocketBridge("127.0.0.1:1", "127.0.0.1", 0, max_short_calls=1)
+        hand_on_count = 2000
+        heap_sizes_seen = []
+        calls_handed_on = []
+        all_handed_on = threading.Event()
+
+        class ConnectionStandIn:
+            def hand_on_waiting_call(self, call):
+                call.is_waiting = False
+                heap_sizes_seen.append(len(bridge._waiting_call_deadlines))
+                calls_handed_on.append(call)
+                if len(calls_handed_on) + 1 < hand_on_count:
+                    add_a_waiting_call()
+                # The call is over at once: its place is free again.
+                bridge.release_call_slot(False, False, grpc.StatusCode.OK)
+                if len(calls_handed_on) == hand_on_count:
+                    all_handed_on.set()
+                return True
+
+        connection_stand_in = ConnectionStandIn()
+        call_ids = itertools.count(1)
+
+        def add_a_waiting_call():
+            call = websocket_bridge._BridgedCall(
+                connection_stand_in, next(call_ids), GET_STATUS_METHOD, False
+            )
+            call.is_waiting = True
+            call.deadline = time.monotonic() + 3600.0
+            bridge.add_waiting_call(call)
+
+        add_a_waiting_call()
+        add_a_waiting_call()
+        dispatcher_thread = threading.Thread(
+            target=bridge._dispatch_waiting_calls, name="websocket-bridge-dispatcher", daemon=True
+        )
+        bridge._dispatcher_thread = dispatcher_thread
+        dispatcher_thread.start()
+        try:
+            assert all_handed_on.wait(STEP_TIMEOUT_SECONDS)
+        finally:
+            with bridge._lock:
+                bridge._dispatcher_stopped = True
+                bridge._dispatcher_wake.notify_all()
+            dispatcher_thread.join(STEP_TIMEOUT_SECONDS)
+        assert not dispatcher_thread.is_alive()
+        # Two calls wait at any time: the heap is pruned once it holds more
+        # than 2 * 2 + 64 entries. Without pruning it would hold them all.
+        assert max(heap_sizes_seen) <= 2 * 2 + 64 + 1
+
 
 class TestTimeoutOfZero:
     """`timeout_ms = 0` is a deadline that has passed, not "no deadline"."""
