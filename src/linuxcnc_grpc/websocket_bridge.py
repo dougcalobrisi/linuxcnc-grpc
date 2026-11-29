@@ -182,8 +182,23 @@ SEND_BUFFER_BYTES = 1024 * 1024
 UNWAITED_WRITE_BUFFER_BYTES = 1024 * 1024
 
 # After a connection has ended, how long the unary calls started on it may
-# still run on the gRPC server before the bridge cancels them.
+# still run on the gRPC server before the bridge cancels them. A SendCommand
+# that only stops something is never cancelled for this (see
+# `_BridgedCall.is_stop`).
 PEER_END_UNARY_GRACE_SECONDS = 5.0
+
+# How long close() waits, counted from when it began, for the gRPC server to
+# answer the stops the bridge has handed on, before it closes the channel
+# (which cancels every call still in flight). The server answers a stop when
+# its LinuxCNC call has returned: with a task that does not answer, about 5 s
+# for the message being written ahead of it and 5 s for its own (measured on
+# the server: about 8.5 s behind one blocked command), so 10 s and a margin.
+# Not covered: a stop behind a program open LinuxCNC is not answering (two
+# messages, about 10 s) or behind several other stops. A stop still not
+# answered then is cancelled with the channel: the server sends it all the
+# same if its handler has started, and never sees it if it was still queued
+# for a thread of the command pool.
+STOP_ANSWER_WAIT_SECONDS = 12.0
 
 # Pause after a failed accept(), so a failure that persists (no file
 # descriptors left) does not turn the accepting thread into a busy loop.
@@ -821,6 +836,13 @@ class _BridgedCall:
         self.is_stream = is_stream
         self.is_command = method_name == SEND_COMMAND_METHOD
         self.is_long_running = is_stream or method_name == WAIT_COMPLETE_METHOD
+        # A SendCommand whose request only stops something
+        # (`only_stops_things`). The bridge never cancels it because its
+        # connection ended: cancelled while it waits for a thread of the
+        # server's command pool, gRPC drops it before its handler runs, and
+        # the stop the client sent is lost. Only the client's own `cancel`
+        # frame, its deadline and the closing of the channel end it early.
+        self.is_stop = False
         # None until the call is handed to gRPC.
         self.grpc_call = None
         # True while the call waits in the bridge for a place. Read and
@@ -1038,6 +1060,13 @@ class _BridgeConnection:
                 self._stop_sending_when_empty = True
                 self._state.notify_all()
             for call in calls_in_flight:
+                if call.is_stop:
+                    # Left to run to its answer or its own deadline. Nothing
+                    # of the connection waits for it: its answer finds the
+                    # sending thread gone and is dropped, and the bridge
+                    # knows it as a stop in flight until then (close() waits
+                    # for those).
+                    continue
                 # A call still waiting for a place is dropped: it was not
                 # handed on within the time the connection's calls get.
                 if not self._end_waiting_call(
@@ -1051,7 +1080,8 @@ class _BridgeConnection:
     def end(self) -> bool:
         """
         The connection has ended: start no further call on it and cancel its
-        streams. Unary calls are left running (see `_let_unary_calls_finish`).
+        streams. Unary calls are left running (see `_let_unary_calls_finish`),
+        and a stop is never cancelled for the end of its connection.
 
         Does not touch the socket. Returns False if this was done before.
         """
@@ -1108,7 +1138,7 @@ class _BridgeConnection:
         After the connection has ended: give its unary calls a bounded time,
         counted from when it ended, to finish on the gRPC server; those that
         wait for a place are still handed on during it. The caller cancels
-        what is left and drops what is still waiting.
+        what is left, except stops, and drops what is still waiting.
         """
         grace_deadline = self._ended_at + self._bridge.peer_end_unary_grace_seconds
         with self._state:
@@ -1202,6 +1232,13 @@ class _BridgeConnection:
         is_stream = self._bridge.is_server_stream_by_method.get(method_name)
         is_command = method_name == SEND_COMMAND_METHOD
         is_long_running = bool(is_stream) or method_name == WAIT_COMPLETE_METHOD
+        # Decoded once, here: a request too large to be forwarded is refused
+        # below whatever it says.
+        is_stop = (
+            is_command
+            and len(call_start.request) <= self._bridge.max_request_bytes(method_name)
+            and _request_only_stops_things(call_start.request)
+        )
         call = None
         # Decided under the lock and not read from the call afterwards: the
         # dispatcher may hand a waiting call on the moment the lock is free.
@@ -1238,7 +1275,7 @@ class _BridgeConnection:
             elif (
                 is_command
                 and self._command_count >= MAX_COMMANDS_PER_CONNECTION
-                and not _request_only_stops_things(call_start.request)
+                and not is_stop
             ):
                 refusal = (
                     grpc.StatusCode.RESOURCE_EXHAUSTED,
@@ -1254,6 +1291,7 @@ class _BridgeConnection:
             else:
                 call = _BridgedCall(self, call_id, method_name, is_stream)
                 call.deadline = deadline
+                call.is_stop = is_stop
                 if self._bridge.take_call_slot(is_command, is_long_running):
                     # Inside the lock: a call that exists is in
                     # `_calls_by_id`, so whoever ends the connection finds
@@ -1364,6 +1402,9 @@ class _BridgeConnection:
             self._command_count += 1
         if call.is_stream:
             self._stream_count += 1
+        if call.is_stop:
+            # The connection's lock before the bridge's, as for the counts.
+            self._bridge.watch_stop_in_flight(call.grpc_call)
         return None
 
     def _reason_not_to_wait_locked(self, request_byte_count: int):
@@ -1780,7 +1821,9 @@ class WebSocketBridge:
             `WRITE_STALL_TIMEOUT_SECONDS`.
         peer_end_unary_grace_seconds: How long the unary calls of a
             connection that has ended may still run before they are
-            cancelled. close() waits that long for them too. Default:
+            cancelled. close() waits that long for them too. A SendCommand
+            that only stops something is not cancelled then; close() waits
+            for its answer up to `STOP_ANSWER_WAIT_SECONDS`. Default:
             `PEER_END_UNARY_GRACE_SECONDS`.
         open_timeout_seconds: How long a client has to send its handshake.
             Default: `OPEN_TIMEOUT_SECONDS`.
@@ -1877,6 +1920,12 @@ class WebSocketBridge:
         # their deadline comes, or until they outnumber the waiting ones.
         self._waiting_call_deadlines = []
         self._deadline_sequence = itertools.count()
+        # The gRPC calls of the stops handed on and not yet answered, whether
+        # or not their connection is still there. close() waits for them
+        # before it closes the channel. The condition shares `_lock`.
+        self._stops_in_flight = set()
+        self._stop_answered = threading.Condition(self._lock)
+        self._stop_answer_wait_seconds = STOP_ANSWER_WAIT_SECONDS
         # Wakes the dispatcher thread; shares `_lock`.
         self._dispatcher_wake = threading.Condition(self._lock)
         self._dispatcher_thread = None
@@ -2089,6 +2138,44 @@ class WebSocketBridge:
             ]
             heapq.heapify(self._waiting_call_deadlines)
 
+    def watch_stop_in_flight(self, stop_grpc_call) -> None:
+        """
+        A stop has been handed to gRPC: keep it until gRPC has finished it,
+        so close() can wait for it (`_wait_for_stops_in_flight`). Does not
+        wait; the bridge's lock is not held by the caller.
+        """
+        with self._lock:
+            self._stops_in_flight.add(stop_grpc_call)
+        # Runs at once, in this thread, if the call is over already.
+        stop_grpc_call.add_done_callback(
+            functools.partial(self._forget_stop_in_flight, stop_grpc_call)
+        )
+
+    def _forget_stop_in_flight(self, stop_grpc_call, finished_grpc_call=None) -> None:
+        """Called by gRPC when a stop has ended, in a thread all calls share."""
+        with self._lock:
+            self._stops_in_flight.discard(stop_grpc_call)
+            self._stop_answered.notify_all()
+
+    def _wait_for_stops_in_flight(self, wait_deadline: float) -> None:
+        """
+        close(), before the channel is closed: wait until gRPC has finished
+        every stop the bridge handed on, or until `wait_deadline`
+        (`time.monotonic()`).
+        """
+        with self._lock:
+            while self._stops_in_flight:
+                seconds_left = wait_deadline - time.monotonic()
+                if seconds_left <= 0:
+                    logger.warning(
+                        "%d stop(s) sent through the WebSocket bridge had no answer from "
+                        "the gRPC server %s s after the bridge began closing; closing the "
+                        "channel cancels them",
+                        len(self._stops_in_flight), self._stop_answer_wait_seconds,
+                    )
+                    return
+                self._stop_answered.wait(seconds_left)
+
     def start_grpc_call(self, method_name: str, is_stream: bool, request_bytes: bytes,
                         timeout_seconds):
         """Hand a call to gRPC without waiting for the server. Returns the gRPC call."""
@@ -2237,7 +2324,10 @@ class WebSocketBridge:
         Stop accepting, end every connection, close the channel and join
         every thread. Streams are cancelled at once; unary calls already
         handed to gRPC get `peer_end_unary_grace_seconds` to finish, and
-        close() waits for them. Safe to call more than once, and before or
+        close() waits for them. A SendCommand that only stops something is
+        not cancelled then: close() waits for its answer, until
+        `STOP_ANSWER_WAIT_SECONDS` after it began, before it closes the
+        channel. Safe to call more than once, and before or
         without start(). Must not be called from a connection's own thread.
         """
         with self._close_lock:
@@ -2255,6 +2345,7 @@ class WebSocketBridge:
         descriptors unless the accepting thread is still running (a later
         close() has to be able to wake it).
         """
+        stop_wait_deadline = time.monotonic() + self._stop_answer_wait_seconds
         with self._lock:
             # From here on no connection is accepted, and one that
             # finishes its handshake is closed at once instead of served.
@@ -2281,9 +2372,15 @@ class WebSocketBridge:
             if accepting_ended is None or accepting_ended.is_set():
                 self._close_listening_descriptors()
             if self.channel is not None:
-                # Cancels whatever is still in flight, which ends the threads
-                # that forward streams.
-                self.channel.close()
+                try:
+                    # The connections have ended and their other calls are
+                    # over or cancelled; the stops they sent may still be on
+                    # their way to a thread of the server's command pool.
+                    self._wait_for_stops_in_flight(stop_wait_deadline)
+                finally:
+                    # Cancels whatever is still in flight, which ends the
+                    # threads that forward streams.
+                    self.channel.close()
             self.stream_threads.shutdown(wait=True)
 
     def _end_accepting_and_connections(self, accept_thread, accepting_ended) -> None:

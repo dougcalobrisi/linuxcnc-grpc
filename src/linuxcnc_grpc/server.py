@@ -888,8 +888,11 @@ def serve(
                 # The bridge first: it cancels the streams it forwarded and
                 # gives the unary calls of its connections up to 5 s. A
                 # command was handed on as it arrived; other unary calls go
-                # on at most 6 at a time, and those still waiting for a place
-                # in the bridge are handed on in that time or dropped. So the
+                # on a few at a time, and those still waiting for a place
+                # in the bridge are handed on in that time or dropped. A
+                # command that only stops something is not cancelled after
+                # the 5 s: the bridge waits for its answer, up to 12 s from
+                # the start of its close (STOP_ANSWER_WAIT_SECONDS). So the
                 # server below finds none of the bridge's calls left to wait
                 # for. Until it has returned, the gRPC server works as before
                 # and its health service still says SERVING: the calls the

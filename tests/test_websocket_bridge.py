@@ -11,6 +11,7 @@ import collections
 import contextlib
 import errno
 import fcntl
+import functools
 import gc
 import inspect
 import itertools
@@ -143,6 +144,9 @@ class BridgeTestLinuxCNCServicer(mock_server.MockLinuxCNCServicer):
         # `serial` of every SendCommand whose call was over (cancelled) by the
         # time it was let go.
         self.held_commands_cancelled = []
+        # `serial` of every SendCommand whose RPC gRPC has ended (answered,
+        # cancelled or past its deadline), in the order gRPC ended them.
+        self.command_rpcs_ended = []
         # While set, GetStatus answers only when the blocked waits are released.
         self.hold_status = threading.Event()
         self.status_received = threading.Semaphore(0)
@@ -155,6 +159,7 @@ class BridgeTestLinuxCNCServicer(mock_server.MockLinuxCNCServicer):
     def SendCommand(self, request, context):
         with self._records_lock:
             self.received_command_serials.append(request.serial)
+        context.add_callback(functools.partial(self._record_command_rpc_ended, request.serial))
         self.command_received.release()
         if self.hold_commands.is_set():
             self.release_blocked_waits.wait(STEP_TIMEOUT_SECONDS)
@@ -162,6 +167,10 @@ class BridgeTestLinuxCNCServicer(mock_server.MockLinuxCNCServicer):
                 with self._records_lock:
                     self.held_commands_cancelled.append(request.serial)
         return super().SendCommand(request, context)
+
+    def _record_command_rpc_ended(self, serial):
+        with self._records_lock:
+            self.command_rpcs_ended.append(serial)
 
     def ListFiles(self, request, context):
         with self._records_lock:
@@ -445,6 +454,74 @@ def connections_of(bridge):
     """The bridge's connection objects, for tests that wait on their state."""
     with bridge._lock:
         return list(bridge._connections)
+
+
+def stops_in_flight_of(bridge):
+    with bridge._lock:
+        return len(bridge._stops_in_flight)
+
+
+def bridge_thread_names_of_connections():
+    return thread_names_containing(
+        ("websocket-bridge-connection", "websocket-bridge-sender", "websocket-bridge-writer")
+    )
+
+
+# Serials of the stop and of the other command that
+# `stop_queued_behind_busy_command_threads` sends through the bridge.
+QUEUED_STOP_SERIAL = 99
+QUEUED_COMMAND_SERIAL = 98
+
+
+@contextlib.contextmanager
+def stop_queued_behind_busy_command_threads():
+    """
+    A backend built like the real server (8 workers: a command pool of 4
+    threads), every command thread held by a command a gRPC client sent, and
+    a bridge whose one connection has sent a command that is not a stop and
+    then a stop: both wait in gRPC's queue for a command thread.
+    Gives (servicer, bridge, raw_connection). The bridge's grace time for
+    the unary calls of a connection that ended is 0.2 s.
+    """
+    worker_count = 8
+    command_thread_count = worker_budget(worker_count).command_workers
+    with running_grpc_backend(worker_count, built_like_the_real_server=True) as (
+        servicer, grpc_target
+    ):
+        servicer.hold_commands.set()
+        bridge = WebSocketBridge(
+            grpc_target, "127.0.0.1", 0, peer_end_unary_grace_seconds=0.2
+        )
+        bridge.start()
+        native_channel = grpc.insecure_channel(grpc_target)
+        try:
+            native_stub = linuxcnc_pb2_grpc.LinuxCNCServiceStub(native_channel)
+            held_commands = [
+                native_stub.SendCommand.future(machine_on_command(serial=serial))
+                for serial in range(1, command_thread_count + 1)
+            ]
+            for _ in held_commands:
+                assert servicer.command_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
+            raw_connection = open_raw_connection(bridge)
+            send_start(
+                raw_connection, 1, SEND_COMMAND_METHOD,
+                machine_on_command(serial=QUEUED_COMMAND_SERIAL),
+            )
+            send_start(
+                raw_connection, 2, SEND_COMMAND_METHOD, estop_command(serial=QUEUED_STOP_SERIAL)
+            )
+            assert wait_until(lambda: stops_in_flight_of(bridge) == 1)
+            # Neither has a thread: the pool's are all held.
+            assert not servicer.command_received.acquire(timeout=0.3)
+            try:
+                yield servicer, bridge, raw_connection
+            finally:
+                with contextlib.suppress(Exception):
+                    raw_connection.close()
+        finally:
+            servicer.release_blocked_waits.set()
+            bridge.close()
+            native_channel.close()
 
 
 def no_call_is_running_on(bridge):
@@ -3607,7 +3684,7 @@ class TestCancelAndLeaving:
         bridge = start_bridge(peer_end_unary_grace_seconds=1.0)
         linuxcnc_servicer.hold_commands.set()
         raw_connection = open_raw_connection(bridge)
-        send_start(raw_connection, 1, SEND_COMMAND_METHOD, estop_command(serial=31))
+        send_start(raw_connection, 1, SEND_COMMAND_METHOD, machine_on_command(serial=31))
         assert linuxcnc_servicer.command_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
         raw_connection.close()
         assert wait_until(lambda: all(c._ended for c in connections_of(bridge)))
@@ -3619,6 +3696,107 @@ class TestCancelAndLeaving:
         assert wait_until(lambda: not connections_of(bridge))
         linuxcnc_servicer.release_blocked_waits.set()
         assert wait_until(lambda: linuxcnc_servicer.held_commands_cancelled == [31])
+
+    def test_stop_of_a_client_that_left_is_not_cancelled_after_the_grace_time(
+        self, start_bridge, linuxcnc_servicer
+    ):
+        """The connection is over and forgotten; the stop runs on to its answer."""
+        bridge = start_bridge(peer_end_unary_grace_seconds=0.2)
+        linuxcnc_servicer.hold_commands.set()
+        raw_connection = open_raw_connection(bridge)
+        send_start(raw_connection, 1, SEND_COMMAND_METHOD, estop_command(serial=32))
+        assert linuxcnc_servicer.command_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
+        raw_connection.close()
+
+        # The connection does not wait for the stop beyond the grace time.
+        assert wait_until(lambda: not connections_of(bridge), PROMPT_SECONDS)
+        assert wait_until(lambda: bridge_thread_names_of_connections() == [], PROMPT_SECONDS)
+        time.sleep(0.2)
+        assert stops_in_flight_of(bridge) == 1
+        linuxcnc_servicer.release_blocked_waits.set()
+        assert wait_until(lambda: stops_in_flight_of(bridge) == 0)
+        assert linuxcnc_servicer.held_commands_cancelled == []
+
+    def test_stop_waiting_for_a_command_thread_survives_the_end_of_its_connection(
+        self, no_threads_left_behind
+    ):
+        """
+        Every thread of the server's command pool is busy, so a stop sent
+        through the bridge waits in gRPC's queue, where a cancelled call is
+        dropped before its handler runs. The page goes away and the grace
+        time passes: the stop must still reach its handler when a thread is
+        free. A command that is not a stop, sent with it, is cancelled as
+        before and never runs.
+        """
+        with stop_queued_behind_busy_command_threads() as (servicer, bridge, raw_connection):
+            raw_connection.close()
+            assert wait_until(lambda: not connections_of(bridge), PROMPT_SECONDS)
+            # Well past the grace time, and still not started.
+            time.sleep(0.3)
+            assert QUEUED_STOP_SERIAL not in servicer.received_command_serials
+
+            servicer.release_blocked_waits.set()
+            assert wait_until(lambda: QUEUED_STOP_SERIAL in servicer.received_command_serials)
+            assert wait_until(lambda: stops_in_flight_of(bridge) == 0)
+            assert QUEUED_STOP_SERIAL not in servicer.held_commands_cancelled
+            assert QUEUED_COMMAND_SERIAL not in servicer.received_command_serials
+
+    def test_close_waits_for_a_stop_that_waits_for_a_command_thread(
+        self, no_threads_left_behind
+    ):
+        """
+        close() ends by closing the channel, which cancels what is in flight.
+        A stop still waiting for a thread of the command pool would be
+        dropped by that, so close() waits for the stops first.
+        """
+        with stop_queued_behind_busy_command_threads() as (servicer, bridge, raw_connection):
+            closing_thread = threading.Thread(target=bridge.close, name="test-closer")
+            closing_thread.start()
+            try:
+                assert wait_for_close_code(raw_connection) == 1001
+                # Past the grace time for the connection's unary calls.
+                closing_thread.join(0.6)
+                assert closing_thread.is_alive(), "close() did not wait for the stop"
+                assert QUEUED_STOP_SERIAL not in servicer.received_command_serials
+
+                servicer.release_blocked_waits.set()
+                closing_thread.join(PROMPT_SECONDS)
+                assert not closing_thread.is_alive()
+            finally:
+                servicer.release_blocked_waits.set()
+                closing_thread.join(STEP_TIMEOUT_SECONDS)
+            assert QUEUED_STOP_SERIAL in servicer.received_command_serials
+            assert QUEUED_STOP_SERIAL not in servicer.held_commands_cancelled
+            assert QUEUED_COMMAND_SERIAL not in servicer.received_command_serials
+
+    def test_close_does_not_wait_for_a_stop_without_end(
+        self, start_bridge, linuxcnc_servicer, monkeypatch, caplog
+    ):
+        """A server that never answers a stop does not keep close() from returning."""
+        monkeypatch.setattr(websocket_bridge, "STOP_ANSWER_WAIT_SECONDS", 0.5)
+        bridge = start_bridge(peer_end_unary_grace_seconds=0.1)
+        linuxcnc_servicer.hold_commands.set()
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(raw_connection, 1, SEND_COMMAND_METHOD, estop_command(serial=33))
+            assert linuxcnc_servicer.command_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
+
+            close_began_at = time.monotonic()
+            with caplog.at_level("WARNING", logger=websocket_bridge.logger.name):
+                bridge.close()
+            seconds_to_close = time.monotonic() - close_began_at
+        assert 0.5 <= seconds_to_close < PROMPT_SECONDS
+        assert "1 stop(s) sent through the WebSocket bridge had no answer" in caplog.text
+        # Closing the channel cancelled it. The server learns of the cancel
+        # on its own time: the handler is let go only once it has.
+        assert wait_until(lambda: 33 in linuxcnc_servicer.command_rpcs_ended)
+        linuxcnc_servicer.release_blocked_waits.set()
+        assert wait_until(lambda: linuxcnc_servicer.held_commands_cancelled == [33])
+
+    def test_stop_answer_wait_covers_two_waits_of_linuxcnc(self):
+        # The message being written ahead of a stop and the stop's own: 5 s
+        # each with a task that does not answer (see STOP_ANSWER_WAIT_SECONDS).
+        assert websocket_bridge.STOP_ANSWER_WAIT_SECONDS == 12.0
+        assert websocket_bridge.STOP_ANSWER_WAIT_SECONDS > 2 * 5.0
 
     def test_cancel_frame_wins_over_the_grace_time(self, bridge, linuxcnc_servicer):
         raw_connection = open_raw_connection(bridge)

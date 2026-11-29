@@ -100,14 +100,38 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   that time is dropped (`CANCELLED` "WebSocket connection closed", unforwarded, place given
   back), even if the connection's thread has not dropped the others yet
   (`test_call_handed_on_after_the_time_after_the_end_is_not_forwarded`). Then it cancels the
-  handed-on calls still running and drops (`_end_waiting_call`, never forwarded) the ones
-  still waiting. `_read_frames` checks `_ended` after every message, so nothing read after
+  handed-on calls still running, **except stops** (below), and drops (`_end_waiting_call`,
+  never forwarded) the ones still waiting. `_read_frames` checks `_ended` after every message, so nothing read after
   that point starts a call. Reason: a `SendCommand` is handed to gRPC as it is read (it
   never waits), so a stop the client sent is already on its way when the connection ends,
   and cancelling it because the bridge (not the client) ended the connection would turn
   "stop, then a bad frame" into no stop. The bound keeps an endless WaitComplete from
   holding a worker for a client that is gone, and keeps a connection's backlog of waiting
-  calls from running long after it left. A `cancel` read earlier still wins. Tests: `test_stop_followed_at_once_by_a_bad_frame_is_carried_out`,
+  calls from running long after it left. A `cancel` read earlier still wins.
+  - **A stop is never cancelled because its connection ended.** `_start_call` decodes every
+    `SendCommand` request once (`_request_only_stops_things`, the request no larger than
+    `MAX_COMMAND_REQUEST_BYTES`) and sets `_BridgedCall.is_stop`; `serve()`'s `finally` skips
+    those calls. Reason, from grpcio's server and reproduced by the test below: the server's
+    servicer sends a stop whatever became of its client, but only once its handler runs, and
+    a call cancelled while it still waits in the command pool's queue (every thread busy: 14
+    commands and stops in LinuxCNC's waits fill it) is dropped by gRPC before the handler is
+    called, so the cancel after the grace time turned "stop, then the page closed" into no
+    stop. The connection does not wait for the stop beyond the grace time: its thread ends,
+    the bridge forgets it, and only gRPC's done-callback keeps the connection object until
+    the call ends (`_finish_call` then finds the sending thread gone and queues nothing).
+    What still ends a stop early: the client's `cancel` frame for it, its own `timeout_ms`
+    (both the client's decision), and `channel.close()` in `close()` after the wait below.
+    The bridge keeps the gRPC calls of the stops handed on in `_stops_in_flight`
+    (`watch_stop_in_flight`, from `_hand_call_to_grpc_locked`: `_state` then `_lock`; removed
+    by a done-callback, `_forget_stop_in_flight`).
+    `test_stop_waiting_for_a_command_thread_survives_the_end_of_its_connection` (a backend
+    built like the real server with 8 workers, its 4 command threads held, a stop and a
+    command queued behind them, the WebSocket closed, the grace time over: the stop's
+    handler runs once a thread is free, the other command's never does),
+    `test_stop_of_a_client_that_left_is_not_cancelled_after_the_grace_time`,
+    `test_unary_call_of_a_client_that_left_is_cancelled_after_the_grace_time` (a command
+    that is not a stop).
+  - Tests: `test_stop_followed_at_once_by_a_bad_frame_is_carried_out`,
   `test_start_before_a_bad_frame_runs_and_start_after_it_does_not`,
   `test_bad_frame_ends_the_streams_and_lets_unary_calls_finish`,
   `test_command_sent_just_before_leaving_is_forwarded` (40 departures, close frame and TCP
@@ -457,9 +481,23 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   `peer_end_unary_grace_seconds` + `HANDLER_JOIN_TIMEOUT_SECONDS`), join the handler threads
   (`HANDLER_JOIN_TIMEOUT_SECONDS`, 5.0; an error is logged for one that does not end), stop
   and join the dispatcher (after the connections, since until each has ended its waiting
-  calls may still be handed on), close the channel and shut the stream pool down. So
-  close() waits up to 5 s for unary calls already handed on
-  (`test_close_waits_for_a_command_that_was_handed_on`). `_close_finished` is set only once
+  calls may still be handed on), **wait for the stops in flight**
+  (`_wait_for_stops_in_flight`, until `STOP_ANSWER_WAIT_SECONDS`, 12.0, after `_close_once`
+  began), close the channel (in a `finally` of that wait, so an interrupt still closes it)
+  and shut the stream pool down. So close() waits up to 5 s for unary calls already handed
+  on (`test_close_waits_for_a_command_that_was_handed_on`) and up to 12 s for stops.
+  `channel.close()` cancels whatever is in flight, and a stop cancelled in the command
+  pool's queue is lost (above), so the stops are waited for first. **The 12 s (from the
+  server's documented behaviour, not measured through the bridge):** the server answers a
+  stop when its LinuxCNC call has returned, about 5 s for the message being written ahead
+  of it and 5 s for its own with a task that does not answer ("Stops first": measured about
+  8.5 s behind one blocked command), plus 2 s. Not covered: a stop behind a program open
+  that is not answered (two messages, about 10 s) or behind several other stops; such a
+  stop is cancelled with the channel, which loses it only if its handler had not started. A
+  warning is logged when the wait runs out.
+  `test_close_waits_for_a_stop_that_waits_for_a_command_thread`,
+  `test_close_does_not_wait_for_a_stop_without_end`,
+  `test_stop_answer_wait_covers_two_waits_of_linuxcnc`. `_close_finished` is set only once
   every step has run, and every step can run again, so a close() that was interrupted (a
   `KeyboardInterrupt` while it ends the connections) is taken up again by the next one. The
   dispatcher is told to stop in a `finally`, whatever was interrupted, and the descriptors
@@ -475,12 +513,14 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   got the number since), a socket object after
   (`test_close_interrupted_while_closing_the_descriptors_closes_every_one`).
 - **Shutdown time**: normally up to about 5 s for the bridge (the grace time counts from
-  `end_and_close`, so the closing handshakes run inside it) plus the server's own
-  `SHUTDOWN_GRACE_PERIOD` (5). What the code bounds: 3 s for the closing handshakes
+  `end_and_close`, so the closing handshakes run inside it), or up to
+  `STOP_ANSWER_WAIT_SECONDS` (12 s from the start of close()) while a stop sent through it
+  is unanswered, plus the server's own `SHUTDOWN_GRACE_PERIOD` (5). What the code bounds: 3 s for the closing handshakes
   (`CONNECTION_CLOSE_TIMEOUT_SECONDS` + 1), then `peer_end_unary_grace_seconds` +
   `HANDLER_JOIN_TIMEOUT_SECONDS` (10 s) for the connections to finish, then
   `HANDLER_JOIN_TIMEOUT_SECONDS` (5 s) for the handler threads; after `server.stop`,
-  `SHUTDOWN_WAIT_TIMEOUT` (15 s). The dispatcher join, `channel.close()` and
+  `SHUTDOWN_WAIT_TIMEOUT` (15 s). The wait for stops ends 12 s after close() began at the
+  latest, so it adds nothing once the steps before it have taken that long. The dispatcher join, `channel.close()` and
   `stream_threads.shutdown(wait=True)` have no timeout (they end once the connections are
   gone and the channel is closed), so there is no stated total bound.
 - **Sizes**: `max_size` and the loopback channel's send and receive limits are
@@ -499,9 +539,11 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   command the machine, and that binding to `127.0.0.1` does not stop a browser on the same
   machine. Keep those statements while the default stands.
 - **Disconnecting does not stop motion.** A connection that ends has its streams cancelled,
-  its received commands handed on (normally carried out; one still waiting for the server's
-  command turn when the grace time ends is cancelled, and the server then refuses it unsent
-  unless it only stops something) and its other received unary calls carried out if the
+  its received commands handed on (normally carried out; one that is not a stop and still
+  waits for the server's command turn when the grace time ends is cancelled, and the server
+  then refuses it unsent; a stop is never cancelled by the bridge for the end of its
+  connection and runs on to the server's answer, see "One rule for the end of a
+  connection") and its other received unary calls carried out if the
   bridge gets to them within the grace time (above); a jog or a running program carries on.
   No automatic stop on disconnect (see "No mode or teleop switching" for the reasoning). The
   docs tell UIs to send their own stop.
@@ -552,8 +594,9 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     stopped by the same `finally`
     (`test_bridge_that_fails_to_start_is_closed_and_the_server_stopped`). In that `finally`
     the bridge is closed **first**: it cancels the streams it forwarded and waits (up to 5 s)
-    for the unary calls it had handed on, so `server.stop` finds none of its calls left to
-    wait out its grace period for. A failure of `websocket_bridge.close()` (an interrupt
+    for the unary calls it had handed on and (up to 12 s from its start) for the stops, so
+    `server.stop` finds none of its calls left to wait out its grace period for, and no stop
+    of the bridge's is cancelled by the server stopping while it waits for a command thread. A failure of `websocket_bridge.close()` (an interrupt
     included) is kept and not raised until the server has stopped: main's stop sequence runs
     unchanged, `server.stop(grace=SHUTDOWN_GRACE_PERIOD)` (which `create_server`'s wrapper
     turns into health `NOT_SERVING` and `servicer.close()`, see "Starting without LinuxCNC")

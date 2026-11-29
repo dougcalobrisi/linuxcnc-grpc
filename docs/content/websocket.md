@@ -101,9 +101,16 @@ How it runs:
   stops and exits with status 1. When the server stops, the bridge closes
   first: it ends its WebSocket connections with close code 1001, cancels
   their streams and waits up to 5 seconds for the unary calls it had already
-  handed on (a command among them). Then the gRPC server stops, with its own
-  grace period of 5 seconds. So stopping normally takes up to about 5
-  seconds for the bridge plus the server's grace period.
+  handed on (a command among them). A command that only stops something
+  (E-stop, machine off, abort, pause, jog stop, spindle off) is not cancelled
+  after those 5 seconds: the bridge waits until the server has answered it,
+  at most 12 seconds from when it began closing, which is the time the
+  server takes when LinuxCNC's task does not answer (about 5 seconds for a
+  command being sent ahead of the stop and 5 for the stop itself) and a
+  margin. Then the gRPC server stops, with its own grace period of 5
+  seconds. So stopping normally takes up to about 5 seconds for the bridge,
+  or up to 12 while a stop sent through it has no answer yet, plus the
+  server's grace period.
 - Without `--websocket-origin` the server logs a warning at startup.
 - A client has 5 seconds to send its WebSocket handshake. At most 64
   connections are open at once. The handshake of one more is answered with
@@ -175,7 +182,8 @@ been handed on and is normally still carried out (see
 [When the connection ends](#when-the-connection-ends) for the exception).
 Other unary calls it has received are carried out if the
 bridge gets to them within 5 seconds. Calls still running 5 seconds after
-the connection ended are cancelled. So a jog command sent just before the
+the connection ended are cancelled, except a command that only stops
+something. So a jog command sent just before the
 page closed can still start the jog. A command LinuxCNC has been given
 carries on. Over a connection that drops, there is no telling which of the last frames arrived. A UI must send
 its own stop (a jog stop, an abort, an E-stop) and must not rely on
@@ -305,14 +313,22 @@ frame protocol, or the client stops taking data.
   but that is not certain: the server sends commands one at a time, and a
   command still waiting for its turn 5 seconds later (behind one that
   LinuxCNC is not answering) is cancelled with the other calls and is then
-  not sent, unless it only stops something (E-stop, machine off, abort,
-  pause, jog stop, spindle off), which the server always sends. See
+  not sent. See
   [A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond).
+- A `SendCommand` that only stops something (E-stop, machine off, abort,
+  pause, jog stop, spindle off) is never cancelled because its connection
+  ended. The bridge leaves it with the server until the server has answered
+  it, also when it is still waiting for one of the server's `SendCommand`
+  threads after those 5 seconds (cancelled there, it would never reach
+  LinuxCNC). Only the stop's own `timeout_ms`, a `cancel` frame the client
+  sent for it, or the server shutting down ends it earlier; a server that
+  shuts down waits for it first (see
+  [Start the bridge](#start-the-bridge)).
 - Other unary calls received before that point are carried out if the bridge
   gets to them within 5 seconds. Those still waiting for their turn after
   that are dropped and never forwarded.
-- Unary calls that were handed on and are still running 5 seconds after the
-  connection ended are cancelled.
+- Other unary calls that were handed on and are still running 5 seconds
+  after the connection ended are cancelled.
 - A `cancel` frame received earlier, or the call's own deadline, still stops
   a call. The answers are lost.
 - Streams are cancelled at once.
