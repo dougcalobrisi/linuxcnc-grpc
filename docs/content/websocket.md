@@ -143,8 +143,9 @@ the port must also be written as the browser normalizes them, which is what
 - no colon without a port (`http://localhost:` is sent as `http://localhost`)
   and no leading zeros in the port (`:03000` is sent as `:3000`);
 - a non-ASCII host name in its punycode form (`http://bücher.example` is
-  sent as `http://xn--bcher-kva.example`), and no percent-encoding in the
-  host;
+  sent as `http://xn--bcher-kva.example`, and a host of full-width digits
+  such as `http://１２７.０.０.１` as the IPv4 address `http://127.0.0.1`), and
+  no percent-encoding in the host;
 - an IPv6 address in its compressed form (`http://[0:0:0:0:0:0:0:1]:3000`
   is sent as `http://[::1]:3000`, `[::ffff:1.2.3.4]` as `[::ffff:102:304]`);
 - an IPv4 address as four decimal numbers without leading zeros (`127.1`

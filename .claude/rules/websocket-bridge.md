@@ -476,7 +476,9 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     (the URL standard's host parser, `_canonical_origin_host`): an empty port (trailing
     colon), a port with leading zeros, a non-ASCII host (special schemes: the punycode form
     is suggested, from Python's IDNA 2003 codec, except for the four characters where that
-    differs from the UTS #46 processing browsers use, `_IDNA_DEVIATION_CHARACTERS`), a
+    differs from the UTS #46 processing browsers use, `_IDNA_DEVIATION_CHARACTERS`; the
+    ASCII form then goes through every check below, as a browser's does, so a suggestion is
+    always accepted itself: full-width `０x7f.1` is suggested as `127.0.0.1`), a
     percent-encoded host, an IPv6 address not in the URL standard's compressed form
     (`_url_standard_ipv6_text`; not Python's `compressed`, which keeps an embedded IPv4
     dotted), and, for special schemes only, a host that "ends in a number" but is not four
@@ -484,7 +486,9 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     at all, and a host with a character the URL standard forbids in a host
     (`_FORBIDDEN_HOST_CHARACTERS`; for special schemes `_FORBIDDEN_DOMAIN_CHARACTERS`, and a
     backslash, which they read as `/`). Default ports are refused for http, https, ws, wss
-    and ftp. Where there is one right form the message says `write <origin>`. The cases
+    and ftp. Where there is one right form the message says `write <origin>`: one
+    suggestion with the host canonical and the port as a browser writes it (no empty or
+    default port, no leading zeros), given only if it passes the check itself. The cases
     were checked against Node's `new URL(...).origin`; matching at the handshake stays an
     exact string compare. Messages name the flag. A missing `websockets`
     (`_load_websocket_bridge_class`, `RuntimeError` naming the extra, also before anything

@@ -499,6 +499,21 @@ NON_CANONICAL_ORIGINS = [
     ("http://192.168.001.020:3000", "http://192.168.1.16:3000"),
     ("http://1.2.3.4.", "http://1.2.3.4"),
     ("http://a%41.example", None),
+    # Non-ASCII hosts whose ASCII form is checked like any other host: what
+    # full-width characters map to can be an IPv4 address in another form.
+    ("http://１２７.０.０.１", "http://127.0.0.1"),
+    ("http://１２７.０.０.１.", "http://127.0.0.1"),
+    ("http://０x7f.1", "http://127.0.0.1"),
+    ("http://１２７.１:3000", "http://127.0.0.1:3000"),
+    ("http://ｅｘａｍｐｌｅ.com", "http://example.com"),
+    ("http://ü%41.example", None),
+    # Several things at once: one suggestion with all of them, which passes.
+    ("http://a:0080", "http://a"),
+    ("http://ａ:0080", "http://a"),
+    ("http://127.1:080", "http://127.0.0.1"),
+    ("http://０x7f.1:", "http://127.0.0.1"),
+    ("https://bücher.de:0443", "https://xn--bcher-kva.de"),
+    ("http://example.org:80", "http://example.org"),
 ]
 
 
@@ -522,11 +537,16 @@ def test_websocket_origins_not_written_as_browsers_write_them_are_refused(
      # Characters no host can have (the URL standard's forbidden host and
      # domain code points), and a backslash, which http reads as "/".
      "http://a<.example", "http://a^b.example", "http://a|b", "capacitor://a<b",
-     "http://foo\\bar"],
+     "http://foo\\bar",
+     # Non-ASCII hosts that map to one of those: no ASCII form to suggest.
+     "http://example.１", "http://bücher.０x10", "http://a％41.example", "http://a＼b.example",
+     "http://［1］"],
 )
 def test_websocket_origins_no_url_can_have_are_refused(server_module, origin):
-    with pytest.raises(ValueError, match="can match no browser"):
+    with pytest.raises(ValueError, match="can match no browser") as error:
         server_module.validate_websocket_options(50051, 8080, None, [origin])
+    # No form is suggested: there is none a browser could send.
+    assert "write http" not in str(error.value)
 
 
 @pytest.mark.parametrize(

@@ -421,30 +421,47 @@ def _websocket_origin_problem(origin) -> str | None:
     if origin != origin.lower():
         return "browsers send the scheme and the host in lower case"
     host_text, port_text = _split_origin_authority(origin_parts.netloc)
-    port_problem = _origin_port_problem(origin_parts.scheme, host_text, port_text)
-    if port_problem is not None:
-        return port_problem
-    if origin_port is not None and origin_port == _DEFAULT_PORT_BY_SCHEME.get(origin_parts.scheme):
-        return f"browsers leave out the default port {origin_port}"
+    if port_text and not (port_text.isascii() and port_text.isdigit()):
+        return "its port is not a number"
     canonical_host, host_problem = _canonical_origin_host(origin_parts.scheme, host_text)
     if host_problem is not None:
         return host_problem
+    # What a browser sends: the host as its URL parser writes it, the port
+    # without leading zeros, and no port at all for an empty one or the
+    # scheme's default.
+    default_port = _DEFAULT_PORT_BY_SCHEME.get(origin_parts.scheme)
+    canonical_port = int(port_text) if port_text else None
+    if canonical_port == default_port:
+        canonical_port = None
+    port_suffix = "" if canonical_port is None else f":{canonical_port}"
+    origin_a_browser_sends = f"{origin_parts.scheme}://{canonical_host}{port_suffix}"
+    if origin_a_browser_sends == origin:
+        return None
+    what_browsers_do = []
+    if port_text == "":
+        what_browsers_do.append("browsers leave out an empty port (a trailing colon)")
+    elif port_text and int(port_text) == default_port:
+        what_browsers_do.append(f"browsers leave out the default port {default_port}")
+    elif port_text and port_text != str(int(port_text)):
+        what_browsers_do.append("browsers write the port without leading zeros")
     if canonical_host != host_text:
-        port_suffix = f":{port_text}" if port_text else ""
         if not host_text.isascii():
-            how_browsers_write_it = "browsers send a non-ASCII host name in its punycode form"
+            what_browsers_do.append(
+                "browsers send a non-ASCII host in the ASCII form it maps to "
+                "(punycode for a name)"
+            )
         elif host_text.startswith("["):
-            how_browsers_write_it = "browsers send an IPv6 address in its compressed form"
+            what_browsers_do.append("browsers send an IPv6 address in its compressed form")
         else:
-            how_browsers_write_it = (
+            what_browsers_do.append(
                 "browsers send an IPv4 address as four decimal numbers "
                 "(a part with a leading 0 is octal, one with 0x hexadecimal)"
             )
-        return (
-            f"{how_browsers_write_it}: write "
-            f"{origin_parts.scheme}://{canonical_host}{port_suffix}"
-        )
-    return None
+    problem = "; ".join(what_browsers_do)
+    # Suggested only when it passes itself, so the advice is never refused.
+    if _websocket_origin_problem(origin_a_browser_sends) is None:
+        problem += f": write {origin_a_browser_sends}"
+    return problem
 
 
 def _split_origin_authority(authority: str) -> tuple[str, str | None]:
@@ -460,25 +477,6 @@ def _split_origin_authority(authority: str) -> tuple[str, str | None]:
         host_text, _, port_text = authority.rpartition(":")
         return host_text, port_text
     return authority, None
-
-
-def _origin_port_problem(scheme: str, host_text: str, port_text: str | None) -> str | None:
-    """What is wrong with the way the port is written, or None."""
-    if port_text is None:
-        return None
-    if port_text == "":
-        return (
-            f"it ends in a colon with no port, which browsers leave out: "
-            f"write {scheme}://{host_text}"
-        )
-    if not (port_text.isascii() and port_text.isdigit()):
-        return "its port is not a number"
-    if len(port_text) > 1 and port_text.startswith("0"):
-        return (
-            f"browsers write the port without leading zeros: "
-            f"write {scheme}://{host_text}:{int(port_text)}"
-        )
-    return None
 
 
 # The URL standard's special schemes: their hosts are domains or IP addresses,
@@ -530,9 +528,28 @@ def _canonical_origin_host(scheme: str, host_text: str) -> tuple[str | None, str
             return None, "browsers percent-encode a non-ASCII host of this scheme: write it in ASCII"
         if not _IDNA_DEVIATION_CHARACTERS.intersection(host_text):
             try:
-                return host_text.encode("idna").decode("ascii"), None
+                ascii_host = host_text.encode("idna").decode("ascii")
             except UnicodeError:
-                pass
+                ascii_host = None
+            if ascii_host is not None:
+                # A character written as such was checked above; one that
+                # a full-width character maps to ("％", "＼", "［") makes the
+                # URL invalid as well.
+                mapped_bad_characters = sorted(
+                    (set(ascii_host) - set(host_text))
+                    & (_FORBIDDEN_DOMAIN_CHARACTERS | {"%", "\\"})
+                )
+                if mapped_bad_characters:
+                    return None, (
+                        f"its host maps to "
+                        f"{', '.join(repr(character) for character in mapped_bad_characters)}, "
+                        f"which no host can have"
+                    )
+                # Browsers go on with the ASCII form as with any host: a host
+                # of full-width digits is an IPv4 address, which may not be
+                # written as four decimal numbers. So the form suggested is
+                # what a browser sends, and is accepted itself.
+                return _canonical_origin_host(scheme, ascii_host)
         return None, (
             "browsers send a non-ASCII host name in its punycode (xn--) form: "
             "write that form, as new URL(...).origin in a browser shows it"
