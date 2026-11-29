@@ -333,11 +333,11 @@ All gRPC calls can raise `grpc.RpcError`. Common status codes:
 
 | Code | Meaning |
 |------|---------|
-| `UNAVAILABLE` | Server not reachable, or the server is running but LinuxCNC is not (it connects by itself when LinuxCNC starts; `GetServerInfo` tells the two apart) |
+| `UNAVAILABLE` | Server not reachable, or the server is running but LinuxCNC is not (it connects by itself when LinuxCNC starts; `GetServerInfo` tells the two apart), LinuxCNC's status cannot be read right now, or the server is stopping after its LinuxCNC went away. The `linuxcnc-grpc-reason` trailing metadata says which (see the [API reference](api-reference.md#linuxcncservice)) |
 | `UNIMPLEMENTED` | The server is older than the RPC, for example `GetServerInfo` on a 1.0 server |
 | `INVALID_ARGUMENT` | A file RPC was given a bad argument: a file name outside the NC files directory, an empty name, empty or too large upload content |
 | `NOT_FOUND` | A file that does not exist |
-| `FAILED_PRECONDITION` | `StreamErrors` on a server started with `--error-channel off` |
+| `FAILED_PRECONDITION` | `StreamErrors` on a server started with `--error-channel off`, or `GetMachineConfig` before the server has read the INI file (`ini-not-read-in-cycle`) |
 | `INTERNAL` | Server-side error |
 
 A rejected command is not a gRPC error. If the server rejects it before

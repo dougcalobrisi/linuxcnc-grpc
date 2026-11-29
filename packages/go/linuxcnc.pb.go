@@ -4949,7 +4949,8 @@ type CommandResponse struct {
 	// only that the server cannot rule it out (a failure during a send, a
 	// command of several messages that failed part-way or that a stop cut
 	// short, a command helper process that died while it had the command). A
-	// command refused because of a stop is true. A server older than this
+	// command refused because of a stop before any of its messages was
+	// written is true. A server older than this
 	// field never sets it.
 	NotSent       bool `protobuf:"varint,6,opt,name=not_sent,json=notSent,proto3" json:"not_sent,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -6457,7 +6458,7 @@ type ServerInfo struct {
 	// status.errors holds only what earlier streams read), "always" (from the
 	// connect on) or "off" (never; StreamErrors is refused). A server started with "auto", the default,
 	// reports "auto" until it has connected and then the mode it chose from the
-	// INI file's [DISPLAY]DISPLAY. Empty from a server that predates the field.
+	// INI file's [DISPLAY]DISPLAY.
 	ErrorChannelMode string `protobuf:"bytes,4,opt,name=error_channel_mode,json=errorChannelMode,proto3" json:"error_channel_mode,omitempty"`
 	// How many stops this server wrote to LinuxCNC that its task is not
 	// known to have taken: a stop whose send returned with the echo behind
@@ -6466,9 +6467,9 @@ type ServerInfo struct {
 	// server's command helper process (it may still be in LinuxCNC's queue)
 	// counts until a stop written after it has been taken. While it is above
 	// 0, commands that are not stops are held and then refused (see
-	// SendCommand). A reconnect to the same LinuxCNC keeps it; one to a
-	// LinuxCNC that started again (its echo serial went backwards) clears
-	// it. Always 0 from a server older than this field.
+	// SendCommand). A reconnect to the same LinuxCNC keeps it; one that
+	// finds an echo serial that went backwards (a LinuxCNC that started
+	// again) clears it.
 	StopsNotTaken int32 `protobuf:"varint,5,opt,name=stops_not_taken,json=stopsNotTaken,proto3" json:"stops_not_taken,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

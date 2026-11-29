@@ -50,7 +50,9 @@ def health_watcher_limit(max_workers: int) -> int:
     watchers, and never more than MAX_HEALTH_WATCHERS, so the other RPCs
     always have a thread left. A server with one worker gets 0: a single
     watcher would hold its only thread, and Check and every other RPC would
-    queue behind it.
+    queue behind it. This is HealthServicer's default; create_server sizes
+    the limit with call_budget.worker_budget instead, which also leaves
+    threads for short calls (0 watchers with 3 workers or fewer).
     """
     return max(0, min(MAX_HEALTH_WATCHERS, max_workers // 2))
 

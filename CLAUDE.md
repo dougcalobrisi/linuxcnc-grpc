@@ -14,6 +14,7 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── linuxcnc.proto
 │   └── hal.proto
 ├── src/linuxcnc_grpc/         # Python package (PyPI: linuxcnc-grpc)
+│   ├── __init__.py            # __version__ (sync-versions.sh writes it), GRPC_ENABLE_FORK_SUPPORT=false
 │   ├── _generated/            # Re-exports from linuxcnc_pb (backwards compatibility)
 │   ├── server.py              # CLI, create_server, health wiring
 │   ├── linuxcnc_service.py    # LinuxCNCService RPCs, waiting for LinuxCNC
@@ -33,15 +34,19 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── python/linuxcnc_pb/    # Python generated protobuf code
 │   ├── node/                  # npm package (linuxcnc-grpc)
 │   │   ├── package.json
-│   │   └── src/*.ts           # Generated TypeScript
+│   │   ├── src/*.ts           # Generated TypeScript
+│   │   └── src/__tests__/     # client.test.ts (against the mock), int64.test.ts
 │   └── rust/                  # Rust crate (linuxcnc-grpc)
 │       ├── Cargo.toml
 │       ├── proto/             # Proto files (copied for crate packaging)
-│       └── src/               # Rust source (uses tonic for codegen)
+│       ├── src/               # Rust source (uses tonic for codegen)
+│       └── tests/             # integration_test.rs (against the mock)
 ├── client.go                  # Go gRPC client wrapper
 ├── client_test.go             # Go client tests
 ├── scripts/                   # Build, publish, and utility scripts
+│   ├── common.sh              # Shared helper functions sourced by the other scripts
 │   ├── generate-protos.sh     # Generate proto code for all languages
+│   ├── generate-package-readmes.sh  # Package READMEs for npm/crates.io from README.md
 │   ├── build-*.sh             # Build scripts per language
 │   ├── publish-*.sh           # Publish scripts per registry
 │   ├── sync-versions.sh       # Version management
@@ -62,7 +67,10 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── test_call_budget.py    # The worker budget, the long-lived call cap, the command pool router
 │   ├── test_linuxcnc_instance.py  # The /proc readers, with made-up /proc content
 │   ├── test_status_stall.py   # Status/error buffer held by a stopped task: NML copy, replacement, RPCs
-│   ├── fixtures/linuxcnc_stock.nml  # LinuxCNC 2.9.4's stock NML file, unchanged
+│   ├── test_server_options.py # Server-level gRPC options
+│   ├── test_examples_syntax.py  # The Python examples compile
+│   ├── command_stand_in.py    # linuxcnc.command() stand-in for handler call assertions
+│   ├── fixtures/              # hal_status.json, linuxcnc_status.json (client tests), linuxcnc_stock.nml (LinuxCNC 2.9.4's stock NML file, unchanged)
 │   ├── helper_stand_in/       # Stand-in linuxcnc module for the helper processes tests start
 │   ├── test_file_read_resolve.py  # ReadFile, ResolveFile
 │   ├── test_machine_config.py # GetMachineConfig
@@ -72,17 +80,16 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 ├── docs/                      # Hugo documentation site
 │   ├── hugo.toml              # Hugo configuration
 │   ├── README.md              # Docs development guide
-│   ├── content/               # Markdown documentation pages
-│   │   ├── _index.md          # Documentation index
-│   │   ├── getting-started.md # Installation and quickstart
-│   │   ├── server-setup.md    # Install and start the server
-│   │   ├── server.md          # Server configuration
-│   │   ├── api-reference.md   # Complete API documentation
-│   │   ├── examples.md        # Examples guide
-│   │   ├── tutorial.md        # Step-by-step tutorial
-│   │   ├── e2e-testing.md     # E2E testing guide
-│   │   └── using-with-claude.md  # The linuxcnc-mcp server built on this API
-│   └── static/                # Static assets
+│   └── content/               # Markdown documentation pages
+│       ├── _index.md          # Documentation index
+│       ├── getting-started.md # Installation and quickstart
+│       ├── server-setup.md    # Install and start the server
+│       ├── server.md          # Server configuration
+│       ├── api-reference.md   # Complete API documentation
+│       ├── examples.md        # Examples guide
+│       ├── tutorial.md        # Step-by-step tutorial
+│       ├── e2e-testing.md     # E2E testing guide
+│       └── using-with-claude.md  # The linuxcnc-mcp server built on this API
 └── examples/                  # Multi-language client examples
     ├── python/                # Python examples
     ├── go/                    # Go examples (in cmd/ subdirectories)
@@ -195,8 +202,8 @@ and "Stops first" below for why):
 - `_lock`, the state lock (an RLock), guards `_stat`, `_error_channel`, the connection state
   (`_connected` is read lock-free by `_abort_if_disconnected`; it only goes False to True) and
   the replacement state of the status and error channels. It is held across a status read:
-  two polls, at most one read timeout (`STATUS_READ_TIMEOUT`, 0.1 s by default, up to 60 s
-  with `--status-read-timeout`) when LinuxCNC's task holds the status buffer. Never across a
+  two polls, at most one read timeout (`STATUS_READ_TIMEOUT`, 0.1 s by default, 0.01 to 3600 s
+  or `off` with `--status-read-timeout`) when LinuxCNC's task holds the status buffer. Never across a
   send. **Nothing on a stop's way to the writer takes it** (see "Stops first").
 - `_dispatch_lock` (an RLock) guards what WaitComplete follows: `_latest_dispatch_record`,
   `_issued_linuxcnc_serials`, `_outstanding_dispatch`, `_latest_outcome_unknown`. Never held
@@ -240,11 +247,12 @@ and "Stops first" below for why):
   by decision: the gate decides from a status already read, so a cycle that starts between
   that status and the read (a GUI jog, a command just handed off, the next of several MDI
   lines) is not excluded, and any read that runs stops the whole process, stops included, for
-  as long as the file system takes. We do not parse the INI file ourselves, nor read it in a
-  child process, by decision: a parser of our own must match `IniFile::Find` exactly (first
+  as long as the file system takes. We do not parse the INI file's settings ourselves, nor read
+  it in a child process, by decision (the one exception is the `NML_FILE` lookup, a minimal
+  scan of `[LINUXCNC]`/`[EMC]`, see "INI settings"): a parser of our own must match `IniFile::Find` exactly (first
   match, comments, whitespace, continuation), and a mismatch would report a different machine
-  configuration than LinuxCNC runs with; the owner chose reading rarely and not in cycle, and
-  documenting the gap (keep the INI on local storage).
+  configuration than LinuxCNC runs with. So the server reads rarely and not in cycle, and
+  documents the gap (keep the INI on local storage).
 - Streaming RPCs (`StreamStatus`, `StreamErrors`) hold the state lock only during poll/map
   operations, releasing it before waiting and `yield` to avoid blocking other threads.
 
@@ -264,11 +272,13 @@ hold its thread for the whole interval; ten such calls blocked every RPC.
   `MAX_STREAM_STATUS_INTERVAL_MS` (60000) in `linuxcnc_service.py`,
   `MAX_STREAM_INTERVAL_SECONDS` (60.0) in `hal_service.py` (`stream_interval_seconds`). Keep the
   two equal. `tests/mock_server.py` mirrors both the clamp and the wait.
-- Measured: 10 concurrent streams of any kind (StreamStatus, StreamErrors, the HAL streams,
-  or health watchers under grpcio-health-checking's blocking variant) occupy all 10 worker
-  threads, and every other RPC then waits until one ends: with 10 StreamStatus streams open,
-  Check and GetServerInfo answered `DEADLINE_EXCEEDED` at a 2 s deadline. Nothing caps these
-  streams except health `Watch` (see "Health service").
+- Measured before the worker budget, with 10 workers: 10 concurrent streams of any kind
+  (StreamStatus, StreamErrors, the HAL streams, or health watchers under
+  grpcio-health-checking's blocking variant) occupied all 10 worker threads, and every other
+  RPC then waited until one ended: with 10 StreamStatus streams open, Check and GetServerInfo
+  answered `DEADLINE_EXCEEDED` at a 2 s deadline. Streams and WaitComplete are now capped by
+  `LongLivedCallBudget` (`RESOURCE_EXHAUSTED`) and health `Watch` by its own limit, so
+  `SHORT_CALL_WORKERS_LEFT` (2) threads stay free (see "Stops first", the worker budget).
 
 **Health service (`health_service.py`)**: `create_server` uses the project's own
 `HealthServicer`, not grpcio-health-checking's `health.HealthServicer` (only its generated
@@ -448,8 +458,10 @@ under the dispatch lock, `SendCommand` (for a stop too) calls `_record_dispatch`
   record.
 - A dispatch that failed before sending anything does not replace the record. A handler that
   fails *after* sending a message (the multi-message handlers: coolant, set_limit,
-  override_config, program_options, program open) does: `SendCommand` compares `command.serial` before and
-  after, and records the message that went out, because LinuxCNC is now working on it.
+  override_config, program_options, program open) does: `SendCommand` asks
+  `_linuxcnc_took_a_message` (through the helper `messages_taken > 0`, in-process
+  `command.serial` before and after) and records the message that went out, because LinuxCNC
+  is now working on it.
 
 **LinuxCNC version**: the server needs LinuxCNC 2.9 or newer.
 - What refuses 2.8: the HAL service. `HalServiceServicer()` raises `RuntimeError(
@@ -470,8 +482,7 @@ under the dispatch lock, `SendCommand` (for a stop too) calls `_record_dispatch`
   mapper"); that is tolerance, not support.
 
 **Command helper process (`command_helper.py`, `command_helper_process.py`)**. Measured on
-the LinuxCNC 2.9.4 simulator (the local container runs Debian's `linuxcnc-uspace` 2.9.4
-package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the task process
+the LinuxCNC 2.9.4 simulator (Debian's `linuxcnc-uspace` 2.9.4 package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the task process
 `milltask` frozen by `SIGSTOP`. Do not change anything here without measuring again.
 - **What LinuxCNC does.** A `linuxcnc.command()` method writes its message to the command
   queue (one FIFO for all clients; the write assigns the serial) and then waits for the task
@@ -558,8 +569,8 @@ package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the t
   release raises after clearing the holder; the detached helper is still ended).
   A helper that ends before it writes anything (`CommandHelperEndedSilently`: killed or crashed
   while starting) is started once more (`HELPER_START_ATTEMPTS` = 2), with its exit status in
-  the log; one that answers `ready: false` or does not answer in time is not. Seen only on the
-  macOS test machine, about once in ten parallel full test runs, always next to gRPC's "Other
+  the log; one that answers `ready: false` or does not answer in time is not. Seen only on
+  macOS, about once in ten parallel full test runs, always next to gRPC's "Other
   threads are currently calling into gRPC, skipping fork() handlers" (subprocess forks there);
   the cause is not known. Not seen on Linux: 500 helper starts in a row on the 2.9
   simulator, none ended silently (median 9.9 ms, max 14.8 ms). `TestHelperThatEndsWhileStarting`.
@@ -647,8 +658,8 @@ package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the t
   taken sits in a `try/finally` ending in `release_if_owned()`. With the turn held:
   `_preparation_still_holds`, then `_send_holding_the_turn` does `begin_command()` (starts
   nothing), the cached echo (`_newest_echo`), the serial read, the shared memory check (two
-  small /proc reads), `_reason_not_to_send` and the stop counter as the last step, the
-  handler, then the serial comparison and `_record_dispatch`; the turn is given back and then
+  small /proc reads; not for a stop), `_reason_not_to_send` and the stop counter as the last step, the
+  handler, then `_linuxcnc_took_a_message` and `_record_dispatch`; the turn is given back and then
   `_task_has_echoed` reads the status. Handler validation uses the bounds read before the turn
   (`_turn_preparation`), so the only checks that wait for the turn are the ones that need no
   read. Every waiting command holds a command pool thread (see "Stops first", workers).
@@ -764,8 +775,8 @@ change anything here without measuring again.
   'unrecognized error -1')` after the timeout and raises `Error buffer invalid` afterwards. A
   command sent while the status semaphore is held goes out and its echo wait (peeks of the
   status) took 10 to 14 s in the helper, `acknowledged` unset; with the command semaphore
-  held the write times out after 10 s, `RCS_ERROR` with `not_sent` true. What 1.1 before
-  this did with it: the whole server stood still 10 s per read; then `err=5` was taken for a
+  held the write times out after 10 s, `RCS_ERROR` with `not_sent` true. Without the rules
+  below (1.0, and the development versions before them), the whole server stood still 10 s per read; then `err=5` was taken for a
   lost connection and `_reconnect` reset the dispatch records and issued serials and
   restarted the helper: a WaitComplete in progress answered `RCS_ERROR` with that text while
   the move went on, a targeted wait started afterwards was refused, an untargeted one
@@ -879,7 +890,7 @@ change anything here without measuring again.
     short-lived reader can hold the semaphore at GETVAL and be exited and reaped by the
     GETPID/kill (`test_a_holder_that_let_go_before_the_second_look_is_not_gone`). Then
     `_declare_linuxcnc_gone` (health NOT_SERVING, `linuxcnc-gone`, `on_unrecoverable`,
-    `serve()` exits 1; stops still go out through a fresh helper). GETPID gives 0 for a
+    `serve()` raises `UnrecoverableConnectionError`, the CLI exits 1; stops still go out through a fresh helper). GETPID gives 0 for a
     process outside this PID namespace (a server in a container sharing IPC but not PIDs):
     `semaphore_holder` returns None, i.e. "cannot check".
   - The cap: `MAX_CHANNELS_PER_STALL` (100) counts only attempts made under the backoff
@@ -936,7 +947,7 @@ change anything here without measuring again.
   true, the other RPCs at most 16 ms, and the next send 30 ms with `acknowledged` true.
   Holds of 15 s, longer
   than the stock 10 s timeout (3 idle hits, 3 during a 32 s move, the error buffer), side by
-  side: the server before this change answered GetStatus up to 16.5 s and GetServerInfo and
+  side: a server without these rules answered GetStatus up to 16.5 s and GetServerInfo and
   health up to 9.96 s late, a send took 15.5 s, it tried to reconnect 27 times, every wait in
   progress answered `RCS_ERROR`, a targeted wait started after the hold was refused, an
   untargeted one answered `RCS_DONE` mid-move in 3 of 3 moves, and the fake error was
@@ -953,8 +964,7 @@ change anything here without measuring again.
 
 **Stops first (`command_scheduler.py`, `_send_stop`, `_send_holding_the_turn(for_a_stop=True)`,
 `_wait_out_the_hold`, `call_budget.py`)**. Measured on the LinuxCNC 2.9.4 simulator, task frozen
-by `SIGSTOP` where it says so; raw output and scripts are kept with the measurements, not in the
-repository. Do not change any rule here without measuring again.
+by `SIGSTOP` where it says so; raw output and scripts are not in the repository. Do not change any rule here without measuring again.
 - **Measured facts it rests on.** A command call writes its message to LinuxCNC's FIFO
   command queue (one for all NML clients; the write assigns the serial) and then waits up to
   5.0 s for the task to echo it, returning as soon as the echo arrives. Nothing overtakes the
@@ -1284,7 +1294,7 @@ repository. Do not change any rule here without measuring again.
   - **A stop sender thread with early answers** (stops accepted by the RPC, written by one
     sender thread, the RPC answered within a second with a progress value). Stops accepted but
     not yet written needed owners, recovery when the sender died, and a final publication of
-    each outcome, and three rounds of fixes could not make that sound: a stop could disappear
+    each outcome, and repeated fixes could not make that sound: a stop could disappear
     before its hand-over and hold for ever, recovery could report `not_sent` after another
     sender had written the same stop, and a partial recovery could give WaitComplete a false
     `RCS_DONE`.
@@ -1378,8 +1388,13 @@ of this without re-measuring):
   connected. Otherwise it runs the thread `linuxcnc-connection-waiter`: probe at once, then
   after 1, 2, 4 s, then every `MAX_WAIT_FOR_LINUXCNC_INTERVAL` (5 s); connect when the probe
   passes; then **the thread ends**.
-- **Nothing reconnects once connected, by decision; the instance watch only stops.**
-  `_connected` only ever goes from False to True. A watcher that reconnects (probe every 2 s,
+- **No background thread reconnects, by decision; the instance watch only stops.**
+  `_connected` only ever goes from False to True. The one reconnect is 1.0's RPC-side
+  `_reconnect` (below): GetStatus and StreamStatus call it when a status read raises
+  `linuxcnc.error` other than the read timeout (a timed-out read is `StatusUnreadable` and
+  replaces the status object instead). It is rare, and it gives up once LinuxCNC has been
+  declared gone; if no gone check has fired it can reach a LinuxCNC that started again
+  (`connection_replaced(new_linuxcnc)`). A watcher that reconnects (probe every 2 s,
   declare the connection lost after two failures, reconnect when the echo serial went
   backwards) is deliberately not part of the server: changing the connection from a
   background thread while RPC threads use it is hard to get right (a late probe result that
@@ -1524,8 +1539,9 @@ of this without re-measuring):
      (`nml_file.source_nml_file_path`), not from the private copy (same keys, but the log line
      names the file). No
      `/proc` (not Linux): check skipped, triggers 1 and 2 still work. Checked right after
-     every connect (`_connect`), before every command (inside the command lock, before the
-     last `_reason_not_to_send`), and by the instance watch.
+     every connect (`_connect`), before every command that is not a stop (inside the command
+     lock, before the last `_reason_not_to_send`; a stop only reads the gone flag, see "Stops
+     first"), and by the instance watch.
 - **The instance watch** (`start_watching_linuxcnc_instance`, thread
   `linuxcnc-instance-watch`, started by `create_server` after the waiting thread, never by
   the constructor): every `LINUXCNC_INSTANCE_CHECK_INTERVAL` (2 s), once connected, the
@@ -1615,13 +1631,14 @@ of this without re-measuring):
   process that never failed in-process can reconnect after a LinuxCNC restart.
 - `_connect_if_unchanged_since(snapshot)` is how the waiting thread and `_reconnect()`
   connect: the probe runs without the lock, so each takes `_connection_snapshot()`
-  (`_connected`, `_connection_generation`) first, and the connect happens only if that is
-  still current and `close()` has not been called, checked in the same command-lock hold
-  (every connect takes the command lock, so no other connect can come between). It waits for
-  a command in progress, which takes seconds with a task that does not answer; the wait
-  gives up when `close()` is called.
+  (`_connected`, `_connection_generation`) first. The snapshot and the stop flag are
+  compared under the state lock before anything is built, and again in `_publish_connection`
+  with the state lock held and the turn taken; connects run one at a time
+  (`_connect_serializer`). Publishing waits for a command in progress to give back the turn
+  (seconds with a task that does not answer); that wait gives up when `close()` is called.
 - `_reconnect(failed_connection)` is 1.0's RPC-side reconnect (GetStatus/StreamStatus call it
-  when a held `poll()` raises `linuxcnc.error`, which per the above rarely if ever happens).
+  when a held `poll()` raises `linuxcnc.error` other than the read timeout, which per the
+  above rarely if ever happens).
   It keeps its backoff loop but asks the probe before every connect. The callers take the
   snapshot in the lock hold of the poll that failed, so a reconnect for an old failure
   cannot replace a connection another RPC made since. Failing leaves `_connected` as it was.
@@ -1664,8 +1681,9 @@ of this without re-measuring):
   StreamStatus has no second poll: after a reconnect its loop polls again in the same inner
   `try`. With real gRPC `context.abort` raises
   a bare `Exception`, so an `except Exception` may only sit on a `try` whose body contains no
-  abort (direct or through `_abort_if_disconnected`): GetStatus, WaitComplete and
-  GetMachineConfig have it on their one `try`; ResolveFile has it on the inner `try` around
+  abort (direct or through `_abort_if_disconnected`): WaitComplete and GetMachineConfig have
+  it on their one `try`, GetStatus on both of its `try`s (the outer one and the inner one
+  around the poll after a reconnect; neither body contains an abort); ResolveFile has it on the inner `try` around
   the poll only (the outer one contains aborts and keeps catching just `ValueError` and
   `OSError`), with `except OSError: raise` before it so an `OSError` keeps its old message
   (StreamStatus's inner `try` has the same clause); StreamStatus records the failure in the inner `try`, breaks, and aborts after
@@ -1784,8 +1802,8 @@ only assigns: the three channels, `_latest_dispatch_record = None`, an empty
 echo serial behind the newest good read taken *before the new channel's first poll* means a
 LinuxCNC that started again; compared with a later one it could look backwards only because
 the old channel read on, `test_a_read_on_the_old_channel_during_the_connect_does_not_end_the_hold`),
-the newest good read, the INI settings read beforehand (`_read_ini_settings`, outside every
-lock, or None when the new status shows the machine in cycle) and the auto error mode decided
+the newest good read, the INI settings read beforehand (`_read_ini_for_a_connect`, through `_admitted_ini_read`
+and `_read_ini_values`, outside every lock, or None when the new status shows the machine in cycle) and the auto error mode decided
 from them (`_auto_error_mode_for`), `_connection_generation += 1`, and the health listener
 (`_set_connected`). A stop waits for a connect only for that. A failed attempt changes nothing and ends the helper it started; a successful one
 ends the previous helper. A connect that cannot publish (closed, gone, snapshot changed) ends
@@ -2398,7 +2416,8 @@ returns with the old data and leaves the object invalid; a new object holds zero
 succeeds; the error channel returns the -1 tuple), so every rule has a test: the timed-out read
 not served, two polls before trust, zeros never served, no reconnect and nothing reset, waits
 keeping their command, the stream skipping, the rate limit and the semaphore gate, the gone
-detection untouched, the fake error dropped, the fallback and the child processes' file. The
+detection untouched, the fake error dropped, the NML file's `P xemc default`/`P default default` fallback lines and
+the private NML file the child processes use. The
 service module's timings are patched small there (`FAKE_*`); `test_the_documented_values`
 pins the real ones. The e2e side is described under "A task stopped while it holds a
 buffer".
@@ -2413,7 +2432,9 @@ shared a port silently, and a test reached the other run's mock while it was sto
 start the mock with `--port 0` too and dial the port from its `READY:<port>` line; a mock
 that ends without that line is a failure in each (Rust used to treat it as success and dial
 a fixed port). The mock mirrors the server's stop rules for indexes (a stop is checked
-against LinuxCNC's fixed arrays) and answers a refused stop `STOP_NOT_WRITTEN`.
+against LinuxCNC's fixed arrays, `LINUXCNC_JOINT_SLOT_COUNT`/`LINUXCNC_SPINDLE_SLOT_COUNT`) and
+refuses a stop with a bad index like any refused command: `RCS_ERROR` with its
+`command_rejection_message` text, `not_sent` true.
 
 **Tests and helper processes**: an autouse fixture in `tests/conftest.py` (`helper_stand_in`)
 puts `tests/helper_stand_in/` first on `PYTHONPATH` for every test, so any helper a test starts
@@ -2453,14 +2474,18 @@ make proto-all     # All languages
 
 **Go prerequisites:**
 ```bash
-go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.9
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
 ```
+Use the versions pinned in `ci.yml` (proto-check); another version changes the generated Go
+code and fails the proto check.
 
 **Rust prerequisites:**
 ```bash
-cargo install protoc-gen-prost protoc-gen-tonic
+cargo install --locked protoc-gen-prost --version 0.5.0
+cargo install --locked protoc-gen-tonic --version 0.5.0
 ```
+The versions are `PROTOC_GEN_PROST_VERSION` and `PROTOC_GEN_TONIC_VERSION` in `ci.yml`.
 
 **Node.js/TypeScript prerequisites:**
 ```bash
@@ -2640,9 +2665,9 @@ The CI workflow uses aggressive caching to minimize build times:
 | Cache | Key | Jobs |
 |-------|-----|------|
 | protoc binary | `protoc-{VERSION}-linux-x86_64-sha256-{PROTOC_SHA256}` | proto-check, test-rust, examples-rust |
-| pip packages | `pyproject.toml` hash | All jobs with Python |
+| uv cache | `astral-sh/setup-uv` with `enable-cache: true` (setup-uv's default key) | All jobs with Python |
 | npm packages | `package-lock.json` hash | test-node, examples-node |
-| Go modules | Built-in (setup-go@v5) | test-go, examples-go |
+| Go modules | Built-in (`actions/setup-go`, `cache: true`) | test-go, examples-go |
 | Cargo (Rust) | `Swatinem/rust-cache` with `shared-key: rust-ci` | test-rust, examples-rust |
 | Cargo bin plugins | `cargo-bin-proto-plugins-{OS}-prost-{VERSION}-tonic-{VERSION}-v2` | proto-check |
 
@@ -2684,9 +2709,11 @@ check fails if it changes. Run the generator afterwards and check nothing genera
 ### Changelog
 
 `CHANGELOG.md` at the repo root is the release notes. Every user-visible change adds an entry
-under `## Unreleased` in the same commit as the change (sections: Added, Changed, Upgrade
-notes, Deprecated, Fixed, Documentation, and where needed Known issues and Maintainer
-tooling). The version bump commit renames `## Unreleased` to
+under `## Unreleased` in the same commit as the change (sections, in this order: Highlights,
+Added, Changed, Upgrade notes, Deprecated, Fixed, and where needed Known issues, then
+Documentation and, where needed, Maintainer tooling). Highlights is a short list of one-line
+items, what a user gets; every entry describes a difference from the previous release, never
+from a development state in between. The version bump commit renames `## Unreleased` to
 the version. The protos carry no version of their own (packages are plain `linuxcnc` and
 `hal`, and renaming them would change every RPC path): the package version is the API version.
 Additive proto changes are a minor bump; anything wire-incompatible is a major one.

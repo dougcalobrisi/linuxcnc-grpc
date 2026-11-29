@@ -181,6 +181,17 @@ rpc SendCommand(LinuxCNCCommand) returns (CommandResponse)
 | `analog_output` | AnalogOutputCommand | Set analog output |
 | `override_limits` | OverrideLimitsCommand | Override limit switches |
 | `program_options` | ProgramOptionsCommand | Set optional stop/block delete |
+| `maxvel` | MaxVelCommand | Set the maximum velocity |
+| `tool_offset` | ToolOffsetCommand | Set a tool's offsets in the tool table |
+| `set_limit` | SetLimitCommand | Set a joint's soft limits (sent as two LinuxCNC messages) |
+| `override_config` | OverrideConfigCommand | Enable or disable feed override, spindle override, feed hold and adaptive feed (sent as four LinuxCNC messages) |
+| `teleop` | TeleopCommand | Turn teleop mode on or off |
+| `traj_mode` | TrajModeCommand | Set the trajectory mode (free, coordinated, teleop) |
+| `reset_interpreter` | ResetInterpreterCommand | Reset the interpreter |
+| `load_tool_table` | LoadToolTableCommand | Reload the tool table file |
+| `task_plan_sync` | TaskPlanSyncCommand | Synchronise the task planner |
+| `debug` | DebugCommand | Set LinuxCNC's debug level |
+| `operator_message` | OperatorMessageCommand | Post an operator error, text or display message |
 
 > **`AutoCommand` is deprecated.** The message is in the proto, but
 > `LinuxCNCCommand` has no field for it, so it cannot be sent. Use
@@ -501,8 +512,9 @@ still holds the other commands, the server does not know the latest command
 any more and answers `The connection to LinuxCNC changed; the latest
 command's outcome is not known`.
 This applies to a wait that was waiting for that command and to one made
-afterwards, until a later command has been dispatched and recorded, or the
-server reconnects to a LinuxCNC that started again. A later stop that was
+afterwards, until a later command has been dispatched and recorded, or a
+reconnect (rare, see [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone))
+reaches a LinuxCNC that started again. A later stop that was
 refused or not written does not end it. This marker and the hold on other
 commands (`stops_not_taken`) are separate: a stop written later ends the
 marker when it is recorded, and the hold only once it has been shown taken. A
@@ -513,7 +525,8 @@ buffer; see the `status-unreadable` reason above), a wait neither answers
 nor gives up its command: it goes on waiting on the same command and answers
 from the first status the server can read again, or `RCS_EXEC` at its
 timeout. A wait started meanwhile is accepted the same way, with or without
-`linuxcnc_serial`, because the server does not reconnect.
+`linuxcnc_serial`, because a status read that times out does not make the
+server reconnect.
 
 If LinuxCNC has already moved on to a later command, or the server has no
 command to wait for (nothing sent yet, or it reconnected to LinuxCNC), the
@@ -539,6 +552,13 @@ interpreter state alone is not enough). See
 With several clients writing at once, an error can also be counted against
 a neighbouring command's serial; see
 [What LinuxCNC's serial tells you](#what-linuxcncs-serial-tells-you).
+
+**Error codes:**
+
+| Code | Condition |
+|------|-----------|
+| `UNAVAILABLE` | The server is not connected to LinuxCNC, or its LinuxCNC is gone (see the top of this page) |
+| `RESOURCE_EXHAUSTED` | The server's limit of streams and `WaitComplete` calls in progress is reached (26 with the default 32 workers; see [Thread Pool](server.md#thread-pool)). Try again when one has ended |
 
 **Example (Python):**
 
@@ -595,6 +615,14 @@ stream stays open and sends nothing: no update is made from the status as
 it was last read or from an empty one. Updates resume once the status can
 be read again; on Linux that is the first read after the task runs again, so
 the gap is as long as the task was stopped.
+
+**Error codes:**
+
+| Code | Condition |
+|------|-----------|
+| `UNAVAILABLE` | The server is not connected to LinuxCNC, its LinuxCNC is gone (see the top of this page), or LinuxCNC can no longer be read |
+| `INTERNAL` | Reading or mapping the status failed in a way the server does not expect |
+| `RESOURCE_EXHAUSTED` | The server's limit of streams and `WaitComplete` calls in progress is reached (26 with the default 32 workers; see [Thread Pool](server.md#thread-pool)). Try again when one has ended |
 
 **Example (Python):**
 
@@ -668,6 +696,8 @@ rpc StreamErrors(StreamErrorsRequest) returns (stream ErrorMessage)
 | Code | Condition |
 |------|-----------|
 | `FAILED_PRECONDITION` | The server runs with `--error-channel off` |
+| `UNAVAILABLE` | The server is not connected to LinuxCNC, or its LinuxCNC is gone (see the top of this page) |
+| `RESOURCE_EXHAUSTED` | The server's limit of streams and `WaitComplete` calls in progress is reached (26 with the default 32 workers; see [Thread Pool](server.md#thread-pool)). Try again when one has ended |
 
 **Example (Python):**
 
@@ -1181,8 +1211,7 @@ rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfo)
 | `linuxcnc_connected` | bool | True once the server has connected to LinuxCNC; false while it is waiting for LinuxCNC to start |
 | `linuxcnc_version` | string | LinuxCNC's version as its Python module on the server's machine reports it, for example `2.9.4`; empty if the module does not say |
 | `error_channel_mode` | string | When the server reads LinuxCNC's error channel now: `on-demand` (only while a `StreamErrors` client is connected, so without one `status.errors` holds only what earlier streams read), `always` or `off`. A server started with `auto`, the default, reports `auto` until it has connected to LinuxCNC and then the mode it chose. If it connected while the machine was in cycle, it reports `always` (what it reads as meanwhile) until it has read the INI file once the machine is out of cycle, and then the mode it chose. See [Error messages and the GUI](server.md#error-messages-and-the-gui) |
-
-| `stops_not_taken` | int32 | How many stops the server wrote that no good status read has shown taken (their send returned with `acknowledged` false or unset), plus each stop lost with the command helper (counting 1 until a stop written after it has been taken). 0 when every one has been shown taken. While it is above 0, commands that are not stops are held and then refused (see [Stops](#stops)). A reconnect to the same LinuxCNC keeps it; one to a LinuxCNC that started again (its echo serial went backwards) clears it. 0 from a server that does not send stops first |
+| `stops_not_taken` | int32 | How many stops the server wrote that no good status read has shown taken (their send returned with `acknowledged` false or unset), plus each stop lost with the command helper (counting 1 until a stop written after it has been taken). 0 when every one has been shown taken. While it is above 0, commands that are not stops are held and then refused (see [Stops](#stops)). A reconnect to the same LinuxCNC keeps it; should a reconnect (rare, see [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)) find an echo serial that went backwards (a LinuxCNC that started again), it is cleared |
 
 **Behavior:**
 
@@ -1365,7 +1394,9 @@ Query signals matching a glob pattern.
 rpc QuerySignals(QuerySignalsCommand) returns (QuerySignalsResponse)
 ```
 
-Same pattern as QueryPins, returns `HalSignalInfo[]`.
+Same pattern as QueryPins, returns `HalSignalInfo[]`. `readers` is always
+empty and `reader_count` always 0: LinuxCNC's `hal` module does not say which
+pins read a signal. `driver` names the pin that drives it.
 
 ---
 
@@ -1417,7 +1448,9 @@ rpc StreamStatus(HalStreamStatusRequest) returns (stream HalSystemStatus)
 
 The stream ends as soon as the client cancels or disconnects. `has_writer` is
 refreshed every 2 seconds, not with every update. If HAL cannot be read five
-times in a row, the stream ends with `INTERNAL` and the cause.
+times in a row, the stream ends with `INTERNAL` and the cause. A stream
+beyond the server's limit of streams and `WaitComplete` calls in progress (26
+with the default 32 workers) is refused with `RESOURCE_EXHAUSTED`.
 
 ---
 
@@ -1455,6 +1488,7 @@ disconnects.
 |------|-----------|
 | `INVALID_ARGUMENT` | No names, more than 1000 different names, or a name that cannot be read when the watch starts |
 | `INTERNAL` | HAL could not be read when the watch started, or a watched name could not be read in five polls in a row (it was removed, for example). The message names an item that failed. Changes of the other names are still sent until then |
+| `RESOURCE_EXHAUSTED` | The server's limit of streams and `WaitComplete` calls in progress is reached (26 with the default 32 workers; see [Thread Pool](server.md#thread-pool)). Try again when one has ended |
 
 ---
 
@@ -1639,6 +1673,7 @@ message SpindleStatus {
   bool enabled = 4;
   double speed = 6;       // Commanded RPM
   double override = 7;    // Override scale
+  // ... additional fields
 }
 ```
 
