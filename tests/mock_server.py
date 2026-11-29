@@ -1079,28 +1079,22 @@ class MockHalServicer(hal_pb2_grpc.HalServiceServicer):
 SHUTDOWN_POLL_INTERVAL = 0.05  # seconds
 
 
-# Worker threads of the mock gRPC server, as many as the real server has.
-MOCK_GRPC_WORKERS = 10
+# Worker threads of the mock gRPC server, as many as the real server's
+# general pool has by default. The mock has this one pool for every call:
+# no command pool and no budget for streams (see call_budget in the server).
+MOCK_GRPC_WORKERS = 32
 
 # Largest request the mock gRPC server takes, as the real server: the upload
 # cap of 10 MiB plus 1 MiB. Without it gRPC's default of 4 MiB would refuse
 # requests that the WebSocket bridge in front of the mock forwards.
 MOCK_MAX_RECEIVE_MESSAGE_BYTES = 10 * 1024 * 1024 + 1024 * 1024
 
-# Workers the mock's WebSocket bridge never fills with streams and
-# WaitComplete calls, and of those, the ones its short calls never take. The
-# same numbers as in the real server.
-MOCK_WORKERS_KEPT_FOR_SHORT_CALLS = 4
-MOCK_WORKERS_KEPT_FREE_OF_BRIDGE_CALLS = 1
-
-# Streams and WaitComplete calls the mock's WebSocket bridge forwards at once.
-MOCK_WEBSOCKET_LONG_RUNNING_CALLS = MOCK_GRPC_WORKERS - MOCK_WORKERS_KEPT_FOR_SHORT_CALLS
-
-# Other calls, SendCommand excluded, the mock's WebSocket bridge has in flight
-# at once. With the long-running calls they take at most all workers but one.
-MOCK_WEBSOCKET_SHORT_CALLS = (
-    MOCK_WORKERS_KEPT_FOR_SHORT_CALLS - MOCK_WORKERS_KEPT_FREE_OF_BRIDGE_CALLS
-)
+# Streams and WaitComplete calls the mock's WebSocket bridge forwards at
+# once, and the other calls, SendCommand excluded, it has in flight at once:
+# the numbers the real server gives its bridge with its default 32 workers
+# (server.websocket_call_limits; test_server_options keeps them equal).
+MOCK_WEBSOCKET_LONG_RUNNING_CALLS = 13
+MOCK_WEBSOCKET_SHORT_CALLS = 3
 
 
 def create_server(

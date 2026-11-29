@@ -246,7 +246,9 @@ paths:
   and Node tests share one fixture. Both lines carry the port actually bound, so `--port 0
   --websocket-port 0` works; the bridge's target is `websocket_grpc_target(--host, bound
   port)`, and its limits are `MOCK_WEBSOCKET_LONG_RUNNING_CALLS` and
-  `MOCK_WEBSOCKET_SHORT_CALLS` (6 and 3, derived as in the server).
+  `MOCK_WEBSOCKET_SHORT_CALLS` (13 and 3, what the real server's `websocket_call_limits`
+  gives with its default 32 workers; the mock itself has one pool of 32 threads, no command
+  pool and no stream budget).
   `packages/node/src/__tests__/websocket.test.ts` starts it with `--host 127.0.0.1 --port 0
   --websocket-port 0`. Its signal handler only appends to a list and the main thread polls
   it every `SHUTDOWN_POLL_INTERVAL` (0.05 s), then closes the bridge and calls

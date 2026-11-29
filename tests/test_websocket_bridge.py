@@ -43,6 +43,13 @@ from websockets.sync.server import serve as serve_websocket
 import mock_server
 from linuxcnc_pb import hal_pb2, hal_pb2_grpc, linuxcnc_pb2, linuxcnc_pb2_grpc, websocket_pb2
 from linuxcnc_grpc import websocket_bridge
+from linuxcnc_grpc.call_budget import (
+    CommandPoolRouter,
+    LongLivedCallBudget,
+    new_command_pool,
+    worker_budget,
+)
+from linuxcnc_grpc.health_service import HealthServicer
 from linuxcnc_grpc.websocket_bridge import (
     DEFAULT_MAX_MESSAGE_BYTES,
     MAX_COMMAND_REQUEST_BYTES,
@@ -246,23 +253,43 @@ def no_threads_left_behind():
     assert threads_started_by_a_test() == []
 
 
-# Worker threads of the real server (`create_server`'s default).
-REAL_SERVER_WORKER_COUNT = 10
+# General worker threads of the real server (`create_server`'s default,
+# `server.DEFAULT_MAX_WORKERS`).
+REAL_SERVER_WORKER_COUNT = 32
 
-# Streams and WaitCompletes a bridge forwards at once unless told otherwise.
-DEFAULT_LONG_RUNNING_LIMIT = 6
+# Streams and WaitCompletes a bridge forwards at once unless told otherwise:
+# half of what the real server allows with its default workers.
+DEFAULT_LONG_RUNNING_LIMIT = 13
 
 
 @contextlib.contextmanager
-def running_grpc_backend(worker_count):
-    """The mock gRPC server on a free port: (servicer, "127.0.0.1:<port>")."""
+def running_grpc_backend(worker_count, built_like_the_real_server=False):
+    """
+    The mock gRPC server on a free port: (servicer, "127.0.0.1:<port>").
+
+    With `built_like_the_real_server` it has what `create_server` gives the
+    real one for `worker_count` workers (call_budget): SendCommand in a
+    command pool of its own, the limit on streams and WaitComplete calls, and
+    the server's health servicer with its limit on watchers. The mock
+    servicer has no limit on commands, so commands that are not stops can
+    take every thread of the command pool.
+    """
     linuxcnc_servicer = BridgeTestLinuxCNCServicer()
     grpc_workers = futures.ThreadPoolExecutor(
         max_workers=worker_count,
         thread_name_prefix=GRPC_BACKEND_THREAD_NAME,
     )
+    command_pool = None
+    interceptors = []
+    if built_like_the_real_server:
+        budget = worker_budget(worker_count)
+        command_pool = new_command_pool(budget.command_workers)
+        interceptors = [
+            CommandPoolRouter(command_pool), LongLivedCallBudget(budget.long_lived_calls)
+        ]
     grpc_server = grpc.server(
         grpc_workers,
+        interceptors=interceptors,
         options=[("grpc.max_receive_message_length", GRPC_RECEIVE_LIMIT_BYTES)],
     )
     # Blocking Watch: grpcio-health-checking's default (non-blocking) Watch
@@ -273,7 +300,10 @@ def running_grpc_backend(worker_count):
     # within 100 tries with 8 threads, no bridge involved), and the backend
     # never stops. That is not the bridge's to test here; the random test
     # below starts and cancels Health/Watch through it.
-    health_servicer = health.HealthServicer(experimental_non_blocking=False)
+    if built_like_the_real_server:
+        health_servicer = HealthServicer(max_concurrent_watchers=budget.health_watchers)
+    else:
+        health_servicer = health.HealthServicer(experimental_non_blocking=False)
     health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
     health_pb2_grpc.add_HealthServicer_to_server(health_servicer, grpc_server)
     linuxcnc_pb2_grpc.add_LinuxCNCServiceServicer_to_server(linuxcnc_servicer, grpc_server)
@@ -287,6 +317,8 @@ def running_grpc_backend(worker_count):
         grpc_server.stop(grace=0).wait()
         # Stopping the server leaves its worker threads running.
         grpc_workers.shutdown(wait=True)
+        if command_pool is not None:
+            command_pool.shutdown(wait=True)
 
 
 @pytest.fixture
@@ -297,12 +329,15 @@ def grpc_backend(no_threads_left_behind):
 
 
 @pytest.fixture
-def ten_worker_bridge(no_threads_left_behind):
+def real_server_bridge(no_threads_left_behind):
     """
-    A backend with as many workers as the real server and a bridge with its
-    default limits in front of it: (servicer, bridge, "127.0.0.1:<port>").
+    A backend built like the real server with its default workers, and a
+    bridge with its default limits (the ones the real server gives its
+    bridge) in front of it: (servicer, bridge, "127.0.0.1:<port>").
     """
-    with running_grpc_backend(REAL_SERVER_WORKER_COUNT) as (servicer, grpc_target):
+    with running_grpc_backend(
+        REAL_SERVER_WORKER_COUNT, built_like_the_real_server=True
+    ) as (servicer, grpc_target):
         bridge = WebSocketBridge(grpc_target, "127.0.0.1", 0)
         bridge.start()
         try:
@@ -1361,10 +1396,10 @@ class TestShortCallsWait:
     """A short call that finds every place taken waits in the bridge."""
 
     def test_eight_calls_at_once_on_one_connection_are_all_answered(
-        self, ten_worker_bridge
+        self, real_server_bridge
     ):
         """A page that asks eight things when it loads gets eight answers."""
-        servicer, bridge, _ = ten_worker_bridge
+        servicer, bridge, _ = real_server_bridge
         servicer.hold_status.set()
         with open_raw_connection(bridge) as raw_connection:
             for call_id in range(1, 9):
@@ -1384,9 +1419,9 @@ class TestShortCallsWait:
             assert server_frames[-1].end.status_code == 0
 
     def test_eight_calls_at_once_on_each_of_two_connections_are_all_answered(
-        self, ten_worker_bridge
+        self, real_server_bridge
     ):
-        servicer, bridge, _ = ten_worker_bridge
+        servicer, bridge, _ = real_server_bridge
         servicer.hold_status.set()
         with open_raw_connection(bridge) as first_connection, \
                 open_raw_connection(bridge) as second_connection:
@@ -3598,14 +3633,14 @@ class TestCancelAndLeaving:
 
 class TestReservedCapacity:
     def test_send_command_is_answered_while_streams_and_waits_fill_the_bridge(
-        self, ten_worker_bridge
+        self, real_server_bridge
     ):
         """
-        Three pages ask for 24 streams and WaitCompletes; the server has 10
-        worker threads. A stop from a fourth page and from a native gRPC
+        Three pages ask for 24 streams and WaitCompletes, more than the
+        bridge forwards. A stop from a fourth page and from a native gRPC
         client must still be answered at once.
         """
-        servicer, bridge, grpc_target = ten_worker_bridge
+        servicer, bridge, grpc_target = real_server_bridge
         greedy_connections = [open_raw_connection(bridge) for _ in range(3)]
         frames_of_greedy_connections = []
 
@@ -3640,7 +3675,7 @@ class TestReservedCapacity:
                     for server_frame in list(frames_of_greedy_connections)
                 )
 
-            # 24 asked for, 6 forwarded, 18 refused.
+            # 24 asked for, 13 forwarded, 11 refused.
             long_running_limit = DEFAULT_LONG_RUNNING_LIMIT
             assert wait_until(
                 lambda: refused_call_count() == 24 - long_running_limit, PROMPT_SECONDS
@@ -3666,7 +3701,9 @@ class TestReservedCapacity:
                 for server_frame in frames_of_greedy_connections
                 if server_frame.WhichOneof("kind") == "end"
             }
-            assert all("the limit is 6" in message for message in refusal_messages)
+            assert all(
+                f"the limit is {long_running_limit}" in message for message in refusal_messages
+            )
         finally:
             for raw_connection in greedy_connections:
                 with contextlib.suppress(Exception):
@@ -3675,10 +3712,12 @@ class TestReservedCapacity:
                 if collector.ident is not None:
                     collector.join(STEP_TIMEOUT_SECONDS)
 
-    def test_ten_waits_do_not_keep_a_stop_from_being_answered(self, ten_worker_bridge):
-        servicer, bridge, _ = ten_worker_bridge
+    def test_more_waits_than_the_bridge_forwards_do_not_keep_a_stop_from_being_answered(
+        self, real_server_bridge
+    ):
+        servicer, bridge, _ = real_server_bridge
         with open_raw_connection(bridge) as raw_connection:
-            for call_id in range(1, 11):
+            for call_id in range(1, DEFAULT_LONG_RUNNING_LIMIT + 5):
                 send_start(raw_connection, call_id, WAIT_COMPLETE_METHOD, blocking_wait_request())
             for _ in range(DEFAULT_LONG_RUNNING_LIMIT):
                 assert servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
@@ -3697,15 +3736,15 @@ class TestReservedCapacity:
             assert not servicer.blocked_wait_started.acquire(timeout=0.2)
 
     def test_stop_finds_a_worker_while_waits_and_slow_short_calls_fill_the_bridge(
-        self, ten_worker_bridge
+        self, real_server_bridge
     ):
         """
-        Six WaitCompletes and short calls whose handlers do not return (a
+        WaitCompletes and short calls whose handlers do not return (a
         ReadFile on storage that does not answer) fill every place the
         bridge has. A stop through the bridge and one on the gRPC port must
-        still find a worker of the ten.
+        still find a worker: they run in the server's command pool.
         """
-        servicer, bridge, grpc_target = ten_worker_bridge
+        servicer, bridge, grpc_target = real_server_bridge
         servicer.hold_status.set()
         with open_raw_connection(bridge) as busy_connection, \
                 open_raw_connection(bridge) as stopping_connection:
@@ -3713,7 +3752,7 @@ class TestReservedCapacity:
                 send_start(busy_connection, call_id, WAIT_COMPLETE_METHOD, blocking_wait_request())
             for _ in range(DEFAULT_LONG_RUNNING_LIMIT):
                 assert servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
-            for call_id in range(11, 19):
+            for call_id in range(101, 109):
                 send_start(busy_connection, call_id, GET_STATUS_METHOD)
             for _ in range(bridge.max_short_calls):
                 assert servicer.status_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
@@ -3739,7 +3778,7 @@ class TestReservedCapacity:
             assert not servicer.status_received.acquire(timeout=0)
 
     def test_long_running_slot_is_free_again_soon_after_its_call_was_cancelled(
-        self, ten_worker_bridge, monkeypatch
+        self, start_bridge, monkeypatch
     ):
         """
         Not at once: the handler of a cancelled call holds its worker thread
@@ -3749,8 +3788,8 @@ class TestReservedCapacity:
         monkeypatch.setattr(
             websocket_bridge, "LONG_RUNNING_SLOT_LINGER_SECONDS", linger_seconds
         )
-        servicer, bridge, _ = ten_worker_bridge
-        long_running_limit = DEFAULT_LONG_RUNNING_LIMIT
+        long_running_limit = 6
+        bridge = start_bridge(max_long_running_calls=long_running_limit)
         resource_exhausted = status_code_number(grpc.StatusCode.RESOURCE_EXHAUSTED)
         with open_raw_connection(bridge) as first_connection, \
                 open_raw_connection(bridge) as second_connection:
@@ -3779,7 +3818,7 @@ class TestReservedCapacity:
             assert receive_frame(second_connection).WhichOneof("kind") == "headers"
 
     def test_cancelled_streams_started_over_and_over_do_not_take_every_worker(
-        self, ten_worker_bridge
+        self, real_server_bridge
     ):
         """
         Clients that start a stream and cancel it, again and again, as fast
@@ -3787,7 +3826,7 @@ class TestReservedCapacity:
         and the streams running never add up to more than the bridge's limit,
         so the server's other workers stay free for a stop.
         """
-        servicer, bridge, grpc_target = ten_worker_bridge
+        servicer, bridge, grpc_target = real_server_bridge
         stop_cycling = threading.Event()
 
         def start_and_cancel_streams():
@@ -5913,9 +5952,9 @@ class TestClientOverTls:
 class TestRandomStartsAndCancels:
     @pytest.mark.parametrize("random_seed", [0, 1])
     def test_every_call_gets_frames_in_order_and_exactly_one_end(
-        self, ten_worker_bridge, random_seed
+        self, real_server_bridge, random_seed
     ):
-        _, bridge, _ = ten_worker_bridge
+        _, bridge, _ = real_server_bridge
         self.check_random_starts_and_cancels(bridge, random_seed)
 
     @pytest.mark.parametrize("random_seed", [2, 3])

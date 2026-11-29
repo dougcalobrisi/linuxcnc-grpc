@@ -20,7 +20,7 @@ import signal
 import time
 import sys
 import threading
-from typing import Callable
+from typing import Callable, NamedTuple
 from urllib.parse import urlsplit
 
 import grpc
@@ -31,6 +31,7 @@ from .call_budget import (
     STOP_WORKERS_RESERVED,
     CommandPoolRouter,
     LongLivedCallBudget,
+    WorkerBudget,
     new_command_pool,
     new_general_pool,
     worker_budget,
@@ -92,26 +93,55 @@ def command_limit(max_workers: int) -> int:
 # finishes stopping must not keep the process from exiting.
 SHUTDOWN_WAIT_TIMEOUT = 15.0  # seconds
 
-# Worker threads of the gRPC server. A stream or a WaitComplete holds one for
-# as long as it runs.
-GRPC_WORKER_THREADS = 10
-# Workers the WebSocket bridge never fills with streams and WaitComplete
-# calls, so that a SendCommand (a stop) and other short calls find one free.
-WORKERS_KEPT_FOR_SHORT_CALLS = 4
-# Streams and WaitComplete calls the WebSocket bridge forwards at once, over
-# all its connections.
-WEBSOCKET_LONG_RUNNING_CALLS = GRPC_WORKER_THREADS - WORKERS_KEPT_FOR_SHORT_CALLS
-# Of the workers kept for short calls, those the bridge's own short calls
-# never take: a short call can hold its worker as long as a stream (a
-# ReadFile on storage that does not answer), and a SendCommand, which the
-# bridge never holds back, must still find a worker when every place of the
-# bridge is taken.
-WORKERS_KEPT_FREE_OF_BRIDGE_CALLS = 1
-# Other calls, SendCommand excluded, the WebSocket bridge has in flight at
-# once, over all its connections; further ones wait in the bridge. Together
-# with the long-running calls they leave WORKERS_KEPT_FREE_OF_BRIDGE_CALLS
-# workers free.
-WEBSOCKET_SHORT_CALLS = WORKERS_KEPT_FOR_SHORT_CALLS - WORKERS_KEPT_FREE_OF_BRIDGE_CALLS
+# Short calls (neither a stream, a WaitComplete nor a SendCommand) the
+# WebSocket bridge has in flight at once, over all its connections, when the
+# general pool has room for that many; further ones wait in the bridge.
+WEBSOCKET_SHORT_CALLS = 3
+
+
+class WebSocketCallLimits(NamedTuple):
+    """What the WebSocket bridge may have in flight at once (see websocket_call_limits)."""
+
+    long_running_calls: int
+    short_calls: int
+
+
+def websocket_call_limits(budget: WorkerBudget, max_workers: int) -> WebSocketCallLimits:
+    """
+    The limits of the WebSocket bridge in front of a server built with
+    `max_workers` general worker threads, whose budget is `budget`
+    (`create_server` records both on the server it returns).
+
+    The bridge's calls are calls of the gRPC server like any other client's:
+    SendCommand runs in the command pool, where the bridge has no limit of
+    its own, and everything else in the general pool, where the server
+    refuses a stream or WaitComplete beyond `budget.long_lived_calls`.
+
+    * Long-running calls (streams, health Watch included, and WaitComplete):
+      half of `budget.long_lived_calls`, so that native gRPC clients keep a
+      share of it however many pages are open; at least 1 when the server
+      allows any. 13 with the default 32 workers, 2 with 10.
+    * Short calls: WEBSOCKET_SHORT_CALLS, or as many as leave one general
+      thread free when the bridge's long-running calls and the server's
+      health watchers are all in progress:
+
+          long-running + short + budget.health_watchers <= max_workers - 1
+
+      3 from 7 workers on, 2 with 6 and 5, 1 with 4, 3 and 2.
+
+    Raises ValueError when not even one short call fits (1 worker).
+    """
+    long_running_calls = min(budget.long_lived_calls, max(1, budget.long_lived_calls // 2))
+    short_calls = min(
+        WEBSOCKET_SHORT_CALLS,
+        max_workers - 1 - budget.health_watchers - long_running_calls,
+    )
+    if short_calls < 1:
+        raise ValueError(
+            f"The WebSocket bridge needs a server with at least 2 worker threads "
+            f"(max_workers is {max_workers})"
+        )
+    return WebSocketCallLimits(long_running_calls, short_calls)
 
 # The default ports browsers leave out of the Origin header.
 _DEFAULT_PORT_BY_SCHEME = {"http": 80, "https": 443, "ws": 80, "wss": 443, "ftp": 21}
@@ -210,7 +240,10 @@ def create_server(
     collected.
 
     The returned server's `bound_port` attribute is the port it listens on,
-    which is the one chosen when `port` is 0.
+    which is the one chosen when `port` is 0. Its `max_workers` and
+    `worker_budget` attributes are the number of general worker threads and
+    how they are shared (call_budget.worker_budget), which serve() sizes the
+    WebSocket bridge's limits from (websocket_call_limits).
     """
     # Refused before anything is built (see nml_file for the range).
     status_read_timeout = checked_status_read_timeout(status_read_timeout)
@@ -374,6 +407,8 @@ def create_server(
         # nothing on it), so the port is only taken once nothing else can
         # fail. A bad address or a port in use fails here, and the cleanup
         # below stops what was built.
+        server.max_workers = max_workers
+        server.worker_budget = budget
         server.bound_port = server.add_insecure_port(address)
     except BaseException:
         # No server will be returned, so nothing else would ever stop the
@@ -812,14 +847,19 @@ def serve(
 
         # After the gRPC server: the bridge forwards every call to its port.
         if websocket_bridge_class is not None:
+            # From the server as it was built, so the bridge never forwards
+            # more than the server's own budget leaves room for.
+            bridge_call_limits = websocket_call_limits(
+                server.worker_budget, server.max_workers
+            )
             websocket_bridge = websocket_bridge_class(
                 grpc_target=websocket_grpc_target(host, grpc_port),
                 host=host if websocket_host is None else websocket_host,
                 port=websocket_port,
                 allowed_origins=websocket_origins,
                 max_message_bytes=MAX_RECEIVE_MESSAGE_BYTES + WEBSOCKET_ENVELOPE_BYTES,
-                max_long_running_calls=WEBSOCKET_LONG_RUNNING_CALLS,
-                max_short_calls=WEBSOCKET_SHORT_CALLS,
+                max_long_running_calls=bridge_call_limits.long_running_calls,
+                max_short_calls=bridge_call_limits.short_calls,
             )
             websocket_bridge.start()
             logger.info(f"WebSocket bridge on port {websocket_bridge.bound_port}")

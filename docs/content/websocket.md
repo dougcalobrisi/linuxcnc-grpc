@@ -400,18 +400,22 @@ between gRPC versions.
 
 A page that makes many calls at once gets them answered a few at a time,
 with up to 64 calls of one connection waiting for their turn. The bridge
-limits what it forwards to the gRPC server: the streams, `WaitComplete`
-calls and short calls it has in flight take at most 9 of the server's 10
-worker threads, and none of its limits holds back a `SendCommand`. That does
-not make a stop certain to find a free worker: commands and short calls the
-client gave up on are not counted (see the known limits below).
+limits what it forwards to the gRPC server, and none of its limits holds
+back a `SendCommand`. Its calls are calls of the gRPC server like any other
+client's, so the server's own limits apply to them as well (see
+[Thread Pool](server.md#thread-pool)): the server runs `SendCommand` on
+threads of its own, where it keeps two for stops, and it refuses a stream or
+`WaitComplete` beyond its own total (26 by default), whoever asks. The
+numbers below are for the server's default of 32 worker threads; the bridge
+takes its two limits on calls in flight from the number the server was built
+with.
 
 | Limit | Value | Over it |
 |-------|-------|---------|
 | Short calls in flight, over all connections: every call that is not a stream, not `WaitComplete` and not `LinuxCNCService.SendCommand` | 3 | The call waits its turn (see below) |
 | Short calls waiting for their turn, per connection | 64 | The new call ends with `RESOURCE_EXHAUSTED` ("Too many calls of this connection are waiting in the WebSocket bridge (the limit is 64)"), answered 50 ms later |
 | Bytes of the requests waiting for their turn, per connection | the message size below (11,535,360 bytes); one request may always wait, whatever its size | The new call ends with `RESOURCE_EXHAUSTED` ("The requests of this connection that are waiting in the WebSocket bridge would take more than 11535360 bytes"), answered 50 ms later |
-| Streams and `WaitComplete` calls in flight, over all connections | 6 | The new call ends with `RESOURCE_EXHAUSTED` ("Too many streams and WaitComplete calls through the WebSocket bridge (the limit is 6)"), answered 50 ms later |
+| Streams and `WaitComplete` calls in flight, over all connections | 13 | The new call ends with `RESOURCE_EXHAUSTED` ("Too many streams and WaitComplete calls through the WebSocket bridge (the limit is 13)"), answered 50 ms later |
 | Streams in flight per connection | 4 | The new stream ends with `RESOURCE_EXHAUSTED` ("Too many streams on this connection (the limit is 4)") |
 | `LinuxCNCService.SendCommand` calls per connection that gRPC has not answered yet | 256 | The new `SendCommand` ends with `RESOURCE_EXHAUSTED` ("Too many SendCommand calls on this connection (the limit is 256)"), unless it only stops something (E-stop, machine off, abort, pause, jog stop, spindle off): that is always forwarded |
 | Request of a `LinuxCNCService.SendCommand` | 64 KiB | The call ends with `RESOURCE_EXHAUSTED` and is not forwarded |
@@ -443,20 +447,34 @@ client gave up on are not counted (see the known limits below).
     upload can always wait.
 - **`LinuxCNCService.SendCommand` never waits.** It does not count towards
   the short calls or the long-running calls, so none of the bridge's counts
-  holds up or refuses a stop, however many other calls there are. (It still
-  needs a free worker on the gRPC server; see the known limits below.) Its
-  own limit counts commands gRPC has not answered yet, not answers the
+  holds up or refuses a stop, however many other calls there are. On the
+  server it runs on the threads kept for `SendCommand`, apart from every
+  other call, and the server's limit on commands that are not stops (14 in
+  progress by default, over all clients) applies to it: one more is answered
+  `RCS_ERROR` with `not_sent` true, and a stop never is. The bridge's own
+  limit counts commands gRPC has not answered yet, not answers the
   client has not read, and never refuses a command that only stops
   something. (The HAL service's `SendCommand` is an ordinary short call.)
-- **Each stream and each `WaitComplete` holds one of the gRPC server's worker
-  threads (10) for as long as it runs**, because the bridge forwards it as a
-  gRPC call. The bridge lets at most 6 of them run at once, over all its
-  connections, so 4 workers stay free. Its short calls take at most 3 of
-  those, because a short call can hold its worker as long as a stream (a
-  `ReadFile` or `UploadFile` on storage that does not answer does not
-  return), and the last one is left for a `SendCommand`. A stream or `WaitComplete` that was cancelled or passed its
+- **Each stream and each `WaitComplete` holds one of the gRPC server's
+  general worker threads (32 by default) for as long as it runs**, because
+  the bridge forwards it as a gRPC call. The server allows 26 of them at
+  once, gRPC clients and web pages together, and the bridge forwards at most
+  half of that, 13, over all its connections, so that gRPC clients keep a
+  share however many pages are open. When gRPC clients hold more than the
+  other half, a stream or `WaitComplete` through the bridge can also be
+  refused by the server itself, with `RESOURCE_EXHAUSTED` ("The server's
+  limit of 26 streams and WaitComplete calls in progress is reached; try
+  again when one has ended"). The bridge's short calls are limited to 3
+  because a short call can hold its thread as long as a stream (a `ReadFile`
+  or `UploadFile` on storage that does not answer does not return). With
+  the server's 4 health watchers, the bridge's 13 and 3 leave 12 of the 32
+  general threads to gRPC clients. On a server built with another number of
+  workers (`create_server(max_workers=n)`) the bridge forwards half of the
+  streams and `WaitComplete` calls that server allows (2 of 4 with 10
+  workers), and fewer than 3 short calls with 6 workers or fewer. A stream
+  or `WaitComplete` that was cancelled or passed its
   deadline keeps its place for 0.3 seconds more, the time the server's
-  handler takes to notice and give its worker back. Open only the streams a
+  handler takes to notice and give its thread back. Open only the streams a
   page needs and cancel them when it no longer does. A stream or
   `WaitComplete` that finds no place is refused; it does not wait.
 - **Refusals for the limit on streams and `WaitComplete` calls and for the
@@ -480,8 +498,11 @@ client gave up on are not counted (see the known limits below).
 
 **Measured stop latency.** However many calls the pages make, only 3 short
 calls reach the gRPC server at once, so a stop does not queue behind the
-others. Measured on macOS against the mock server, with 20 stops sent while
-the flood ran (median / maximum):
+others. Measured on macOS against the mock server, which has one pool of
+worker threads for every call (10 threads when this was measured, with the
+bridge forwarding 6 streams and `WaitComplete` calls and 3 short calls; it
+has not been measured again with the real server's separate threads for
+`SendCommand`), with 20 stops sent while the flood ran (median / maximum):
 
 | Flood through the bridge | Stop through the bridge | Stop on the gRPC port at the same time |
 |--------------------------|-------------------------|----------------------------------------|
@@ -501,43 +522,32 @@ connection, at about 11 MiB, but not over the whole bridge: 64 connections
 can hold about 740 MB of waiting uploads between them. Under a flood of
 uploads from 18 connections, the server process grew to 639 MB.
 
-**Known limit: calls made directly on the gRPC port are not counted.**
-The bridge counts only its own calls, and every RPC on the gRPC port draws
-on the same 10 worker threads. A client that holds streams on the gRPC port
-takes workers from the 4 the bridge's streams and `WaitComplete` calls leave
-to short calls and commands. With 4 `StreamErrors` held on the gRPC port and
-6 streams through the bridge, all 10 workers were taken, and a stop timed
-out after 5 seconds on both transports. A short call does the same: with 6
-streams and 3 short calls running through the bridge, one `ReadFile` on the
-gRPC port that is stuck on storage takes the tenth worker, and a stop sent
-after it waits in the gRPC server's queue. If gRPC clients and web pages use
-one server at the same time, keep the calls they hold together below 10.
-
-**Known limit: commands waiting for their turn hold workers.** The server
-sends commands to LinuxCNC one at a time, and a `SendCommand` waits for its
-turn in its handler, holding a worker. Neither the bridge nor the gRPC port
-limits commands over all clients (the bridge only allows 256 unanswered
-ones per connection), so while LinuxCNC takes a long time over a command
-(up to 5 seconds when its task does not answer), commands sent after it
-from any client can take every worker, and a stop sent later waits in the
-gRPC server's queue until one is free. A stop waits behind the command
-LinuxCNC is working on in any case (see
-[A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond)).
-Send commands one after the other and wait for each answer.
+**Calls made directly on the gRPC port are not counted by the bridge.** The
+bridge counts only its own calls. The server counts the streams and
+`WaitComplete` calls of all its clients together (26 by default) and refuses
+one more, so streams held on the gRPC port can use up the half the bridge
+does not take, and beyond that the bridge's half. They cannot take the
+threads a stop runs on: `SendCommand` has its own. What the server does not
+bound is described in [Thread Pool](server.md#thread-pool).
 
 **Known limit: a short call the client gave up on no longer counts.** When
 a short call is cancelled or its deadline passes, the bridge gives its place
 to the next call at once, but the server's handler of a unary call does not
 notice and runs to its end. Normally that takes milliseconds; a handler
-stuck on storage that does not answer keeps its worker, and short calls
-started and given up again and again can then take more workers than the
-bridge's 3 places.
+stuck on storage that does not answer keeps its general worker thread, and
+short calls started and given up again and again can then take more of them
+than the bridge's 3 places, and in the end all of them: other short calls
+and streams then wait, through the bridge and on the gRPC port. A
+`SendCommand` does not: it runs on its own threads.
 
 **Health `Watch` through the bridge.** The server runs at most 4
 `grpc.health.v1.Health/Watch` streams at a time, counting gRPC clients and
 web pages together; one more ends at once with `UNIMPLEMENTED` (see
 [Server Configuration](server.md)). A `Watch` through the bridge also counts
-as one of the bridge's 6 streams and `WaitComplete` calls.
+as one of the bridge's 13 streams and `WaitComplete` calls, although the
+server counts watchers apart from its 26 streams and `WaitComplete` calls:
+every stream the bridge forwards takes one of the bridge's stream threads,
+whatever kind it is.
 
 ### A client that reads slowly
 
@@ -598,7 +608,7 @@ method ("The request of N bytes is larger than the WebSocket bridge forwards
 for ... (the limit is N bytes)"), then the `SendCommand` limit for a
 `LinuxCNCService.SendCommand`, the stream limit of the connection for a
 stream, and last the bridge-wide limits: a stream or `WaitComplete` is
-refused when 6 are running, and a short call waits for its turn (refused
+refused when 13 are running, and a short call waits for its turn (refused
 only when its connection already has 64 calls waiting, or their requests
 would take more than the message size). A call handed on at once whose
 deadline has already passed is refused with `DEADLINE_EXCEEDED`. A refused

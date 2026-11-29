@@ -1791,27 +1791,21 @@ LinuxCNC task is not answering (see
 a waiting command whose client has gone gives its thread back within about a
 tenth of a second, unless it only stops something.
 
-Streams opened through the WebSocket bridge count too. The bridge
-forwards at most 6 streams and `WaitComplete` calls at once, over all its
-connections, and has at most 3 other calls in flight at once (more wait
-their turn; a `SendCommand` never waits), so those calls take at most 9 of
-the 10 workers.
+Streams opened through the WebSocket bridge count too: the bridge's calls
+are calls on the gRPC port like any other client's. The bridge forwards at
+most half of the streams and `WaitComplete` calls the server allows, over
+all its connections (13 of 26 with the default 32 workers, 2 of 4 with 10),
+so that gRPC clients keep a share, and has at most 3 other calls in flight
+at once (more wait their turn; fewer than 3 with 6 workers or fewer). It
+never holds back a `SendCommand`, which runs in the command pool under the
+limits above. A stream or `WaitComplete` through the bridge is refused by
+the bridge over its own limit, and by the server, like any client's, when
+the server's total is in use.
 
-That limit covers only calls through the bridge: every RPC on the gRPC port
-draws on the same workers and is not counted, so streams opened there, or a
-`ReadFile` there stuck on storage, take workers from the 4 the bridge's
-streams and `WaitComplete` calls leave free. With 4 `StreamErrors` held on the gRPC port and 6 streams through the
-bridge, all 10 workers were taken and a stop timed out after 5 seconds, on
-the gRPC port and through the bridge alike. When gRPC clients and web pages
-share a server, keep the streams they hold together below 10.
-
-Commands are not limited over all clients either. While LinuxCNC takes a
-long time over a command, `SendCommand` calls sent after it, from gRPC
-clients or through the bridge, each hold a worker while they wait for their
-turn, and enough of them leave none for a later stop. A short call through
-the bridge that was cancelled or passed its deadline is no longer counted by
-the bridge, although its handler runs on to its end. See
-[WebSocket Bridge limits](websocket.md#limits).
+A short call through the bridge that was cancelled or passed its deadline is
+no longer counted by the bridge, although its handler runs on to its end, so
+handlers stuck on storage can take general pool threads beyond the bridge's
+3. See [WebSocket Bridge limits](websocket.md#limits).
 
 ## Troubleshooting
 

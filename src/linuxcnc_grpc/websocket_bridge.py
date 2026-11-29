@@ -98,18 +98,23 @@ MAX_STREAMS_PER_CONNECTION = 4
 # bridge refuse one.
 MAX_COMMANDS_PER_CONNECTION = 256
 
-# Long-running calls (every server stream, and WaitComplete) the bridge
-# forwards at once, over all connections, when the caller gives no number.
-# Each holds a worker thread of the gRPC server for as long as it runs;
-# server.py passes a number that leaves some of its workers free.
-DEFAULT_MAX_LONG_RUNNING_CALLS = 6
+# Long-running calls (every server stream, health Watch included, and
+# WaitComplete) the bridge forwards at once, over all connections, when the
+# caller gives no number. Each holds a thread of the gRPC server's general
+# pool for as long as it runs, and the server refuses a stream or
+# WaitComplete beyond its own budget (call_budget: 26 with its default 32
+# workers), whoever asks. This is half of that, so native gRPC clients keep
+# a share however many pages are open; server.py passes the number that goes
+# with the server it built (websocket_call_limits).
+DEFAULT_MAX_LONG_RUNNING_CALLS = 13
 
 # Short calls (everything that is neither long-running nor a SendCommand) the
 # bridge has in flight at once, over all connections, when the caller gives no
-# number. Each can hold a worker thread of the gRPC server as long as it runs,
-# so server.py passes a number that, with the long-running calls, still leaves
-# a worker free for a SendCommand. A short call that finds no place waits in
-# the bridge and is handed on when one is free.
+# number. Each can hold a thread of the gRPC server's general pool as long as
+# it runs (a ReadFile on storage that does not answer), so they are few. A
+# short call that finds no place waits in the bridge and is handed on when
+# one is free. SendCommand is not counted: it runs in the server's command
+# pool, where the server keeps threads for stops.
 DEFAULT_MAX_SHORT_CALLS = 3
 
 # Short calls of one connection that may wait in the bridge for a place. One
@@ -1755,17 +1760,19 @@ class WebSocketBridge:
         max_message_bytes: Largest WebSocket message accepted, and the send
             and receive limit of the channel to the gRPC server. Only an
             UploadFile request may be that large (see `max_request_bytes`).
-        max_long_running_calls: Server streams and WaitComplete calls
-            forwarded at once, over all connections. Each holds a worker
-            thread of the gRPC server, so this must be smaller than the
-            server's number of workers for a SendCommand to find one free.
-            Default: `DEFAULT_MAX_LONG_RUNNING_CALLS`.
+        max_long_running_calls: Server streams (health Watch included) and
+            WaitComplete calls forwarded at once, over all connections. Each
+            holds a thread of the gRPC server's general pool, and the server
+            has a limit of its own for them, so this should be a share of
+            that limit (`server.websocket_call_limits`). Default:
+            `DEFAULT_MAX_LONG_RUNNING_CALLS`.
         max_short_calls: Other calls, SendCommand excluded, in flight at
             once, over all connections. One more waits in the bridge until a
             place is free, up to `MAX_WAITING_CALLS_PER_CONNECTION` per
-            connection. Each can hold a worker thread of the gRPC server too,
-            so this plus `max_long_running_calls` must be smaller than the
-            server's number of workers. Default: `DEFAULT_MAX_SHORT_CALLS`.
+            connection. Each can hold a thread of the gRPC server's general
+            pool too, so this, `max_long_running_calls` and the server's
+            health watchers together should leave one of them free.
+            Default: `DEFAULT_MAX_SHORT_CALLS`.
         max_connections: Connections at once. One more is refused with
             HTTP 503. Default: `DEFAULT_MAX_CONNECTIONS`.
         write_stall_timeout_seconds: A client that takes no data at all for

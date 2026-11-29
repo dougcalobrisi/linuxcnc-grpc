@@ -318,7 +318,9 @@ are in [Stops go first](server.md#stops-go-first).
 The streams (`StreamStatus`, `StreamErrors`, the HAL streams) and
 `WaitComplete` have a share of the general worker threads (26 at once with
 the default 32): one more is refused with `RESOURCE_EXHAUSTED` before it
-starts. Stops are never counted or refused for this. A client that floods
+starts. Through the [WebSocket bridge](websocket.md#limits) at most half of
+them run at once (13 by default), and one more is refused by the bridge,
+also with `RESOURCE_EXHAUSTED`. Stops are never counted or refused for this. A client that floods
 `SendCommand` faster than the server refuses the calls can still delay a stop
 (see [Thread Pool](server.md#thread-pool)).
 

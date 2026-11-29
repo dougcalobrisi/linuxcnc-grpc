@@ -8,6 +8,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from linuxcnc_grpc.call_budget import worker_budget
+
 
 def test_receive_limit_leaves_headroom_above_upload_cap():
     """A near-limit upload must reach UploadFile's size check, not die in the transport."""
@@ -122,6 +124,11 @@ class ServeRun:
         self.grpc_server.stop.side_effect = self._stop_grpc_server
         # What create_server() records: the port the server really listens on.
         self.grpc_server.bound_port = 54321
+        # And the workers it was built with, which the bridge's limits follow.
+        self.grpc_server.max_workers = server_module.DEFAULT_MAX_WORKERS
+        self.grpc_server.worker_budget = worker_budget(
+            server_module.DEFAULT_MAX_WORKERS
+        )
         self.bridge = MagicMock(name="bridge")
         self.bridge.start.side_effect = lambda: self.events.append("bridge.start")
         self.bridge.close.side_effect = lambda: self.events.append("bridge.close")
@@ -328,61 +335,110 @@ def test_create_server_records_the_port_it_bound(server_module):
         server.stop(grace=0).wait()
 
 
-def test_bridge_leaves_grpc_workers_free_for_short_calls(server_module):
-    """Streams and WaitCompletes through the bridge can never hold every worker."""
+def test_bridge_limits_come_from_the_server_that_was_built(server_module):
+    """serve() gives the bridge a share of the worker budget of the server it built."""
     import inspect
 
-    assert server_module.GRPC_WORKER_THREADS == 10
-    assert server_module.WORKERS_KEPT_FOR_SHORT_CALLS == 4
-    assert server_module.WEBSOCKET_LONG_RUNNING_CALLS == (
-        server_module.GRPC_WORKER_THREADS - server_module.WORKERS_KEPT_FOR_SHORT_CALLS
-    )
-    assert server_module.WEBSOCKET_LONG_RUNNING_CALLS == 6
     create_server_parameters = inspect.signature(server_module.create_server).parameters
-    assert create_server_parameters["max_workers"].default == server_module.GRPC_WORKER_THREADS
+    assert create_server_parameters["max_workers"].default == server_module.DEFAULT_MAX_WORKERS
+    default_budget = worker_budget(server_module.DEFAULT_MAX_WORKERS)
+    assert default_budget.long_lived_calls == 26
+    # Half of the server's streams and WaitComplete calls, so native gRPC
+    # clients keep the other half, and 3 short calls.
+    assert server_module.websocket_call_limits(
+        default_budget, server_module.DEFAULT_MAX_WORKERS
+    ) == (13, 3)
 
     serve_run = ServeRun(server_module)
     serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
 
     # serve() builds the server with the default number of workers and gives
-    # the bridge the number that goes with it.
+    # the bridge the numbers that go with it.
     assert "max_workers" not in serve_run.create_server.call_args.kwargs
     assert len(serve_run.create_server.call_args.args) == 2
-    assert serve_run.bridge_class.call_args.kwargs["max_long_running_calls"] == 6
-    # The bridge's long-running and short calls together leave a worker free
-    # for a SendCommand, which the bridge never holds back: a short call can
-    # hold its worker as long as a stream does.
-    assert server_module.WORKERS_KEPT_FREE_OF_BRIDGE_CALLS == 1
-    assert server_module.WEBSOCKET_SHORT_CALLS == (
-        server_module.WORKERS_KEPT_FOR_SHORT_CALLS
-        - server_module.WORKERS_KEPT_FREE_OF_BRIDGE_CALLS
-    )
-    assert server_module.WEBSOCKET_SHORT_CALLS == 3
-    assert (
-        server_module.WEBSOCKET_LONG_RUNNING_CALLS + server_module.WEBSOCKET_SHORT_CALLS
-        == server_module.GRPC_WORKER_THREADS - server_module.WORKERS_KEPT_FREE_OF_BRIDGE_CALLS
-    )
+    assert serve_run.bridge_class.call_args.kwargs["max_long_running_calls"] == 13
     assert serve_run.bridge_class.call_args.kwargs["max_short_calls"] == 3
     # A bridge built without the numbers (as the tests build theirs) has the
     # same ones.
     from linuxcnc_grpc import websocket_bridge
 
-    assert websocket_bridge.DEFAULT_MAX_LONG_RUNNING_CALLS == (
-        server_module.WEBSOCKET_LONG_RUNNING_CALLS
+    assert websocket_bridge.DEFAULT_MAX_LONG_RUNNING_CALLS == 13
+    assert websocket_bridge.DEFAULT_MAX_SHORT_CALLS == 3
+
+
+def test_bridge_limits_follow_the_budget_recorded_on_the_server(server_module):
+    """Not the default's numbers: what create_server recorded for its own worker count."""
+    serve_run = ServeRun(server_module)
+    serve_run.grpc_server.max_workers = 10
+    serve_run.grpc_server.worker_budget = worker_budget(10)
+    serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    assert serve_run.bridge_class.call_args.kwargs["max_long_running_calls"] == 2
+    assert serve_run.bridge_class.call_args.kwargs["max_short_calls"] == 3
+
+
+def test_create_server_records_its_worker_budget(server_module):
+    with patch.object(server_module, "LinuxCNCServiceServicer"), \
+            patch.object(server_module, "HalServiceServicer"):
+        server = server_module.create_server(host="127.0.0.1", port=0, max_workers=10)
+    try:
+        assert server.max_workers == 10
+        assert server.worker_budget == worker_budget(10) == (4, 4, 5, 3)
+    finally:
+        server.stop(grace=0).wait()
+
+
+@pytest.mark.parametrize(
+    "max_workers, expected_limits",
+    [(2, (0, 1)), (3, (1, 1)), (4, (1, 1)), (6, (1, 2)), (8, (1, 3)), (10, (2, 3)),
+     (12, (3, 3)), (32, (13, 3)), (64, (29, 3))],
+)
+def test_bridge_limits_for_each_worker_count(server_module, max_workers, expected_limits):
+    assert (
+        tuple(server_module.websocket_call_limits(worker_budget(max_workers), max_workers))
+        == expected_limits
     )
-    assert websocket_bridge.DEFAULT_MAX_SHORT_CALLS == server_module.WEBSOCKET_SHORT_CALLS
+
+
+@pytest.mark.parametrize("max_workers", range(2, 65))
+def test_bridge_limits_fit_the_servers_pools(server_module, max_workers):
+    """
+    The bridge's long-running calls are a share of the server's, and with its
+    short calls and the server's health watchers they leave a general worker
+    thread free.
+    """
+    budget = worker_budget(max_workers)
+    limits = server_module.websocket_call_limits(budget, max_workers)
+    assert 0 <= limits.long_running_calls <= budget.long_lived_calls
+    assert 1 <= limits.short_calls <= 3
+    assert (
+        limits.long_running_calls + limits.short_calls + budget.health_watchers
+        <= max_workers - 1
+    )
+    # Native clients keep a share of the streams whenever there are two.
+    if budget.long_lived_calls >= 2:
+        assert limits.long_running_calls < budget.long_lived_calls
+
+
+@pytest.mark.parametrize("max_workers", [1, 0])
+def test_bridge_limits_refuse_a_server_without_room_for_one_short_call(
+    server_module, max_workers
+):
+    with pytest.raises(ValueError, match="at least 2 worker threads"):
+        server_module.websocket_call_limits(worker_budget(max_workers), max_workers)
 
 
 def test_mock_server_wires_its_bridge_as_the_real_server_does(server_module):
     """The bridge in front of the mock gets the numbers the real server gives its bridge."""
     import mock_server
 
-    assert mock_server.MOCK_GRPC_WORKERS == server_module.GRPC_WORKER_THREADS
+    assert mock_server.MOCK_GRPC_WORKERS == server_module.DEFAULT_MAX_WORKERS
     assert mock_server.MOCK_MAX_RECEIVE_MESSAGE_BYTES == server_module.MAX_RECEIVE_MESSAGE_BYTES
     assert (
-        mock_server.MOCK_WEBSOCKET_LONG_RUNNING_CALLS == server_module.WEBSOCKET_LONG_RUNNING_CALLS
+        mock_server.MOCK_WEBSOCKET_LONG_RUNNING_CALLS, mock_server.MOCK_WEBSOCKET_SHORT_CALLS
+    ) == server_module.websocket_call_limits(
+        worker_budget(server_module.DEFAULT_MAX_WORKERS), server_module.DEFAULT_MAX_WORKERS
     )
-    assert mock_server.MOCK_WEBSOCKET_SHORT_CALLS == server_module.WEBSOCKET_SHORT_CALLS
 
 
 INVALID_WEBSOCKET_OPTIONS = [
