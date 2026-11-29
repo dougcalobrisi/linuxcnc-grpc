@@ -1264,6 +1264,13 @@ by `SIGSTOP` where it says so; raw output and scripts are not in the repository.
   6 s by a measuring hook, 14 jog starts held in their preparation, three E-stops 0.2 s apart,
   3 runs): the E-stops were written 2-57 ms after they were sent and all answered within 0.6 s,
   `acknowledged` unset; the jog starts were refused as overtaken.
+  One holder of that lock is the command ahead of the stop: it gives the turn back and then
+  makes its own blocking `acknowledged` read, at the moment the stop's call goes out. A test
+  that asserts a stop's `acknowledged` true must keep the two reads apart: hold the stop's own
+  call until the command ahead has answered (`answer_the_command_ahead_before_the_stop` and
+  `BlockingInProcessCommand.pass_the_block_to` in `tests/test_stop_priority.py`), and release
+  stops behind each other one at a time. Without that it fails about once in a few hundred runs
+  under load, with `acknowledged` unset.
 - **A dispatch the status cannot judge has an unknown outcome.** `_record_dispatch` with
   `accept_for_targeted_waits` false (another LinuxCNC's status, or LinuxCNC gone) also sets
   `_latest_outcome_unknown = WAIT_OUTCOME_NOT_JUDGED_MESSAGE`, in the success and the partial
