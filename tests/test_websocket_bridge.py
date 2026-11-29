@@ -4156,7 +4156,7 @@ class TestStartAndCloseOwnTheDescriptors:
         bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
         bridge._close_lock = OwnerRecordingLock()
         real_thread_start = threading.Thread.start
-        real_close_start_resources = websocket_bridge._close_start_resources
+        real_close_what_start_acquired = bridge._close_what_start_acquired
         closing_thread = threading.Thread(target=bridge.close, name="test-closer")
         rollback_owned_the_descriptors = []
 
@@ -4168,17 +4168,17 @@ class TestStartAndCloseOwnTheDescriptors:
             assert wait_until(lambda: "test-closer" in bridge._close_lock.threads_that_asked)
             raise RuntimeError("can't start new thread")
 
-        def close_start_resources_seen_by_the_test(*resources):
+        def close_what_start_acquired_seen_by_the_test():
             rollback_owned_the_descriptors.append(
                 bridge._close_lock.owner is threading.current_thread()
                 and not bridge._closing
             )
-            real_close_start_resources(*resources)
+            real_close_what_start_acquired()
 
         with monkeypatch.context() as patched:
             patched.setattr(threading.Thread, "start", start_closing_then_fail)
             patched.setattr(
-                websocket_bridge, "_close_start_resources", close_start_resources_seen_by_the_test
+                bridge, "_close_what_start_acquired", close_what_start_acquired_seen_by_the_test
             )
             with pytest.raises(RuntimeError, match="can't start new thread"):
                 bridge.start()
@@ -4187,6 +4187,184 @@ class TestStartAndCloseOwnTheDescriptors:
         assert not closing_thread.is_alive()
         assert rollback_owned_the_descriptors == [True]
         assert bridge_thread_names() == []
+
+    @pytest.mark.parametrize("failing_step", ["callable table", "accepting thread start"])
+    def test_close_after_an_interrupted_rollback_closes_what_start_opened(
+        self, grpc_backend, monkeypatch, failing_step
+    ):
+        """
+        The rollback of a failed start() is interrupted after it closed the
+        bridge's wake sender: the bridge still owns the rest, and close()
+        closes it.
+        """
+        free_port = a_free_port()
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", free_port)
+        wake_socket_pairs = []
+        real_socketpair = socket.socketpair
+        opened_channels = []
+        channel_close_counts = []
+        real_insecure_channel = grpc.insecure_channel
+
+        def recorded_socketpair(*arguments):
+            socket_pair = real_socketpair(*arguments)
+            wake_socket_pairs.append(socket_pair)
+            return socket_pair
+
+        def recorded_channel(*arguments, **options):
+            channel = real_insecure_channel(*arguments, **options)
+            real_channel_close = channel.close
+            channel_close_counts.append(0)
+
+            def counted_close():
+                channel_close_counts[-1] += 1
+                real_channel_close()
+
+            channel.close = counted_close
+            opened_channels.append(channel)
+            return channel
+
+        class MethodTableThatFails(dict):
+            def items(self):
+                raise RuntimeError("building the callable table failed")
+
+        real_thread_start = threading.Thread.start
+
+        def start_any_thread_but_the_accepting_one(thread):
+            if thread.name == "websocket-bridge":
+                raise RuntimeError("can't start new thread")
+            real_thread_start(thread)
+
+        real_socket_close = socket.socket.close
+        interruptions_left = [1]
+
+        def close_interrupted_after_the_wake_sender(open_socket):
+            real_socket_close(open_socket)
+            # The bridge's pair is the last one made: in `websockets` 17 the
+            # library makes one of its own first.
+            if interruptions_left[0] and open_socket is wake_socket_pairs[-1][1]:
+                interruptions_left[0] -= 1
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as patched:
+            patched.setattr(socket, "socketpair", recorded_socketpair)
+            patched.setattr(grpc, "insecure_channel", recorded_channel)
+            if failing_step == "callable table":
+                patched.setattr(
+                    bridge, "is_server_stream_by_method",
+                    MethodTableThatFails(bridge.is_server_stream_by_method),
+                )
+            else:
+                patched.setattr(
+                    threading.Thread, "start", start_any_thread_but_the_accepting_one
+                )
+            patched.setattr(socket.socket, "close", close_interrupted_after_the_wake_sender)
+            # `start_failure` keeps the failed frame alive: what it held must
+            # be closed, not just unreferenced.
+            with pytest.raises(KeyboardInterrupt) as start_failure:
+                bridge.start()
+        assert start_failure.value is not None
+        assert interruptions_left == [0]
+        assert channel_close_counts == [0]
+
+        # What is left belongs to close(), not to another start().
+        with pytest.raises(RuntimeError, match="call close"):
+            bridge.start()
+        bridge.close()
+
+        assert channel_close_counts == [1]
+        assert [
+            opened_socket.fileno()
+            for socket_pair in wake_socket_pairs
+            for opened_socket in socket_pair
+        ] == [-1] * (2 * len(wake_socket_pairs))
+        for attribute_name in ("shutdown_watcher", "shutdown_notifier"):
+            assert getattr(bridge._websocket_server, attribute_name, None) is None
+        with socket.create_server(("127.0.0.1", free_port)):
+            pass
+        bridge.close()
+        assert channel_close_counts == [1]
+        assert bridge_thread_names() == []
+
+    def test_rollback_whose_join_is_interrupted_keeps_the_sockets_until_accepting_ends(
+        self, grpc_backend, monkeypatch
+    ):
+        """
+        start() fails once the accepting thread runs, and the rollback's join
+        of it is interrupted (with is_alive() false, as on CPython 3.12). The
+        listening socket stays open until the thread has left select().
+        """
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", a_free_port())
+        accept_loop_in_select = threading.Event()
+        hold_the_accept_loop = threading.Event()
+        accept_loop_held = threading.Event()
+        let_the_accept_loop_go = threading.Event()
+
+        class SelectorHoldingTheAcceptLoop(selectors.DefaultSelector):
+            def select(self, timeout=None):
+                is_accept_loop = threading.current_thread().name == "websocket-bridge"
+                if is_accept_loop:
+                    accept_loop_in_select.set()
+                ready = super().select(timeout)
+                if is_accept_loop and hold_the_accept_loop.is_set():
+                    accept_loop_held.set()
+                    assert let_the_accept_loop_go.wait(STEP_TIMEOUT_SECONDS)
+                return ready
+
+        real_thread_start = threading.Thread.start
+        listening_sockets = []
+
+        def start_accepting_then_interrupt(thread):
+            real_thread_start(thread)
+            if thread.name != "websocket-bridge":
+                return
+            listening_sockets.append(bridge._listening_socket)
+            # The loop is in select() on the listening socket when start() fails.
+            assert accept_loop_in_select.wait(STEP_TIMEOUT_SECONDS)
+            hold_the_accept_loop.set()
+
+            def join_interrupted(timeout=None):
+                thread.is_alive = lambda: False
+                raise KeyboardInterrupt
+
+            thread.join = join_interrupted
+            raise KeyboardInterrupt
+
+        filenos_while_held = []
+
+        def watch_the_held_loop():
+            if not accept_loop_held.wait(STEP_TIMEOUT_SECONDS):
+                return
+            filenos_while_held.append(listening_sockets[0].fileno())
+            # Time for a rollback that does not wait to close it.
+            time.sleep(0.3)
+            filenos_while_held.append(listening_sockets[0].fileno())
+            let_the_accept_loop_go.set()
+
+        watcher = threading.Thread(target=watch_the_held_loop, name="test-watcher")
+        watcher.start()
+        try:
+            with monkeypatch.context() as patched:
+                patched.setattr(selectors, "DefaultSelector", SelectorHoldingTheAcceptLoop)
+                patched.setattr(threading.Thread, "start", start_accepting_then_interrupt)
+                with pytest.raises(KeyboardInterrupt):
+                    bridge.start()
+        finally:
+            let_the_accept_loop_go.set()
+            watcher.join(STEP_TIMEOUT_SECONDS)
+
+        assert len(filenos_while_held) == 2
+        assert -1 not in filenos_while_held
+        assert listening_sockets[0].fileno() == -1
+        # Undone completely: the bridge starts again.
+        bridge.start()
+        try:
+            with WebSocketClient(bridge_url(bridge)) as websocket_client_under_test:
+                LinuxCNCWebSocketStub(websocket_client_under_test).GetStatus(
+                    linuxcnc_pb2.GetStatusRequest()
+                )
+        finally:
+            bridge.close()
+        assert wait_until(lambda: bridge_thread_names() == [])
 
     def test_close_interrupted_while_the_accepting_thread_still_runs_keeps_its_sockets(
         self, grpc_backend, monkeypatch

@@ -283,11 +283,21 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   registered; a failed registration closes it and the next try builds a new one, so the loop
   always sees `close()` (`test_accepting_watches_both_sockets_after_a_registration_failed`).
   Accepted sockets are set blocking: on BSD and macOS they inherit the listening socket's mode.
-- **`start()`** keeps what it acquires (channel, listening socket, wake pair, callable table,
-  thread objects) in locals and closes all of it on any failure; the bridge owns it only once
-  all of it exists (`test_start_that_fails_after_binding_closes_every_descriptor`). A failure
+- **`start()`** puts what it opens (channel, listening socket and `websockets` server, wake
+  pair) into the bridge's fields as soon as each exists, and on any failure closes it from
+  there with `_close_what_start_acquired` (`test_start_that_fails_after_binding_closes_every_descriptor`).
+  That closes each one before clearing its field (`_close_listening_descriptors`, then the
+  channel, `_websocket_server` last), so a rollback that is interrupted leaves the rest owned
+  by the bridge: start() then refuses ("call close()") and close() closes it
+  (`test_close_after_an_interrupted_rollback_closes_what_start_opened`). A failure
   while starting the two threads is undone by `_undo_partial_start`, which joins only threads
-  that are alive. `Thread.start()` can be interrupted after it launched the thread, which then
+  that are alive. It reads the accepting thread's `is_alive()` before joining (an
+  interrupted join can leave it false), and if that thread was running waits for its
+  `accepting_ended` (up to `HANDLER_JOIN_TIMEOUT_SECONDS`) before closing the descriptors it
+  selects on, also when the join was interrupted; past that limit the bridge keeps the
+  thread and the descriptors for close()
+  (`test_rollback_whose_join_is_interrupted_keeps_the_sockets_until_accepting_ends`).
+  `Thread.start()` can be interrupted after it launched the thread, which then
   runs later; it is not waited for (its `ident` says nothing then). Instead the accept loop
   and the dispatcher end as soon as they are no longer `_accept_thread` /
   `_dispatcher_thread`, which the rollback clears in the same lock hold as the stop flags

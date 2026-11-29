@@ -2103,8 +2103,13 @@ class WebSocketBridge:
         with self._lock:
             if self._closing:
                 raise RuntimeError("The WebSocket bridge has been closed")
-            if self._websocket_server is not None:
+            if self._websocket_server is not None and self._accept_thread is not None:
                 raise RuntimeError("The WebSocket bridge has already been started")
+            if self._websocket_server is not None or self.channel is not None:
+                raise RuntimeError(
+                    "Undoing a failed start() of the WebSocket bridge was interrupted: "
+                    "call close()"
+                )
 
             if self._allowed_origins is None:
                 logger.warning(
@@ -2117,13 +2122,14 @@ class WebSocketBridge:
                 # None lets a request without an Origin header through.
                 accepted_origins = [*self._allowed_origins, None]
 
-            # Everything start() acquires and builds is kept in these locals
-            # until all of it exists; only then does the bridge own it.
-            channel = None
-            websocket_server = None
-            accept_wake_sockets = ()
+            # What start() opens goes into the bridge's fields as soon as it
+            # exists, so a rollback that is interrupted leaves it to close()
+            # (`_close_what_start_acquired`). Until start() returns, only
+            # start() and close() look at them, and never both at once.
+            acquiring_failure = None
+            thread_start_failure = None
             try:
-                channel = grpc.insecure_channel(
+                channel = self.channel = grpc.insecure_channel(
                     self._grpc_target,
                     options=[
                         ("grpc.max_send_message_length", self.max_message_bytes),
@@ -2158,10 +2164,12 @@ class WebSocketBridge:
                     ),
                     **socket_options,
                 )
+                self._websocket_server = websocket_server
+                self._listening_socket = websocket_server.socket
                 # accept() must not wait for a client that connected and went
                 # away again before the accepting thread got to it.
                 websocket_server.socket.setblocking(False)
-                accept_wake_sockets = socket.socketpair()
+                self._accept_wake_receiver, self._accept_wake_sender = socket.socketpair()
                 grpc_callable_by_method = {
                     method_name: (
                         channel.unary_stream(method_name)
@@ -2184,34 +2192,32 @@ class WebSocketBridge:
                     name="websocket-bridge-dispatcher",
                     daemon=True,
                 )
-            except BaseException:
-                _close_start_resources(channel, websocket_server, accept_wake_sockets)
-                raise
+            except BaseException as failure:
+                # Closed below, outside `_lock`: no thread was started.
+                acquiring_failure = failure
 
-            thread_start_failure = None
-            try:
-                self.channel = channel
-                self._grpc_callable_by_method = grpc_callable_by_method
-                self._websocket_server = websocket_server
-                self._listening_socket = websocket_server.socket
-                self._accept_wake_receiver, self._accept_wake_sender = accept_wake_sockets
-                self._bound_port = bound_port
-                self._accept_thread = accept_thread
-                self._accepting_ended = accepting_ended
-                self._dispatcher_thread = dispatcher_thread
-                self._dispatcher_thread.start()
-                self._accept_thread.start()
-            except BaseException as start_failure:
-                thread_start_failure = start_failure
-                # Whichever of them did start ends at once.
-                self._dispatcher_stopped = True
-                self._accepting_stopped = True
-                self._dispatcher_wake.notify_all()
+            if acquiring_failure is None:
+                try:
+                    self._grpc_callable_by_method = grpc_callable_by_method
+                    self._bound_port = bound_port
+                    self._accept_thread = accept_thread
+                    self._accepting_ended = accepting_ended
+                    self._dispatcher_thread = dispatcher_thread
+                    self._dispatcher_thread.start()
+                    self._accept_thread.start()
+                except BaseException as start_failure:
+                    thread_start_failure = start_failure
+                    # Whichever of them did start ends at once.
+                    self._dispatcher_stopped = True
+                    self._accepting_stopped = True
+                    self._dispatcher_wake.notify_all()
+        if acquiring_failure is not None:
+            self._close_what_start_acquired()
+            raise acquiring_failure
         if thread_start_failure is not None:
             # Outside `_lock`, which the dispatcher needs to see that it is to end.
             self._undo_partial_start(
-                channel, websocket_server, accept_wake_sockets,
-                (accept_thread, dispatcher_thread),
+                accept_thread, accepting_ended, (accept_thread, dispatcher_thread)
             )
             raise thread_start_failure
         logger.info(
@@ -2310,8 +2316,7 @@ class WebSocketBridge:
                     HANDLER_JOIN_TIMEOUT_SECONDS,
                 )
 
-    def _undo_partial_start(self, channel, websocket_server, accept_wake_sockets,
-                            bridge_threads) -> None:
+    def _undo_partial_start(self, accept_thread, accepting_ended, bridge_threads) -> None:
         """
         start() failed after it bound the port: one of its threads did not
         start, or start() was interrupted. End the threads that are running,
@@ -2320,38 +2325,73 @@ class WebSocketBridge:
 
         A thread whose start() was interrupted may have been launched all the
         same and run later. It is not waited for: it ends by itself once it
-        sees that it is no longer the bridge's thread.
+        sees that it is no longer the bridge's thread, before it touches a
+        descriptor.
         """
+        # Before the join: one that is interrupted can leave is_alive() false
+        # while the thread runs. A thread not alive now either never runs or
+        # runs late, and then touches nothing.
+        accepting_was_running = accept_thread.is_alive()
         try:
             with contextlib.suppress(OSError):
-                accept_wake_sockets[1].send(b"x")
+                self._accept_wake_sender.send(b"x")
             for bridge_thread in bridge_threads:
                 if bridge_thread.is_alive():
                     bridge_thread.join()
         finally:
+            # The accepting thread may be in select() on the descriptors:
+            # they are closed only once it says it has ended. It was woken
+            # and told to stop, so it ends at once; the limit is for a fault.
+            accepting_has_ended = (
+                not accepting_was_running
+                or accepting_ended.wait(HANDLER_JOIN_TIMEOUT_SECONDS)
+            )
+            if not accepting_has_ended:
+                # The bridge keeps the thread and the descriptors: close()
+                # wakes and joins it, then closes them.
+                logger.error(
+                    "The WebSocket bridge's accepting thread did not end within %s s "
+                    "of a failed start(); close() closes the port",
+                    HANDLER_JOIN_TIMEOUT_SECONDS,
+                )
+            else:
+                with self._lock:
+                    # The threads are given up in the same lock hold that
+                    # clears the stop flags.
+                    self._accept_thread = None
+                    self._accepting_ended = None
+                    self._dispatcher_thread = None
+                    self._dispatcher_stopped = False
+                    self._accepting_stopped = False
+                self._close_what_start_acquired()
+
+    def _close_what_start_acquired(self) -> None:
+        """
+        Close what start() opened, from the bridge's fields, once no thread
+        of the bridge uses it: the listening socket, the wake pair and what
+        `websockets` opened beside them, then the channel. Each field is
+        cleared only after what it holds is closed, so if this is interrupted
+        close() finishes it; `_websocket_server` is cleared last, and until
+        then start() refuses to run.
+        """
+        self._close_listening_descriptors()
+        with self._lock:
+            channel = self.channel
+        if channel is not None:
+            channel.close()
             with self._lock:
-                # The threads are given up in the same lock hold that clears
-                # the stop flags.
-                self._accept_thread = None
-                self._accepting_ended = None
-                self._dispatcher_thread = None
                 self.channel = None
-                self._grpc_callable_by_method = {}
-                self._websocket_server = None
-                self._listening_socket = None
-                self._accept_wake_receiver = None
-                self._accept_wake_sender = None
-                self._bound_port = None
-                self._dispatcher_stopped = False
-                self._accepting_stopped = False
-            _close_start_resources(channel, websocket_server, accept_wake_sockets)
+        with self._lock:
+            self._grpc_callable_by_method = {}
+            self._bound_port = None
+            self._websocket_server = None
 
     def _close_listening_descriptors(self) -> None:
         """
         Close the listening socket, the socket pair that wakes the accepting
         thread and what `websockets` opened beside them. Once the accepting
-        thread is gone or never started. Only close() calls it, under
-        `_close_lock`. Each descriptor is closed once: a socket's field is
+        thread is gone or never started. Only close() and a failed start()
+        call it, under `_close_lock`. Each descriptor is closed once: a socket's field is
         cleared only after it is closed, so a call that was interrupted is
         finished by the next one (closing a socket object again does
         nothing), and see `_close_unused_library_descriptors` for the
@@ -2598,19 +2638,6 @@ class WebSocketBridge:
             with self._lock:
                 self._connections.discard(connection)
             connection.finished.set()
-
-
-def _close_start_resources(channel, websocket_server, accept_wake_sockets) -> None:
-    """Close what start() acquired; each of them may be None or missing."""
-    for accept_wake_socket in accept_wake_sockets:
-        with contextlib.suppress(OSError):
-            accept_wake_socket.close()
-    if websocket_server is not None:
-        with contextlib.suppress(OSError):
-            websocket_server.socket.close()
-        _close_unused_library_descriptors(websocket_server)
-    if channel is not None:
-        channel.close()
 
 
 def _close_unused_library_descriptors(websocket_server) -> None:
