@@ -86,7 +86,7 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   `end` (`test_call_id_stays_taken_until_the_end_of_its_call_is_queued`). Both clients keep
   an id until its `end` arrives once the `start` may have reached the server, also after a
   local cancel, abort, timeout or stream overflow; a `start` that certainly did not (the
-  browser client's held for the open, the Python client's not yet begun by its writer) is
+  browser client's still in its outgoing queue, the Python client's not yet begun by its writer) is
   dropped and frees its id at once (see "Python client" below); `test_call_id_of_a_running_call_closes_the_connection` and the Node test "never
   start a call on the id of a call given up locally" pin the two sides.
 - **One rule for the end of a connection, whoever ends it (by decision).** The client leaves
