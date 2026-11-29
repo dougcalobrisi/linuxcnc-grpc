@@ -157,6 +157,55 @@ def joint_axis_letters(
     ]
 
 
+# The INI values build_machine_config reads that do not depend on the joints
+# and axes, as (section, key).
+MACHINE_WIDE_INI_KEYS = (
+    ("KINS", "KINEMATICS"),
+    ("EMC", "MACHINE"),
+    ("TRAJ", "COORDINATES"),
+    ("TRAJ", "MAX_LINEAR_VELOCITY"),
+    ("TRAJ", "DEFAULT_LINEAR_VELOCITY"),
+    ("TRAJ", "MAX_ANGULAR_VELOCITY"),
+    ("TRAJ", "DEFAULT_ANGULAR_VELOCITY"),
+    ("DISPLAY", "LATHE"),
+    ("DISPLAY", "BACK_TOOL_LATHE"),
+    ("DISPLAY", "MAX_FEED_OVERRIDE"),
+    ("DISPLAY", "MIN_SPINDLE_OVERRIDE"),
+    ("DISPLAY", "MAX_SPINDLE_OVERRIDE"),
+)
+JOINT_INI_KEYS = ("MAX_VELOCITY", "MAX_ACCELERATION", "HOME_SEQUENCE")
+AXIS_INI_KEYS = ("MAX_VELOCITY", "MAX_ACCELERATION")
+
+
+def _joint_count(stat) -> int:
+    return real_entry_count(getattr(stat, "joints", None), len(stat.joint))
+
+
+def _configured_axes(stat):
+    """(axis number, letter) of each axis the status's axis mask names."""
+    return [
+        (axis_number, axis_letter)
+        for axis_number, axis_letter in enumerate(AXIS_LETTERS)
+        if stat.axis_mask & (1 << axis_number) and axis_number < len(stat.axis)
+    ]
+
+
+def ini_keys_for(stat) -> list[tuple[str, str]]:
+    """
+    Every (section, key) build_machine_config looks up for this status.
+
+    The server reads exactly these from the INI file once per connection
+    (LinuxCNC's own reader rescans the file for every lookup, so only the
+    real joints and the configured axes are asked for).
+    """
+    keys = list(MACHINE_WIDE_INI_KEYS)
+    for joint_number in range(_joint_count(stat)):
+        keys.extend((f"JOINT_{joint_number}", key) for key in JOINT_INI_KEYS)
+    for _, axis_letter in _configured_axes(stat):
+        keys.extend((f"AXIS_{axis_letter}", key) for key in AXIS_INI_KEYS)
+    return keys
+
+
 def build_machine_config(
     stat,
     ini_lookup: IniLookup | None,
@@ -169,7 +218,8 @@ def build_machine_config(
     Args:
         stat: A polled linuxcnc.stat() object. The caller holds the lock.
         ini_lookup: Returns the raw INI string for (section, key) or None, or
-            is None itself when the INI file could not be opened.
+            is None itself when the INI file could not be opened. Only the
+            keys ini_keys_for(stat) names are asked for.
         nc_files_directory: The directory the server's file RPCs work in.
         kinematics_type: stat.kinematics_type already mapped to the proto enum.
     """
@@ -180,7 +230,7 @@ def build_machine_config(
 
     # The same rule as the status mapper, so the two never disagree about
     # which joints and spindles the machine has, whatever the counts hold.
-    joint_count = real_entry_count(getattr(stat, "joints", None), len(stat.joint))
+    joint_count = _joint_count(stat)
     spindle_count = real_entry_count(getattr(stat, "spindles", None), len(stat.spindle))
     kinematics = _ini_string(ini_lookup, "KINS", "KINEMATICS")
     kinematics_words = kinematics.split()
@@ -215,9 +265,7 @@ def build_machine_config(
         joints.append(joint_config)
 
     axes = []
-    for axis_number, axis_letter in enumerate(AXIS_LETTERS):
-        if not stat.axis_mask & (1 << axis_number) or axis_number >= len(stat.axis):
-            continue
+    for axis_number, axis_letter in _configured_axes(stat):
         axis_status = stat.axis[axis_number]
         ini_section = f"AXIS_{axis_letter}"
         axes.append(linuxcnc_pb2.AxisConfig(

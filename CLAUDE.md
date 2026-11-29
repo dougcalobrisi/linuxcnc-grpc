@@ -66,6 +66,7 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── helper_stand_in/       # Stand-in linuxcnc module for the helper processes tests start
 │   ├── test_file_read_resolve.py  # ReadFile, ResolveFile
 │   ├── test_machine_config.py # GetMachineConfig
+│   ├── test_ini_settings.py   # The one INI read per connection, not started in cycle
 │   ├── mock_server.py         # Mock gRPC server for integration tests
 │   └── conftest.py            # Shared fixtures
 ├── docs/                      # Hugo documentation site
@@ -231,6 +232,19 @@ and "Stops first" below for why):
   Measured with `--status-read-timeout 10` during a natural hit: `GetServerInfo` (no lock)
   took 9.5 s; an E-stop's handler started when the read ended. At the default 0.1 s this is
   the whole cost of a hit to a stop (see "Stops first").
+- **LinuxCNC's INI reader holds the interpreter lock too** (`linuxcnc.ini(path)` and `.find`:
+  `Ini_init`/`Ini_find` in `emcmodule.cc` call `IniFile::Open`/`Find` with no
+  `Py_BEGIN_ALLOW_THREADS`, and `Find` rewinds and rescans the file for every key). Reproduced
+  with a stand-in that holds the lock for 2 s: an E-stop answered after 2.02 s instead of
+  0.014 s. So **the INI file is read in one place, once per connection, and no read is started while the last status the server has shows the machine in cycle** (see "INI settings"). This is best effort, and the gap is accepted
+  by decision: the gate decides from a status already read, so a cycle that starts between
+  that status and the read (a GUI jog, a command just handed off, the next of several MDI
+  lines) is not excluded, and any read that runs stops the whole process, stops included, for
+  as long as the file system takes. We do not parse the INI file ourselves, nor read it in a
+  child process, by decision: a parser of our own must match `IniFile::Find` exactly (first
+  match, comments, whitespace, continuation), and a mismatch would report a different machine
+  configuration than LinuxCNC runs with; the owner chose reading rarely and not in cycle, and
+  documenting the gap (keep the INI on local storage).
 - Streaming RPCs (`StreamStatus`, `StreamErrors`) hold the state lock only during poll/map
   operations, releasing it before waiting and `yield` to avoid blocking other threads.
 
@@ -1039,6 +1053,10 @@ repository. Do not change any rule here without measuring again.
     With `--status-read-timeout 10`: send to handler 9.49-9.51 s (the rest of the blocked read,
     during which `GetServerInfo` also took 9.5 s), then 2.6-8.5 ms to the hand-over (29-31 ms
     with the helper killed). Keep the default timeout. No end-to-end bound is claimed.
+    LinuxCNC's INI reader holds the interpreter lock the same way; it is read once per
+    connection and not started while the last status shows the machine in cycle (see "INI
+    settings"), so a read delays a stop only when it runs while the machine is idle or a cycle
+    starts in the gap before it (not excluded).
 - **The scheduler.** One `threading.Condition` (the innermost lock), the turn holder (thread id,
   depth; only connects re-enter), a sorted list of `_WaitingStop`s (one per stop RPC thread), a
   FIFO of connect tickets and one of command tickets. A stop's turn is **handed to its thread**
@@ -1766,8 +1784,9 @@ only assigns: the three channels, `_latest_dispatch_record = None`, an empty
 echo serial behind the newest good read taken *before the new channel's first poll* means a
 LinuxCNC that started again; compared with a later one it could look backwards only because
 the old channel read on, `test_a_read_on_the_old_channel_during_the_connect_does_not_end_the_hold`),
-the newest good read, the auto error mode decided beforehand (`_auto_error_mode_for`, an INI
-read outside every lock), `_connection_generation += 1`, and the health listener
+the newest good read, the INI settings read beforehand (`_read_ini_settings`, outside every
+lock, or None when the new status shows the machine in cycle) and the auto error mode decided
+from them (`_auto_error_mode_for`), `_connection_generation += 1`, and the health listener
 (`_set_connected`). A stop waits for a connect only for that. A failed attempt changes nothing and ends the helper it started; a successful one
 ends the previous helper. A connect that cannot publish (closed, gone, snapshot changed) ends
 its helper.
@@ -1882,8 +1901,9 @@ the server cannot hide its reading from the GUI; never claim it can.
   `subscriber_count > 0`, which is 1.0's effect on the GUI), `always` (reads from the
   connect on), `off` (never reads; `StreamErrors` aborts `FAILED_PRECONDITION`), and `auto`
   (the default of `create_server`, `serve` and the CLI), which reads like `on-demand` or
-  `always` as decided below. The explicit three behave exactly as before and never open
-  the INI file.
+  `always` as decided below. The explicit three behave exactly as before and never ask
+  for `[DISPLAY]DISPLAY` (the connect still reads the INI values GetMachineConfig uses, see
+  "INI settings").
 - **Why the default reads on a machine without a GUI** (all measured on the 2.9.4 sim):
   LinuxCNC's error queue holds exactly 25 messages. With it full, the task waits 5.0 s for
   each further message (once per message: a soft-limit refusal is three messages, 15 s) and
@@ -1905,9 +1925,8 @@ the server cannot hide its reading from the GUI; never claim it can.
 - **How `auto` decides** (`_auto_error_mode_for`, called by `_connect` before it holds
   anything, on the first connect and on every reconnect; the decision is applied in the lock
   hold that publishes the channels, and the reader polls under that lock, so it never reads a
-  new channel under the old decision): read
-  `[DISPLAY]DISPLAY` with `linuxcnc.ini(stat.ini_filename).find("DISPLAY", "DISPLAY")`
-  (`ini_filename` via `getattr`, as GetMachineConfig does), take the first whitespace-
+  new channel under the old decision): take `[DISPLAY]DISPLAY` from the connection's INI
+  settings (read in the one pass, see "INI settings"; `_read_display_setting`), take the first whitespace-
   separated word (LinuxCNC's launcher runs `$1` of the value and passes the rest as
   arguments, so `qtvcp qtdragon`, `gmoccapy -c x`), its basename, lower-cased
   (`display_program_name`). If it is in `DISPLAYS_THAT_READ_ERRORS` (`error_broker.py`:
@@ -1922,7 +1941,18 @@ the server cannot hide its reading from the GUI; never claim it can.
   a missing section, an unreadable INI, a `find` that returns no string, no `ini_filename`. Nothing in it raises: a connect must not fail over the INI. The decision
   is logged at INFO in one line naming the value and the mode, plus "pass --error-channel
   on-demand if this display reads LinuxCNC's error messages itself" when it chose
-  `always`. Before the first connect the broker's `effective_mode` is `None` and it reads
+  `always`.
+- **Provisional `always` after a connect in cycle.** With no INI settings (the machine was in
+  cycle at the connect) `auto` is decided as `always` and one WARNING line says it is for now,
+  why, and that `--error-channel on-demand` avoids it. When the deferred read is made
+  (`_refresh_ini_settings_if_due`) the mode is decided as usual, applied under the state lock
+  only if the connection generation is unchanged, and logged with the usual INFO line. Why
+  `always` and not `on-demand`: a machine with no reader of the error queue stalls on the 26th
+  message and stops then land seconds late; a GUI losing some popups until the cycle ends is
+  the smaller failure. `GetServerInfo.error_channel_mode` reports `always` meanwhile (what the
+  reader does; no new string value, clients match on the documented set). A mid-cycle
+  reconnect on a machine with a GUI therefore reads errors the GUI would have taken, by
+  decision. Before the first connect the broker's `effective_mode` is `None` and it reads
   nothing, even with a subscriber (there is no channel). `ErrorBroker.decide_auto_mode`
   sets the effective mode under the broker's condition and notifies (the reader waits
   without a timeout); lock order servicer lock, then condition, as elsewhere.
@@ -1934,7 +1964,8 @@ the server cannot hide its reading from the GUI; never claim it can.
 - The servicer constructor and `ErrorBroker` keep `on-demand` as their default, so a
   directly constructed servicer (every unit test) never starts reading on its own; a test
   of `auto` passes it explicitly and sets `linuxcnc.ini(...).find` on the mocked module (a
-  bare `MagicMock` answer is not a string and counts as "not recognised", i.e. `always`).
+  bare `MagicMock` answer is not a string and counts as "not recognised", i.e. `always`)
+  before the servicer is built, since the constructor's connect makes the one read.
 - `GetServerInfo.error_channel_mode` is `broker.effective_mode or broker.mode`: the mode
   the reader follows, `auto` while undecided. One attribute read, no lock. The mock reports
   `always` connected and `auto` disconnected.
@@ -2058,11 +2089,88 @@ replaces the link, link refuses it); `DeleteFile`'s `unlink` removes the link, n
 target; `ListFiles` follows a directory swapped for a link. None of them is protected
 against a hostile local user changing ancestor directories.
 
-**GetMachineConfig**: `machine_config.py` builds `MachineConfig` from a polled `stat` plus an
-INI lookup (`linuxcnc.ini(stat.ini_filename).find`, opened on every call, inside the lock).
-`ini_filename` is read with `getattr(stat, "ini_filename", "")` in both the RPC and
-`build_machine_config` (a status without it is tolerated), and an empty name ends as
-`ini_readable = false` like any file that cannot be opened.
+**INI settings (`IniSettings`, `_read_ini_values`, `_admitted_ini_read`, `machine_is_in_cycle`,
+`_refresh_ini_settings_if_due`)**: the rule is **the INI file is read in one place, once per connection, and no read is started while the last status the server has shows the machine in cycle** (why: Thread Safety, the INI reader
+holds the interpreter lock). Best effort, see Thread Safety for the accepted gap. The one
+exception to "one place": the `NML_FILE` lookup (`nml_file.nml_files_named_in_ini`, at start
+and at every connect, in cycle or not) reads the INI with plain Python I/O, which does not hold
+the interpreter lock, so a hung file holds up only its thread.
+- `_read_ini_values` is the only caller of `linuxcnc.ini` in the server. One pass reads every
+  key the server uses: `machine_config.ini_keys_for(stat)` (the machine-wide keys, the three
+  `JOINT_n` keys for each real joint and the two `AXIS_L` keys for each axis in `axis_mask`;
+  only those, because each `find` rescans the file) and, in `auto` mode only,
+  `[DISPLAY]DISPLAY`. The raw `find` answers go into a dict; the file object is dropped. Never
+  raises: an unreadable file, a `find` that raises or a status without `ini_filename` (no open
+  is attempted then) gives `IniSettings` with `reason_unreadable`. That is cached like a
+  success and not retried until the next connection. `TestIniKeysFor` fails if
+  `build_machine_config` asks for a key the list does not name. `IniSettings.keys_read` records
+  what the pass asked for; when a later status needs a key it did not (joints or axes changed
+  under the same file name), GetMachineConfig answers that call with `ini_readable = false`
+  (`_ini_lookup_for_this_status`, one warning per servicer) rather than 0 with
+  `ini_readable = true`. No re-read for that, by choice.
+- The settings belong to one connection (`_ini_settings`, assigned in `_swap_in_connection`,
+  None when not read) and to one `ini_filename`: `_current_ini_settings()` returns None when
+  the status now names another file, and the next refresh reads that one.
+- **In cycle** (`machine_is_in_cycle(stat)`, on a status already polled, never an extra read):
+  `task_state == STATE_ON` and (`interp_state != INTERP_IDLE` or not `inpos` or
+  `abs(current_vel) >= STOPPED_VELOCITY` (1e-6) or a real joint's `homing`), the examples' busy
+  rule plus machine on plus homing (during homing's switch-settle delay the rest reads idle).
+  `STATE_ESTOP`, `STATE_ESTOP_RESET` and `STATE_OFF` are not in cycle; any other task state, a
+  missing one or one that is not a plain int counts as in cycle (so a status the task has not
+  written yet, task state 0, defers the read); a busy value that cannot be read counts as busy.
+  A paused program is in cycle (interpreter paused), so the deferred state can last as long as
+  the pause.
+- **One admission path** (`_admitted_ini_read(read_plan, wait, apply_result)`): the connect and
+  reconnect (`_read_ini_for_a_connect`, waiting), the watch (not waiting) and GetMachineConfig
+  (waiting, both via `_refresh_ini_settings_if_due`) all read through it. `_ini_read_serializer`
+  allows one read at a time per servicer; once admitted, `read_plan()` runs under the state lock
+  and decides again whether to read (a queued reconnect drops out here if closed, gone, or its
+  snapshot is out of date, before any I/O), the read runs with no lock, and `apply_result`
+  runs still inside the serializer. At the connect the result is applied by
+  `_publish_connection`/`_swap_in_connection` (stop flag, gone, snapshot checked there); a
+  deferred result is applied under the state lock and `_gone_lock` (a holder of the turn sets
+  the gone reason under that lock alone) only if `_connection_generation` and the status's
+  `ini_filename` are those it was read for and neither `close()` nor gone has happened, else
+  dropped together with its `auto` decision (so a same-generation file name change cannot
+  install the old file's decision). A connect waits for a deferred read in progress (at worst
+  for the length of that read).
+- The deferred read: `_refresh_ini_settings_if_due` is called with no lock held by the instance
+  watch after each successful poll (every `LINUXCNC_INSTANCE_CHECK_INTERVAL`, 2 s) and by
+  GetMachineConfig. Not by GetStatus/StreamStatus, by choice: the read freezes every thread
+  whichever thread makes it, so triggering it from more places buys nothing but an earlier
+  moment, and the watch (always running under `create_server`) looks every 2 s after the
+  cycle's end. Consequence: a servicer built directly (no watch) stays on provisional
+  `always` and refuses GetMachineConfig only until a GetMachineConfig call finds the machine
+  out of cycle (that call reads). It takes `_ini_read_serializer` (the
+  watch without waiting, GetMachineConfig waiting); its plan requires the servicer connected,
+  not closed, not gone, the status channel not pending replacement, nothing cached for the
+  current file and the newest status showing the machine not in cycle. The 2 s is when the
+  server looks, not a deadline; a GetMachineConfig call can be what makes the first read.
+- Residuals, accepted and documented (server.md, CHANGELOG Known issues): a cycle can start
+  between the in-cycle check and the read, and that read then runs during the cycle and freezes
+  the server for its length; there is no debounce and no controller-backed idle window.
+- Tests: `tests/test_ini_settings.py` (predicate table with homing and unknown task states,
+  open counts with a counting stand-in, the deferred read through the watch and
+  GetMachineConfig, `TestOneAdmissionPath` with a reader whose opens block on an event: one
+  read at a time across watch, GetMachineConfig and a reconnect, a queued reconnect dropping
+  out, results dropped on a file name, generation, close or gone change; `TestIncompleteCache`;
+  a deferred read finishing after `close()` or a newer connect, and an E-stop with the machine in cycle and a stand-in that would
+  hold the interpreter lock for 2 s per open: zero opens across connect, GetMachineConfig,
+  GetServerInfo, StreamStatus and the watch).
+
+**GetMachineConfig**: `machine_config.py` builds `MachineConfig` from a polled `stat` plus the
+connection's INI settings (`IniSettings.lookup`; no file is opened by the RPC). `ini_filename`
+is read with `getattr(stat, "ini_filename", "")` in both the RPC and `build_machine_config` (a
+status without it is tolerated), and an empty name ends as `ini_readable = false` like any file
+that cannot be opened.
+- With no settings for the current file, the RPC polls, calls `_refresh_ini_settings_if_due`
+  outside the lock (which reads only if that poll shows the machine not in cycle), and polls and
+  builds again. Still nothing: `FAILED_PRECONDITION`, `INI_NOT_READ_IN_CYCLE_MESSAGE`, trailing
+  metadata `linuxcnc-grpc-reason: ini-not-read-in-cycle` (`REASON_INI_NOT_READ_IN_CYCLE`),
+  aborted after the `try`. Refused rather than answered with `ini_readable = false`, by
+  decision: a configuration silently missing its INI half misleads a client that plans motion
+  from it, and `ini_readable = false` keeps meaning "the file could not be read". Once read,
+  the RPC answers in cycle too.
 - Status supplies limits, units, `axis_mask`, counts and `kinematics_type`; the INI supplies
   kinematics, coordinates, velocities, accelerations, home sequences and display hints.
 - `stat.joint` always has 16 entries; only the first `stat.joints` are real, and only those

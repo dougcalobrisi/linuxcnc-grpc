@@ -582,6 +582,44 @@ class TestBuildMachineConfig:
         assert config.joints[2].joint_type == linuxcnc_pb2.JOINT_ANGULAR
 
 
+class TestIniKeysFor:
+    """The server reads exactly ini_keys_for(stat) once per connection."""
+
+    @pytest.mark.parametrize(
+        "joint_count, axis_mask", [(3, 0b111), (2, 0b101), (4, 0b1111), (0, 0b111), (9, 0x1FF)]
+    )
+    def test_builder_asks_only_for_listed_keys(
+        self, machine_config_module, mock_linuxcnc_stat, joint_count, axis_mask
+    ):
+        mock_linuxcnc_stat.joints = joint_count
+        mock_linuxcnc_stat.joint = [dict(mock_linuxcnc_stat.joint[0]) for _ in range(16)]
+        mock_linuxcnc_stat.axis = [dict(mock_linuxcnc_stat.axis[0]) for _ in range(9)]
+        mock_linuxcnc_stat.axis_mask = axis_mask
+        listed_keys = set(machine_config_module.ini_keys_for(mock_linuxcnc_stat))
+        asked_for = set()
+
+        def lookup_only_listed(section, key):
+            asked_for.add((section, key))
+            assert (section, key) in listed_keys, f"{section}/{key} is not in ini_keys_for"
+            return MILL_INI_VALUES.get((section, key))
+
+        machine_config_module.build_machine_config(
+            mock_linuxcnc_stat, lookup_only_listed, nc_files_directory="/nc", kinematics_type=0
+        )
+
+        assert asked_for == listed_keys
+
+    def test_only_real_joints_and_configured_axes(
+        self, machine_config_module, mock_linuxcnc_stat
+    ):
+        sections = {section for section, _ in machine_config_module.ini_keys_for(
+            mock_linuxcnc_stat
+        )}
+
+        assert {"JOINT_0", "JOINT_1", "JOINT_2", "AXIS_X", "AXIS_Y", "AXIS_Z"} <= sections
+        assert "JOINT_3" not in sections and "AXIS_A" not in sections
+
+
 class TestGetMachineConfigRpc:
     """Test the GetMachineConfig RPC wiring."""
 
@@ -649,21 +687,17 @@ class TestGetMachineConfigRpc:
     def test_status_without_ini_filename_is_not_an_error(
         self, make_service, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context, tmp_path
     ):
-        """On LinuxCNC 2.8 there is no INI name to open: ini_readable is False."""
+        """With no INI name there is nothing to open: ini_readable is False."""
         from linuxcnc_pb import linuxcnc_pb2
 
         del mock_linuxcnc_stat.ini_filename
-        # Opening an empty file name fails in LinuxCNC.
-        mock_linuxcnc_module.ini.side_effect = mock_linuxcnc_module.error(
-            "inifile.open() failed"
-        )
         service = make_service(tmp_path)
 
         config = service.GetMachineConfig(
             linuxcnc_pb2.GetMachineConfigRequest(), mock_grpc_context
         )
 
-        mock_linuxcnc_module.ini.assert_called_once_with("")
+        mock_linuxcnc_module.ini.assert_not_called()
         assert config.ini_filename == ""
         assert config.ini_readable is False
         assert config.joint_count == 3

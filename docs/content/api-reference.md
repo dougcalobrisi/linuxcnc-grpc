@@ -81,6 +81,12 @@ Try again after a short pause. `StreamStatus` does not end: it sends nothing
 meanwhile. `WaitComplete` keeps waiting (see [WaitComplete](#waitcomplete)).
 A 1.0 server sends no such entry.
 
+**`GetMachineConfig` while the server has not read LinuxCNC's INI file**
+because the machine has been in cycle since the server connected fails with
+`FAILED_PRECONDITION` and the entry
+`linuxcnc-grpc-reason: ini-not-read-in-cycle`. Call it again once the machine
+is idle (see [GetMachineConfig](#getmachineconfig)).
+
 ```python
 try:
     status = stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=5)
@@ -1097,14 +1103,36 @@ Notes:
   joints is `trajectory.num_extrajoints` in the status. Do not jog such a
   joint to move an axis: jogging an axis never moves it, and after homing
   LinuxCNC drives it from the HAL pin `joint.N.posthome-cmd`.
-- **INI values are read on every call** from the file named in status. They
-  are the configured values: a limit changed at run time with `set_limit`
-  shows in the status-based limits, but a velocity changed in HAL does not
-  show anywhere here.
+- **INI values are read once per connection** to LinuxCNC, from the file
+  named in status, and kept: LinuxCNC reads its INI file once when it starts,
+  so they do not change while it runs. Once they are read a call opens no file. They are the
+  configured values: a limit changed at run time with `set_limit` shows in
+  the status-based limits, but a velocity changed in HAL does not show
+  anywhere here.
+- **The INI file is read once per connection, and no read is started while
+  the last status the server has shows the machine in cycle** (on and busy:
+  interpreter not idle, motion not in position, velocity not zero, or a joint
+  homing; see
+  [What the server reads from the INI file](server.md#what-the-server-reads-from-the-ini-file)),
+  because LinuxCNC's INI reader holds up the whole server, stops included,
+  while it reads. That is best effort: a cycle that starts between that
+  status and the read is not excluded. If the server connected while the
+  machine was in cycle and nothing has been read since, the
+  call fails with `FAILED_PRECONDITION` and the trailing metadata entry
+  `linuxcnc-grpc-reason: ini-not-read-in-cycle`. Call again once the machine
+  is idle; a call made then can be what reads the file (the server also
+  looks every 2 seconds, which is not a deadline). A paused program counts
+  as in cycle. Once read, the call answers in cycle too. It never returns a
+  configuration without its INI part for this reason: `ini_readable` false
+  means the file could not be read, or the values read do not cover the
+  joints and axes the status now has (they changed under the same INI file
+  name; the server logs it once).
 - **A value missing from the INI is 0** (or empty, or unset for
   `home_sequence`). If the server cannot read the INI file at all,
   `ini_readable` is false, the INI-based fields are empty and the
-  status-based ones are still filled.
+  status-based ones are still filled. The server tries again only on its
+  next connection to LinuxCNC (restart it after fixing the file's
+  permissions).
 - **An INI value the response cannot carry is treated as missing**, with a
   warning in the server log: a number that is not finite (`nan`, `inf`, or
   one that overflows such as `1e999`) is reported as 0, and an integer
@@ -1117,6 +1145,7 @@ Notes:
 | Code | Condition |
 |------|-----------|
 | `UNAVAILABLE` | LinuxCNC could not be read |
+| `FAILED_PRECONDITION` | The INI file has not been read because the machine has been in cycle since the server connected; trailing metadata `linuxcnc-grpc-reason: ini-not-read-in-cycle`. Call again once the machine is idle |
 | `INTERNAL` | The server's NC files directory could not be resolved (a symbolic link loop), or reading LinuxCNC's status failed in a way the server does not expect. The message names the error |
 
 **Example (Python):**
@@ -1151,7 +1180,7 @@ rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfo)
 | `server_version` | string | Version of the linuxcnc-grpc package the server runs, for example `1.1.0`. The package version is the API version |
 | `linuxcnc_connected` | bool | True once the server has connected to LinuxCNC; false while it is waiting for LinuxCNC to start |
 | `linuxcnc_version` | string | LinuxCNC's version as its Python module on the server's machine reports it, for example `2.9.4`; empty if the module does not say |
-| `error_channel_mode` | string | When the server reads LinuxCNC's error channel now: `on-demand` (only while a `StreamErrors` client is connected, so without one `status.errors` holds only what earlier streams read), `always` or `off`. A server started with `auto`, the default, reports `auto` until it has connected to LinuxCNC and then the mode it chose. See [Error messages and the GUI](server.md#error-messages-and-the-gui) |
+| `error_channel_mode` | string | When the server reads LinuxCNC's error channel now: `on-demand` (only while a `StreamErrors` client is connected, so without one `status.errors` holds only what earlier streams read), `always` or `off`. A server started with `auto`, the default, reports `auto` until it has connected to LinuxCNC and then the mode it chose. If it connected while the machine was in cycle, it reports `always` (what it reads as meanwhile) until it has read the INI file once the machine is out of cycle, and then the mode it chose. See [Error messages and the GUI](server.md#error-messages-and-the-gui) |
 
 | `stops_not_taken` | int32 | How many stops the server wrote that no good status read has shown taken (their send returned with `acknowledged` false or unset), plus each stop lost with the command helper (counting 1 until a stop written after it has been taken). 0 when every one has been shown taken. While it is above 0, commands that are not stops are held and then refused (see [Stops](#stops)). A reconnect to the same LinuxCNC keeps it; one to a LinuxCNC that started again (its echo serial went backwards) clears it. 0 from a server that does not send stops first |
 
