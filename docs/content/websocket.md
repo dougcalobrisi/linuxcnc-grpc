@@ -249,8 +249,8 @@ A call goes like this:
    `call_id` must not belong to another call still running on the
    connection. `method` is the full gRPC method name, and `request` the
    request message encoded as for gRPC.
-2. The server sends `ServerFrame`s with the same `call_id`: for a stream one
-   `headers` first, then zero or more `message`, then exactly one `end`.
+2. The server sends `ServerFrame`s with the same `call_id`: for a stream
+   that the gRPC server accepted, one `headers` first, then zero or more `message`, then exactly one `end`.
    After `end` the `call_id` may be used again.
 3. A unary call that succeeds sends one `message`, then `end` with
    `status_code` 0. A call that fails sends `end` with the gRPC status code
@@ -298,9 +298,10 @@ here do.
 
 Several calls can run on one connection at once, and frames of different
 calls can arrive interleaved. Frames are processed in the order they arrive.
-The bridge carries out a limited number of calls at once; further unary
-calls wait their turn, except `LinuxCNCService.SendCommand`, which never
-waits (see [Limits](#limits)).
+The bridge carries out a limited number of calls at once. Further short
+calls wait their turn, a stream or `WaitComplete` over its limit is refused
+at once, and `LinuxCNCService.SendCommand` is never held back (see
+[Limits](#limits)).
 
 ### When the connection ends
 
@@ -484,10 +485,7 @@ with.
   because a short call can hold its thread as long as a stream (a `ReadFile`
   or `UploadFile` on storage that does not answer does not return). With
   the server's 4 health watchers, the bridge's 13 and 3 leave 12 of the 32
-  general threads to gRPC clients. On a server built with another number of
-  workers (`create_server(max_workers=n)`) the bridge forwards half of the
-  streams and `WaitComplete` calls that server allows (2 of 4 with 10
-  workers), and fewer than 3 short calls with 6 workers or fewer. A stream
+  general threads to gRPC clients. A stream
   or `WaitComplete` that was cancelled or passed its
   deadline keeps its place for 0.3 seconds more, the time the server's
   handler takes to notice and give its thread back. Open only the streams a
@@ -630,10 +628,20 @@ would take more than the message size). A call handed on at once whose
 deadline has already passed is refused with `DEADLINE_EXCEEDED`. A refused
 call is not forwarded.
 
-Both clients also end calls with `UNAVAILABLE` themselves when the
-connection has closed or was closed by the client, and the browser client
-also when it could not be opened (the Python client raises the opening
-error from its constructor instead).
+The clients also end calls themselves, without an `end` from the server:
+
+- `UNAVAILABLE`: the connection has closed or was closed by the client, and
+  in the browser client also when it could not be opened (the Python client
+  raises the opening error from its constructor instead).
+- `INTERNAL`: a response message that does not decode ("Could not decode a
+  response message: ..."), or a unary call that ended OK without exactly one
+  response message.
+- `RESOURCE_EXHAUSTED`: a stream whose reader fell too far behind, and in
+  the Python client a request too large to send.
+- `DEADLINE_EXCEEDED` (Python client): a request that could not be sent
+  before its timeout, or no answer one second after it.
+- `ABORTED` (browser client): a command taken out of the send queue by a
+  stop queued after it.
 
 ### Why LinuxCNC is unavailable: `CallEnd.reason`
 
@@ -713,8 +721,8 @@ needs the `websocket` extra.
   unary call by full method name. `client.call_stream(method, request,
   response_type, timeout=None, max_buffered_messages=None)` starts a stream.
 - `timeout` is in seconds. `None` or infinity means no deadline; a negative
-  number or NaN raises `ValueError`, and anything that is not a number
-  raises `TypeError`. It is sent as `timeout_ms`, rounded up to whole
+  number or NaN raises `ValueError`, and a bool or anything else that is
+  not a number raises `TypeError`. It is sent as `timeout_ms`, rounded up to whole
   milliseconds, and the server enforces it. A timeout longer than a frame
   can carry (2^32 - 1 ms, about 49.7 days) is sent as that. If no answer has
   arrived one second after the timeout, the client ends the call itself with
@@ -751,7 +759,8 @@ needs the `websocket` extra.
   ended normally without headers. If the stream failed before any headers it
   raises that error. `timeout` follows the rules of a call's `timeout`:
   `None` or infinity waits without a limit, a negative number or NaN raises
-  `ValueError` and anything else that is not a number `TypeError`. The wait also ends at the call's own deadline (its
+  `ValueError`, and a bool or anything else that is not a number
+  `TypeError`. The wait also ends at the call's own deadline (its
   timeout plus one second): the call then fails with `DEADLINE_EXCEEDED` and
   is cancelled, as iterating it would. For `StreamErrors`, `True` means the
   subscription is in place.
@@ -860,6 +869,14 @@ not exported.
   Set the bound for one call with the option `maxBufferedMessages`, or for
   every stream of a client with the constructor option
   `maxBufferedStreamMessages` (both whole numbers of at least 1).
+- A stream message that does not decode as the response type cancels the
+  call, and the stream fails with `INTERNAL` ("Could not decode a response
+  message: ...") after the messages before it. A unary response that does
+  not decode fails with the same `INTERNAL` error, and a unary call that
+  ends OK with no response message, or with more than one, fails with
+  `INTERNAL` ("A unary call ended with N response messages instead of
+  one"). The bridge never sends either; this guards against a faulty
+  server.
 - `client.opened()` resolves when the connection is open and rejects with
   `UNAVAILABLE` if it closes first. Calls made before that are sent once it
   is open (in the order the outgoing queue below gives), and a call
@@ -893,7 +910,9 @@ not exported.
     the server would have carried it out after the stop, as it does with
     any command that arrives after a stop (a jog start would keep moving).
     No other call is taken out.
-  - A call cancelled while its `start` waits is never sent.
+  - A call cancelled while its `start` waits is never sent, also when it
+    is cancelled from inside the WebSocket's `send()` (a custom adapter, or
+    a listener it calls) while the queue is being sent.
   - When the connection closes, nothing still waiting is sent, and its calls
     fail with `UNAVAILABLE` like the others.
   - A WebSocket adapter without `bufferedAmount` gets every frame at once.

@@ -33,9 +33,10 @@
 //
 // Several calls can run on one connection at the same time. Frames are
 // processed in the order they arrive. The server carries out a limited number
-// of calls at once; further unary calls wait their turn, except commands
-// (LinuxCNCService.SendCommand), which never wait. timeout_ms counts while a
-// call waits.
+// of calls at once. Further short calls wait their turn, a stream or
+// WaitComplete over its limit is refused at once, and commands
+// (LinuxCNCService.SendCommand) are never held back. timeout_ms counts while
+// a call waits.
 //
 // When the connection ends, whichever side ends it and for whatever reason
 // (the client leaves, the server shuts down, a protocol violation, a client

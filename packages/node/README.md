@@ -40,6 +40,27 @@ client.getStatus(GetStatusRequest.create(), (err, status) => {
 });
 ```
 
+## In a web page: `linuxcnc-grpc/browser`
+
+Browsers cannot make gRPC calls. The server's optional WebSocket bridge
+(`--websocket-port`) carries the same API over a WebSocket, and the
+`linuxcnc-grpc/browser` entry point is its client. It imports neither
+`@grpc/grpc-js` nor Node.js modules, so it can be bundled into a web page,
+and it also runs on Node.js 22 or later:
+
+```ts
+import { LinuxCNCWebSocketClient } from 'linuxcnc-grpc/browser';
+
+const client = new LinuxCNCWebSocketClient('ws://localhost:8080');
+const status = await client.linuxcnc.getStatus({});
+client.close();
+```
+
+> **Security:** unless the server is started with `--websocket-origin`, any
+> web page in a browser that can reach the bridge's port can command the
+> machine, even with the server bound to `127.0.0.1`. See
+> [WebSocket Bridge](https://doug.sh/docs/linuxcnc-grpc/websocket/).
+
 ## Examples
 
 See the [examples directory](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/node) for complete Node.js/TypeScript examples:
@@ -50,6 +71,7 @@ See the [examples directory](https://github.com/dougcalobrisi/linuxcnc-grpc/blob
 - `mdi_command` — Execute G-code via MDI
 - `hal_query` — Query HAL pins/signals
 - `upload_file` — Upload, list, delete G-code files
+- `websocket_status` — Status through the WebSocket bridge (browser client)
 
 ## Services
 

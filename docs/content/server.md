@@ -80,7 +80,7 @@ python -m linuxcnc_grpc.server --host 0.0.0.0 --port 50051
 | `--require-linuxcnc` | off | Exit with an error if LinuxCNC is not running at startup, as versions up to 1.0 did. See [Starting before LinuxCNC](#starting-before-linuxcnc) |
 | `--status-read-timeout SECONDS\|off` | 0.1 | How long a read of LinuxCNC's status or error buffer waits for the buffer's lock: 0.01 to 3600 seconds, or `off`, which uses LinuxCNC's own NML file unchanged, as 1.0 did. See [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status) |
 | `--in-process-commands` | off | Send commands to LinuxCNC from the server's own process, as versions up to 1.0 did, instead of from its command helper process. See [A LinuxCNC task that does not respond](#a-linuxcnc-task-that-does-not-respond) |
-| `--websocket-port` | unset (no bridge) | Start the WebSocket bridge on this port, for web pages and other clients that cannot use gRPC. `0` picks a free port, which is logged. Must differ from `--port`. Needs the `websocket` extra. See [WebSocket Bridge](websocket.md) |
+| `--websocket-port` | unset (no bridge) | Start the WebSocket bridge on this port, for web pages and other clients that cannot use gRPC. `0` picks a free port, which is logged. Must differ from `--port` (both `0` is allowed). Needs the `websocket` extra. See [WebSocket Bridge](websocket.md) |
 | `--websocket-host` | the value of `--host` | Address the WebSocket bridge binds to. Only with `--websocket-port` |
 | `--websocket-origin` | unset (every origin accepted) | An origin a browser page may open the WebSocket bridge from, as `scheme://host[:port]`. Repeatable. Only with `--websocket-port`. See [The WebSocket bridge](#the-websocket-bridge) |
 | `--debug` | off | Enable debug logging |
@@ -1794,9 +1794,9 @@ tenth of a second, unless it only stops something.
 Streams opened through the WebSocket bridge count too: the bridge's calls
 are calls on the gRPC port like any other client's. The bridge forwards at
 most half of the streams and `WaitComplete` calls the server allows, over
-all its connections (13 of 26 with the default 32 workers, 2 of 4 with 10),
-so that gRPC clients keep a share, and has at most 3 other calls in flight
-at once (more wait their turn; fewer than 3 with 6 workers or fewer). It
+all its connections (13 of 26 with the default 32 workers), so that gRPC
+clients keep a share, and has at most 3 other calls in flight at once (more
+wait their turn). It
 never holds back a `SendCommand`, which runs in the command pool under the
 limits above. A stream or `WaitComplete` through the bridge is refused by
 the bridge over its own limit, and by the server, like any client's, when
