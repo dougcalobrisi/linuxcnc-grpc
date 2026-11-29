@@ -1002,7 +1002,7 @@ export interface LimitStatus {
   homed: boolean[];
   /**
    * LinuxCNC's misc error inputs. The length is that of LinuxCNC's own array,
-   * not one entry per joint. Empty on LinuxCNC 2.8, which does not report it.
+   * not one entry per joint. Empty if LinuxCNC's status does not report it.
    */
   miscError: number[];
 }
@@ -1421,7 +1421,8 @@ export interface CommandResponse {
   serial: number;
   /**
    * From SendCommand: RCS_DONE means the command was dispatched to LinuxCNC,
-   * not that it finished. From WaitComplete: the outcome of the wait.
+   * not that it finished (a stop is answered the same way, once its send
+   * has returned). From WaitComplete: the outcome of the wait.
    */
   status: RcsStatus;
   /** Error message if status is RCS_ERROR */
@@ -1439,26 +1440,25 @@ export interface CommandResponse {
    * set_limit, override_config, program_options, and program open, a close
    * followed by the open) it is the serial of the last one LinuxCNC took. Unset
    * when the command was not dispatched, which includes a command LinuxCNC
-   * did not take, or when the LinuxCNC bindings on the server do not expose
-   * the serial.
+   * did not take.
    */
   linuxcncSerial?:
     | number
     | undefined;
   /**
-   * From SendCommand: whether LinuxCNC's task had taken the command when the
-   * server's send returned. True: the task had echoed linuxcnc_serial. False:
-   * the command was written to LinuxCNC's command queue, but the task had
-   * not echoed it after LinuxCNC's own wait of about 5 seconds, so the task
+   * From SendCommand: what a good status read made after the server's send
+   * returned showed. True: the task had echoed linuxcnc_serial. False: the
+   * command was written to LinuxCNC's command queue, but the task had not
+   * echoed it (LinuxCNC's own wait of about 5 seconds ran out), so the task
    * is not answering. The command is not withdrawn: it stays in the queue
    * and runs when the task answers again, unless that LinuxCNC has shut
    * down or been restarted meanwhile. Unset when the server cannot tell:
-   * nothing was dispatched, the LinuxCNC bindings on the server do not
-   * expose the serial, the server's status turned out to belong to another
-   * LinuxCNC than the one that took the command (the server then stops),
-   * or the server is older than this field. It does not
-   * change status: RCS_DONE still means "dispatched". For a command sent as
-   * several LinuxCNC messages it describes the last one LinuxCNC took.
+   * nothing was dispatched, no good status read was made after the send
+   * (the status could not be read), the server's status turned out to belong to another LinuxCNC than the one
+   * that took the command (the server then stops), or the server is older
+   * than this field. It does not change status: RCS_DONE still means
+   * "dispatched". For a command sent as several LinuxCNC messages it
+   * describes the last one LinuxCNC took.
    */
   acknowledged?:
     | boolean
@@ -1468,8 +1468,9 @@ export interface CommandResponse {
    * nothing was written to LinuxCNC for this request, so sending it again
    * cannot run it twice. False does not mean that something was written,
    * only that the server cannot rule it out (a failure during a send, a
-   * command of several messages that failed part-way, a command helper
-   * process that died while it had the command). A server older than this
+   * command of several messages that failed part-way or that a stop cut
+   * short, a command helper process that died while it had the command). A
+   * command refused because of a stop is true. A server older than this
    * field never sets it.
    */
   notSent: boolean;
@@ -1785,6 +1786,19 @@ export interface ServerInfo {
    * INI file's [DISPLAY]DISPLAY. Empty from a server that predates the field.
    */
   errorChannelMode: string;
+  /**
+   * How many stops this server wrote to LinuxCNC that its task is not
+   * known to have taken: a stop whose send returned with the echo behind
+   * its serial (CommandResponse.acknowledged false) counts until a good
+   * status read shows the echo at or past it; a stop lost with the
+   * server's command helper process (it may still be in LinuxCNC's queue)
+   * counts until a stop written after it has been taken. While it is above
+   * 0, commands that are not stops are held and then refused (see
+   * SendCommand). A reconnect to the same LinuxCNC keeps it; one to a
+   * LinuxCNC that started again (its echo serial went backwards) clears
+   * it. Always 0 from a server older than this field.
+   */
+  stopsNotTaken: number;
 }
 
 function createBasePosition(): Position {
@@ -10432,7 +10446,7 @@ export const GetServerInfoRequest: MessageFns<GetServerInfoRequest> = {
 };
 
 function createBaseServerInfo(): ServerInfo {
-  return { serverVersion: "", linuxcncConnected: false, linuxcncVersion: "", errorChannelMode: "" };
+  return { serverVersion: "", linuxcncConnected: false, linuxcncVersion: "", errorChannelMode: "", stopsNotTaken: 0 };
 }
 
 export const ServerInfo: MessageFns<ServerInfo> = {
@@ -10448,6 +10462,9 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     }
     if (message.errorChannelMode !== "") {
       writer.uint32(34).string(message.errorChannelMode);
+    }
+    if (message.stopsNotTaken !== 0) {
+      writer.uint32(40).int32(message.stopsNotTaken);
     }
     return writer;
   },
@@ -10491,6 +10508,14 @@ export const ServerInfo: MessageFns<ServerInfo> = {
           message.errorChannelMode = reader.string();
           continue;
         }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.stopsNotTaken = reader.int32();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -10506,6 +10531,7 @@ export const ServerInfo: MessageFns<ServerInfo> = {
       linuxcncConnected: isSet(object.linuxcncConnected) ? globalThis.Boolean(object.linuxcncConnected) : false,
       linuxcncVersion: isSet(object.linuxcncVersion) ? globalThis.String(object.linuxcncVersion) : "",
       errorChannelMode: isSet(object.errorChannelMode) ? globalThis.String(object.errorChannelMode) : "",
+      stopsNotTaken: isSet(object.stopsNotTaken) ? globalThis.Number(object.stopsNotTaken) : 0,
     };
   },
 
@@ -10523,6 +10549,9 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     if (message.errorChannelMode !== "") {
       obj.errorChannelMode = message.errorChannelMode;
     }
+    if (message.stopsNotTaken !== 0) {
+      obj.stopsNotTaken = Math.round(message.stopsNotTaken);
+    }
     return obj;
   },
 
@@ -10535,6 +10564,7 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     message.linuxcncConnected = object.linuxcncConnected ?? false;
     message.linuxcncVersion = object.linuxcncVersion ?? "";
     message.errorChannelMode = object.errorChannelMode ?? "";
+    message.stopsNotTaken = object.stopsNotTaken ?? 0;
     return message;
   },
 };
