@@ -11,6 +11,7 @@ Run with: pytest tests/test_e2e.py -v -m e2e
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -2514,3 +2515,326 @@ def first_status_within(stub, seconds):
         except grpc.RpcError:
             time.sleep(0.05)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Stops first
+# ---------------------------------------------------------------------------
+
+# Pacing of the frozen-task stop test (what happened is read from the
+# answers, not assumed from these): the E-stop is sent this long after the
+# blocked command, and the queued command just before it.
+SECONDS_BEFORE_THE_STOP = 1.0
+QUEUED_COMMAND_SECONDS = 0.3
+# LinuxCNC waits about 5 s for the echo of each message; the E-stop's own
+# RPC answers after the blocked command's wait and its own.
+LINUXCNC_ECHO_WAIT = 5.0
+# The two clients of the healthy test.
+JOG_PAIRS = 30
+SECONDS_A_JOG_RUNS = 0.05
+SECONDS_FOR_A_JOG_TO_STOP = 2.0
+STOPPED_VELOCITY = 1e-3
+
+STOP_NOT_TAKEN_MESSAGE = "A stop has not been taken by LinuxCNC yet; the command was not sent"
+STOP_OVERTOOK_COMMAND_MESSAGE = "A stop was issued; the command was not sent"
+
+
+def stops_not_taken(stub):
+    return stub.GetServerInfo(linuxcnc_pb2.GetServerInfoRequest(), timeout=5).stops_not_taken
+
+
+# Rounds of the frozen-task stop test before it gives up on the order it needs.
+FROZEN_STOP_ROUNDS = 3
+
+
+def frozen_stop_round(linuxcnc_stub, ini_filename):
+    """
+    One round of TestE2EStopsFirst's frozen-task test: returns what was
+    observed. On every way out the task runs again; if the E-stop was
+    submitted, its RPC is waited for and then the server is read until it
+    holds no stop (the E-stop taken); then the machine is put back on,
+    checked. A failure to restore fails the round unless the round has
+    already failed (then it is printed, so the first failure stays the one
+    reported).
+    """
+    from concurrent import futures
+
+    mode_mdi = linuxcnc_pb2.LinuxCNCCommand(
+        mode=linuxcnc_pb2.ModeCommand(mode=linuxcnc_pb2.MODE_MDI)
+    )
+    e_stop = linuxcnc_pb2.LinuxCNCCommand(
+        state=linuxcnc_pb2.StateCommand(state=linuxcnc_pb2.STATE_ESTOP)
+    )
+
+    def feed_override(scale):
+        return linuxcnc_pb2.LinuxCNCCommand(feedrate=linuxcnc_pb2.FeedrateCommand(scale=scale))
+
+    task = task_of_this_linuxcnc(ini_filename)
+    rpc_pool = futures.ThreadPoolExecutor(max_workers=3)
+    observed = {}
+    stop_call = None
+    round_failed = True
+    try:
+        try:
+            stop_task_holding_nothing(task)
+        except (PermissionError, ProcessLookupError) as signal_error:
+            pytest.skip(f"Cannot freeze LinuxCNC's task: {signal_error}")
+        blocked = rpc_pool.submit(linuxcnc_stub.SendCommand, mode_mdi, timeout=60)
+        time.sleep(SECONDS_BEFORE_THE_STOP)
+        assert not blocked.done(), f"the command came back from a frozen task: {blocked.result()}"
+        queued = rpc_pool.submit(linuxcnc_stub.SendCommand, feed_override(0.8), timeout=60)
+        time.sleep(QUEUED_COMMAND_SECONDS)
+        stop_sent = time.monotonic()
+        stop_call = rpc_pool.submit(linuxcnc_stub.SendCommand, e_stop, timeout=60)
+        observed["queued_response"] = queued.result(timeout=60)
+        observed["blocked_response"] = blocked.result(timeout=60)
+        observed["stop_answer"] = stop_call.result(timeout=60)
+        observed["stop_seconds"] = time.monotonic() - stop_sent
+        # Still frozen: the E-stop is written and not taken.
+        observed["counted_while_frozen"] = stops_not_taken(linuxcnc_stub)
+        observed["refused"] = linuxcnc_stub.SendCommand(feed_override(1.0), timeout=30)
+        task.continue_if_alive()
+        round_failed = False
+    finally:
+        try:
+            task.continue_if_alive()
+        finally:
+            task.close()
+            rpc_pool.shutdown(wait=False)
+        try:
+            deadline = time.monotonic() + SETTLE_SECONDS
+            if stop_call is not None:
+                # The E-stop was submitted, so the machine is not put back on
+                # until it has been taken. An RPC that answered ended after
+                # the stop was written (or refused), and the hold is recorded
+                # before that, so from then on a count of 0 means taken (or
+                # never written); a count sampled earlier could be 0 because
+                # the stop was not written yet. Its echo, where its serial is
+                # known, also shows it taken.
+                futures.wait([stop_call], timeout=max(0.0, deadline - time.monotonic()))
+                assert stop_call.done(), "the E-stop's RPC did not end after the thaw"
+                stop_serial = None
+                if stop_call.exception() is not None:
+                    # Ended by its client (a deadline, say), not by the server:
+                    # once accepted, the stop is still written. Wait until it
+                    # has been counted, so the wait below does not end at once.
+                    while (
+                        stops_not_taken(linuxcnc_stub) == 0
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(STATE_POLL_INTERVAL)
+                elif stop_call.result().HasField("linuxcnc_serial"):
+                    stop_serial = stop_call.result().linuxcnc_serial
+                while True:
+                    status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=10)
+                    if stop_serial is not None and serial_reached(
+                        status.task.echo_serial_number, stop_serial
+                    ):
+                        break
+                    if stops_not_taken(linuxcnc_stub) == 0:
+                        break
+                    assert time.monotonic() < deadline, "the E-stop was not taken after the thaw"
+                    time.sleep(STATE_POLL_INTERVAL)
+            else:
+                status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=10)
+            observed["status_after"] = status
+            observed["accepted_after"] = linuxcnc_stub.SendCommand(
+                feed_override(1.0), timeout=30
+            )
+            ensure_machine_on(linuxcnc_stub)
+            observed["restored"] = linuxcnc_stub.GetStatus(
+                linuxcnc_pb2.GetStatusRequest(), timeout=10
+            )
+        except BaseException as restore_error:
+            if not round_failed:
+                raise
+            print(f"could not restore the machine after the failed round: {restore_error!r}")
+    return observed
+
+
+@pytest.mark.e2e
+class TestE2EStopsFirst:
+    """A stop is answered within its bound, goes first, and holds the other commands."""
+
+    def test_e_stop_behind_a_command_the_frozen_task_has_not_taken(
+        self, linuxcnc_stub
+    ):
+        """
+        The task is frozen (at a moment it holds none of LinuxCNC's
+        buffers). A mode command is written and waits for the task; a feed
+        override follows it; an E-stop comes. The E-stop is written next,
+        right after the mode command's call returns; the feed override is
+        refused without being written; the E-stop's RPC answers after
+        LinuxCNC's own wait, written and not taken; while the task stays
+        frozen the server counts it and refuses a command; once the task
+        runs, the count is 0 and a command is accepted.
+
+        The order is read from the answers, not assumed from the pauses
+        between the sends: if a slow runner let the E-stop arrive before the
+        mode command had its turn, the mode command is refused as overtaken
+        and the round is run again, after the machine has been put back.
+        """
+        status_before = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=10)
+        for _ in range(FROZEN_STOP_ROUNDS):
+            observed = frozen_stop_round(linuxcnc_stub, status_before.task.ini_filename)
+            if observed["blocked_response"].status == linuxcnc_pb2.RCS_DONE:
+                break
+        else:
+            pytest.fail(
+                f"In {FROZEN_STOP_ROUNDS} rounds the mode command never had its turn before "
+                f"the E-stop arrived: {observed['blocked_response']}"
+            )
+
+        blocked_response = observed["blocked_response"]
+        stop_answer = observed["stop_answer"]
+        # Both calls waited for LinuxCNC's echo and gave up: written, not taken.
+        assert blocked_response.acknowledged is False
+        assert stop_answer.status == linuxcnc_pb2.RCS_DONE, stop_answer.error_message
+        assert stop_answer.acknowledged is False
+        # Written next: nothing went between the mode command and the E-stop.
+        assert stop_answer.linuxcnc_serial == blocked_response.linuxcnc_serial + 1
+        assert observed["stop_seconds"] > LINUXCNC_ECHO_WAIT
+        # The feed override was not written: refused as overtaken if it was
+        # waiting for the turn when the E-stop came, or held if it arrived
+        # after it. Either way, nothing of it reached LinuxCNC.
+        queued_response = observed["queued_response"]
+        assert queued_response.status == linuxcnc_pb2.RCS_ERROR
+        assert queued_response.not_sent
+        assert queued_response.error_message in (
+            STOP_OVERTOOK_COMMAND_MESSAGE, STOP_NOT_TAKEN_MESSAGE
+        )
+        assert observed["counted_while_frozen"] == 1
+        refused = observed["refused"]
+        assert refused.status == linuxcnc_pb2.RCS_ERROR
+        assert refused.not_sent
+        assert refused.error_message == STOP_NOT_TAKEN_MESSAGE
+        # After the thaw: the mode command took effect first, the E-stop
+        # after it, nothing is left untaken, and a command is accepted.
+        status_after = observed["status_after"]
+        assert status_after.task.task_state == linuxcnc_pb2.STATE_ESTOP
+        assert status_after.task.task_mode == linuxcnc_pb2.MODE_MDI
+        assert serial_reached(status_after.task.echo_serial_number, stop_answer.linuxcnc_serial)
+        # The feed override never reached LinuxCNC.
+        assert status_after.trajectory.feedrate != pytest.approx(0.8)
+        assert observed["accepted_after"].status == linuxcnc_pb2.RCS_DONE
+        # The machine was put back on (frozen_stop_round).
+        assert observed["restored"].task.task_state == linuxcnc_pb2.STATE_ON
+
+    def test_jog_pairs_and_a_streaming_client_lose_nothing_silently(self, linuxcnc_stub, grpc_channel):
+        """
+        One client streams feed overrides while another sends jog start and
+        jog stop pairs. A feed override a jog stop overtakes is refused with
+        not_sent; none is lost without saying so, and after every jog stop
+        the axis stops.
+        """
+        home_all(linuxcnc_stub)
+        linuxcnc_stub.SendCommand(linuxcnc_pb2.LinuxCNCCommand(
+            teleop=linuxcnc_pb2.TeleopCommand(enable=True)
+        ))
+        wait_for_condition(
+            linuxcnc_stub,
+            lambda s: s.trajectory.motion_mode == linuxcnc_pb2.TRAJ_MODE_TELEOP,
+            description="teleop mode",
+        )
+        streaming_stub = linuxcnc_pb2_grpc.LinuxCNCServiceStub(grpc_channel)
+        jogging_channel = grpc.insecure_channel(E2E_TARGET)
+        jogging_stub = linuxcnc_pb2_grpc.LinuxCNCServiceStub(jogging_channel)
+        stop_streaming = threading.Event()
+        streamed = []
+        streaming_failures = []
+
+        def stream_feed_overrides():
+            index = 0
+            try:
+                while not stop_streaming.is_set():
+                    streamed.append(streaming_stub.SendCommand(
+                        linuxcnc_pb2.LinuxCNCCommand(
+                            feedrate=linuxcnc_pb2.FeedrateCommand(scale=0.9 if index % 2 else 1.0)
+                        ),
+                        timeout=10,
+                    ))
+                    index += 1
+            except BaseException as streaming_error:
+                # Recorded and checked below: a thread's exception would
+                # otherwise not fail the test.
+                streaming_failures.append(streaming_error)
+
+        jog_stop = linuxcnc_pb2.LinuxCNCCommand(
+            jog=linuxcnc_pb2.JogCommand(type=linuxcnc_pb2.JOG_STOP, is_joint=False, index=0)
+        )
+        streaming_thread = threading.Thread(target=stream_feed_overrides)
+        streaming_thread.start()
+        jog_starts = []
+        left_moving = []
+        pairs_seen_moving = 0
+        try:
+            for pair in range(JOG_PAIRS):
+                jog_start = jogging_stub.SendCommand(
+                    linuxcnc_pb2.LinuxCNCCommand(jog=linuxcnc_pb2.JogCommand(
+                        type=linuxcnc_pb2.JOG_CONTINUOUS, is_joint=False, index=0,
+                        velocity=1.0 if pair % 2 == 0 else -1.0,
+                    )),
+                    timeout=10,
+                )
+                jog_starts.append(jog_start)
+                time.sleep(SECONDS_A_JOG_RUNS)
+                if jog_start.status == linuxcnc_pb2.RCS_DONE:
+                    moving = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=5)
+                    if abs(moving.axes[0].velocity) >= STOPPED_VELOCITY:
+                        pairs_seen_moving += 1
+                stop_response = jogging_stub.SendCommand(jog_stop, timeout=10)
+                assert stop_response.status == linuxcnc_pb2.RCS_DONE, stop_response.error_message
+                # Written (the axis stopping is checked by polling below).
+                assert stop_response.HasField("linuxcnc_serial"), stop_response
+                stopped_by = time.monotonic() + SECONDS_FOR_A_JOG_TO_STOP
+                while True:
+                    status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=5)
+                    if abs(status.axes[0].velocity) < STOPPED_VELOCITY:
+                        break
+                    if time.monotonic() > stopped_by:
+                        left_moving.append((pair, status.axes[0].velocity))
+                        break
+                    time.sleep(0.02)
+        finally:
+            stop_streaming.set()
+            streaming_thread.join(30)
+            final_stop = jogging_stub.SendCommand(jog_stop, timeout=10)
+            jogging_channel.close()
+            final_status = wait_for_condition(
+                linuxcnc_stub,
+                lambda s: abs(s.axes[0].velocity) < STOPPED_VELOCITY,
+                timeout=SECONDS_FOR_A_JOG_TO_STOP,
+                description="the axis stopped after the final jog stop",
+            )
+            feed_restored = linuxcnc_stub.SendCommand(
+                linuxcnc_pb2.LinuxCNCCommand(feedrate=linuxcnc_pb2.FeedrateCommand(scale=1.0)),
+                timeout=10,
+            )
+
+        assert final_stop.status == linuxcnc_pb2.RCS_DONE, final_stop.error_message
+        assert abs(final_status.axes[0].velocity) < STOPPED_VELOCITY
+        assert feed_restored.status == linuxcnc_pb2.RCS_DONE, feed_restored.error_message
+        assert not streaming_failures, f"the streaming client failed: {streaming_failures[0]!r}"
+        assert not left_moving, f"the axis was left moving after a jog stop: {left_moving}"
+        # The jog stops stopped something: most jogs were seen moving first.
+        assert pairs_seen_moving >= JOG_PAIRS // 2, f"only {pairs_seen_moving} jogs seen moving"
+        assert streamed, "the streaming client sent nothing"
+        accepted_serials = []
+        for response in streamed + jog_starts:
+            if response.status == linuxcnc_pb2.RCS_DONE:
+                assert response.HasField("linuxcnc_serial"), response
+                accepted_serials.append(response.linuxcnc_serial)
+                continue
+            assert response.status == linuxcnc_pb2.RCS_ERROR and response.not_sent, response
+            assert response.error_message in (
+                STOP_OVERTOOK_COMMAND_MESSAGE, STOP_NOT_TAKEN_MESSAGE
+            ), response.error_message
+        # Every accepted command was taken: LinuxCNC's task takes its queue
+        # in order, so an echo at or past the highest accepted serial covers
+        # them all.
+        highest_accepted = max(accepted_serials)
+        wait_for_condition(
+            linuxcnc_stub,
+            lambda s: serial_reached(s.task.echo_serial_number, highest_accepted),
+            description="every accepted command taken",
+        )

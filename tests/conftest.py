@@ -9,6 +9,11 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
+# As the server has it (linuxcnc_grpc/__init__.py), set before any test
+# module imports grpc: with gRPC's fork support on, starting a command
+# helper from a process with gRPC threads can stall in fork.
+os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "false")
+
 import pytest
 
 
@@ -38,6 +43,13 @@ class HelperStandIn:
         # helper ever waits for the other end to be opened.
         self._entered_descriptor = os.open(control_directory / "entered", os.O_RDWR)
         self._release_descriptor = os.open(control_directory / "release", os.O_RDWR)
+
+    def processes_that_polled(self) -> list[int]:
+        """Process ids of the helpers that made a status poll, one per poll."""
+        poll_log = self.control_directory / "polls.log"
+        if not poll_log.exists():
+            return []
+        return [int(line) for line in poll_log.read_text().split()]
 
     def set_behaviour(self, method_name: str, behaviour: str) -> None:
         """Give a command method (or "*", "command", "stat.poll") a behaviour."""

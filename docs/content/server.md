@@ -24,15 +24,22 @@ The linuxcnc-grpc server runs on your LinuxCNC machine and exposes both LinuxCNC
 - Python 3.10+
 - Network access to the machine (for remote clients)
 
-LinuxCNC 2.8 is not enough for the server as shipped. The HAL service lists
-pins, signals and parameters with `hal.get_info_pins`, `hal.get_info_signals`
-and `hal.get_info_params`, which 2.8's `hal` module does not have, and the
-server does not start without the HAL service. The LinuxCNC service on its own
-(status, commands, machine configuration) also works with 2.8's bindings, which
-matters only if you build a gRPC server from `LinuxCNCServiceServicer`
-yourself. On 2.8 the status fields that LinuxCNC does not report there
-(`ini_filename`, `num_extrajoints`, `tool_from_pocket`, `misc_error`) are left
-at their defaults.
+**Supported LinuxCNC versions: 2.9 and newer.** This is the one place the
+documentation says why.
+
+- The HAL service lists pins, signals and parameters with `hal.get_info_pins`,
+  `hal.get_info_signals` and `hal.get_info_params`, which LinuxCNC 2.8's `hal`
+  module does not have. On 2.8 the server refuses to start, with
+  `LinuxCNC 2.9 or newer is required: this LinuxCNC's hal module has no
+  get_info_pins, get_info_signals or get_info_params (LinuxCNC 2.8 and older)`.
+  1.0 needed these functions too.
+- The server tells its commands apart by LinuxCNC's command serial
+  (`linuxcnc.command().serial`). A LinuxCNC whose Python module has no such
+  serial is refused when the server connects: `LinuxCNC 2.9 or newer is
+  required: this LinuxCNC's Python module has no command.serial`. With
+  `--require-linuxcnc` the server exits at start; otherwise it logs the error,
+  stays `NOT_SERVING` and `serve()` exits with status 1, as for the other
+  conditions that need a restart.
 
 ## Installation
 
@@ -270,8 +277,11 @@ holds:
   file it logs a warning, and a removed segment that matches only LinuxCNC's
   usual keys is then logged but does not stop it. On Linux the server compares the segments
   it has attached (`/proc/self/maps`) with the ones that exist
-  (`/proc/sysvipc/shm`). It looks once after connecting, before every command,
-  and every 2 seconds in the background, also when no client is connected.
+  (`/proc/sysvipc/shm`). It looks once after connecting, before every command
+  that is not a stop, and every 2 seconds in the background, also when no
+  client is connected. A stop makes no check of its own, so that nothing
+  delays it: it goes through a newly started command helper once the server
+  has found its LinuxCNC gone.
   Where `/proc` cannot be read the check is skipped.
 - **The status channel fails for good.** Five status reads in a row, over at
   least 2 seconds, fail with an error other than LinuxCNC's own
@@ -373,18 +383,20 @@ each other, in order. A client deadline does not withdraw a command either. A
 given up meanwhile; only a command still waiting for its turn is dropped when
 its client goes away (unless it only stops something, see below).
 
-**Commands are sent one at a time, a stop included.** The server sends one
-command, with all its messages, before it starts the next. A command that
-arrives while another waits for the task waits for its turn: a feed override
-sent 0.5 s after a mode change returned after 9.5 s, both with `acknowledged`
-false. That applies to an E-stop or an abort sent through the server as well.
-A command waiting its turn is answered `RCS_ERROR` with `not_sent` true,
-without being sent, if its client goes away or the server stops, except a
-command that only stops something (E-stop, machine off, program abort and
-pause, jog stop, spindle off), which always waits and is sent. Every waiting
-command occupies one of the server's worker threads (10 by default). Do not
-make the server the machine's only way to stop: the E-stop chain of a machine
-belongs in its hardware and HAL configuration.
+**Commands are sent one at a time, stops first.** The server sends one
+command, with all its messages, before it starts the next. When that one is
+done it sends a waiting stop (E-stop, machine off, program abort and pause,
+jog stop, spindle off) if there is one, and otherwise the command that has
+waited longest. A command that arrives while another waits for the task waits
+for its turn: a feed override sent 0.5 s after a mode change returned after
+9.5 s, both with `acknowledged` false. A command waiting its turn is answered
+`RCS_ERROR` with `not_sent` true, without being sent, if its client goes away,
+the server stops or a stop arrives; a stop is always sent. What a stop changes
+for the other commands is described in [Stops go first](#stops-go-first).
+Every waiting command occupies one of the threads of the server's
+`SendCommand` pool (16 by default, see [Thread Pool](#thread-pool)). Do not make the server the
+machine's only way to stop: the E-stop chain of a machine belongs in its
+hardware and HAL configuration.
 
 **The rest of the server keeps answering.** LinuxCNC's send call waits
 without letting any other Python thread of the process run. A server that made
@@ -405,24 +417,25 @@ the medians of 100 commands with and without it were 50 and 49 ms for a mode
 change and 29 and 24 ms for a feed override.
 
 **What `acknowledged` tells.** `CommandResponse.acknowledged` is set on every
-command that was dispatched with LinuxCNC bindings that report serials (2.8,
-2.9 and master do):
+command that was dispatched:
 
-- `true`: the task had echoed the command's serial when the send returned. It
-  has taken the command; it may still be executing it.
+- `true`: a status read made after the send returned showed the command's
+  serial echoed. The task has taken the command; it may still be executing
+  it.
 - `false`: the command was written to LinuxCNC's queue, but the task had not
   taken it after LinuxCNC's 5-second wait. The task is not answering. The
   command runs whenever the task does, as long as that LinuxCNC is not shut
   down or restarted first; read the status
   (`task.echo_serial_number` reaching `linuxcnc_serial`, then the state you
   expect) before you rely on it or send it again. The server logs a warning.
-- unset: the server cannot tell (nothing was dispatched, the bindings have
-  no serial, the status poll right after the send failed, or the server's
-  status belongs to another LinuxCNC than the one that took the command; see
+- unset: the server cannot tell (nothing was dispatched; no good status read
+  was made after the send: the read failed; the server reconnected to LinuxCNC between the send
+  and the read; or the server's status belongs to another LinuxCNC than the
+  one that took the command; see
   [When the server finds its LinuxCNC gone](#when-the-server-finds-its-linuxcnc-gone)).
 
-`RCS_DONE` keeps its meaning, "dispatched". For a command sent as several
-LinuxCNC messages, `acknowledged` describes the last one.
+`RCS_DONE` keeps its meaning, "dispatched", for stops too. For a command sent
+as several LinuxCNC messages, `acknowledged` describes the last one.
 
 **The command helper process.** The server starts it when it connects to
 LinuxCNC. It shows in `ps` as a child of the server:
@@ -460,6 +473,20 @@ writes to LinuxCNC before it answers, so the server cannot know. Check the
 status before sending it again. Health stays `SERVING` meanwhile, because the
 server's connection to LinuxCNC is unchanged; if no helper can be started,
 commands are answered `RCS_ERROR` with `not_sent` true.
+
+The helper reports each request it has read before it calls into LinuxCNC. A
+helper whose report has not come after a second (stopped, or not reading) is
+ended, so a stop behind it does not wait for it. If it had written nothing
+after the request, the command is answered with `not_sent` true; if it had
+written anything (its report included), the command may have been sent. In
+the rare case that the report came just before the helper was ended, the
+helper may have died inside its call to LinuxCNC. If it died holding
+LinuxCNC's command or status buffer, that buffer stays taken until LinuxCNC is
+restarted (no program can send that LinuxCNC a command, or every send waits
+out LinuxCNC's 5-second wait). On Linux the server then logs an error saying
+that LinuxCNC's command or status channel may be blocked and that restarting
+LinuxCNC clears it; it does not stop by itself over this. On the simulator,
+3000 helpers killed right after their report left neither buffer taken.
 
 **Turning it off.** `--in-process-commands` (or
 `create_server(command_helper=False)`) sends commands from the server's own
@@ -633,6 +660,318 @@ file, on every read while it stays stopped (measured with a 15-second stop:
 `GetStatus` 10.0 s and health 9.99 s late). The status object is still
 replaced rather than the connection renewed.
 
+## Stops go first
+
+A stop is a command that can only stop something: `state` `STATE_ESTOP` or
+`STATE_OFF`, `program` `abort` or `pause`, `jog` `JOG_STOP` and `spindle`
+`SPINDLE_CMD_OFF`. Nothing else counts: brake engage does not (braking a
+turning spindle is not plainly harmless), nor does an override set to zero.
+
+LinuxCNC has one command queue for all its clients. A message written to it
+waits behind every message written before it, and nothing overtakes it there.
+LinuxCNC's send call writes a message and then waits up to 5 seconds for the
+task to take it, so while the task does not answer, every message ahead of a
+stop costs that stop up to 5 seconds. A stop that waited for its turn like
+any other command, with turns given out in no particular order, was written
+5 to 8 seconds after it was sent behind three queued commands, at random, and
+about 30 seconds after behind ten (measured with the task frozen). The server
+cannot change LinuxCNC's queue. It decides which of the messages it
+has not written yet goes next, and it writes them all through the one command
+helper process, so the order in which it writes them is the order LinuxCNC
+takes them in.
+
+### What the server does
+
+**A stop takes the next turn.** It goes ahead of every command still waiting.
+The message being sent when the stop arrives is not interrupted (LinuxCNC's
+send call cannot be cut short); the stop is written as soon as that call
+returns, after at most about 5 seconds while the task does not answer (twice
+that for program open, which LinuxCNC sends as two messages in one call).
+Among waiting stops, E-stop and machine off go first, then the others in the
+order they arrived, with one limit: an E-stop or machine off goes ahead of a
+stop accepted before it only once. So a stop waits for the stops accepted
+before it, for at most one E-stop or machine off accepted after it, and for
+the message being written; a stream of E-stops cannot keep a jog stop
+waiting. Each stop is written by the `SendCommand` call that received it, in
+the server's `SendCommand` thread pool like every other command; there is
+one writer, and the order of the turns is the order of the writes.
+
+**A stop is answered like any other command**, once its LinuxCNC call has
+returned: `RCS_DONE` with `linuxcnc_serial`, and `acknowledged` true when the
+task echoed it, false when LinuxCNC gave up waiting for the echo after about
+5 seconds (the stop is in LinuxCNC's queue and not yet taken), unset when the
+status could not be read afterwards or belongs to another LinuxCNC. Behind a
+command the task does not answer, a stop's call therefore takes that
+command's wait and then its own, about 10 seconds. A client whose deadline is
+shorter gets `DEADLINE_EXCEEDED`; the stop is written all the same and holds
+the other commands as below. Once a stop waits for its turn, nothing its
+client does withdraws it: a stop late is safe, a stop dropped is not. A stop
+refused before it waits gets `RCS_ERROR` with `not_sent` true (an index
+beyond the fixed arrays, below) or a gRPC status (`UNAVAILABLE` while the
+server is not connected to LinuxCNC).
+
+**Nothing on a stop's way to LinuxCNC waits for a status read.** The server
+reads LinuxCNC's status under a lock, and a read can wait for the status
+buffer (when the task stopped while it held it). A stop takes no such lock and
+makes no read of its own before it is handed to the command helper. It only
+reads whether LinuxCNC has been found gone; finding that out is left to the
+server's instance watch and to the commands that are not stops, and a stop's
+way declares nothing. Its index is checked only against LinuxCNC's fixed
+arrays (joints 0 to 15, axes 0 to 8, spindles 0 to 7), not against the
+joints and spindles the machine has, so a jog stop or spindle off for one the
+machine does not have goes to LinuxCNC (measured with the machine on: a jog
+stop for joint 10 or for axis W is taken and changes nothing; a spindle off
+for spindle 5 is taken and LinuxCNC posts `Attempt to stop non-existent
+spindle <5>` as an error message). A command helper started for a stop does
+not check the status first (when LinuxCNC is not running its write is not
+taken, and the stop is answered `RCS_ERROR`, `not_sent` true); such a helper
+is never used by a command that is not a stop and is ended after the stop. A
+reconnect holds the server's turn to write only for the moment it takes to
+switch the channels.
+
+Commands that are not stops do their slow work before they wait for their
+turn: they start a command helper if theirs has died, make the status read
+their index check needs, and resolve a program's file name; and they read the
+status for `acknowledged` only after they have given the turn back. A stop
+waiting behind one therefore waits for none of that, only for the message it
+is writing. If that work is out of date when the turn comes (the server
+reconnected, or the helper died meanwhile), the command gives the turn back
+and does it again, and is refused (`not_sent` true) after three tries.
+**One thing still delays a stop: while a status read waits for a held
+buffer, LinuxCNC's Python module keeps the whole server process from
+running**, every RPC included, for up to the status read timeout (0.1 s by
+default, see [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status)).
+Measured during such reads: with the default timeout an E-stop was handed to
+the helper 2 to 5 ms after it was sent (about 30 ms when a helper had to be
+started for it first), also with 40 `GetStatus` calls made at once; with
+`--status-read-timeout 10` it was handed over 9.5 s after it was sent, when the
+read ended, and `GetServerInfo` took as long. Keep the default.
+
+**A command a stop overtakes is not sent.** Every command that was waiting
+for its turn when a stop arrived is answered at once with `RCS_ERROR`,
+`not_sent` true and the text `A stop was issued; the command was not sent`,
+on a healthy machine too and whichever client sent it. Written after the stop
+it would undo it: with stops going first and nothing refused, a jog start
+that was waiting when another client's jog stop arrived was written after
+the stop and left the axis moving, in 995 to 1000 of 1000 pairs while a third
+client kept the server busy (measured). "Waiting" starts when the server's
+`SendCommand` handler starts, so a command and a stop that arrive together are
+decided by which handler the server ran first, which is close to but not
+exactly the order the RPCs arrived in. The check is made again at the
+hand-over to the command helper, the last moment before a message goes out,
+so a stop accepted after the command's last look still goes first. The
+command being sent when the stop arrives is not refused. A command sent as
+several LinuxCNC messages (`coolant`, `set_limit`, `override_config`,
+`program_options`) whose first message is already out is cut short: the stop
+goes next, and the rest of the command is not sent (`RCS_ERROR`, `A stop was
+issued; the rest of the command was not sent`, `not_sent` false, since part
+of it went out; the part that went out is what `WaitComplete` follows).
+`program` `open` is one LinuxCNC call that sends two messages and cannot be
+cut.
+
+**Commands are held until a status read shows a written stop taken.** Once a
+stop's call has returned and no good status read has yet shown the task's
+echo at or past its serial, the other commands, from every client, are held:
+
+- A command that arrives then waits, for at most 1 second from its arrival,
+  reading the status itself every 50 ms while it waits (before it waits for
+  its turn, so no stop waits for those reads), and is sent as soon as the
+  stop is shown taken.
+- If it is still not taken when its second is up, the command is answered
+  `RCS_ERROR`, `not_sent` true, `A stop has not been taken by LinuxCNC yet;
+  the command was not sent`.
+- Once the oldest stop that is still not taken was written more than that
+  second ago, every further command is refused at once with the same text,
+  after one status read of its own (so a hold the task ended long ago is seen
+  to have ended even when no client reads the status). Stops that the task
+  takes quickly, however many and however close together, only delay
+  commands.
+- A command held this way is overtaken, and refused, by any further stop. So
+  while stops keep arriving faster than LinuxCNC takes them, every command of
+  every other client that waits is refused in turn: **a client that streams
+  stops starves the other clients' commands.**
+- A stop lost with the command helper process (the helper died while it had
+  the stop, so it may be in LinuxCNC's queue) holds by itself until a stop
+  written after it has been taken: `A stop was lost with its helper process
+  and may still be in LinuxCNC's queue; the command was not sent. Sending a
+  stop again clears this`. So does a stop whose turn ended in an unexpected
+  failure after its message may have gone out. An untargeted `WaitComplete`
+  made after a lost stop answers `RCS_ERROR` saying so (until a later
+  command has been dispatched and recorded).
+
+The hold ends only on evidence: a good status read whose `echo_serial_number`
+has reached the newest stop the server wrote (compared as a signed 32-bit
+difference). It never ends because time has passed. A reconnect to the same
+LinuxCNC (the server replaces a status channel that failed) keeps it: the
+stops may still be in its queue. Only a reconnect to a LinuxCNC that started
+again, whose echo serial is behind the one seen before the new connection's
+first read, ends it. The echo serial is all the server has to tell the two
+apart, and it cannot prove that the LinuxCNC is the same: one that started
+again and whose echo serial is already past the old value is taken for the
+same one, and the hold then lasts until a stop is taken. After any reconnect
+the server no longer knows the latest command; an untargeted `WaitComplete`
+made while the hold lasts answers `RCS_ERROR` (`The connection to LinuxCNC
+changed; the latest command's outcome is not known`). While the status
+cannot be read no read can show a stop taken, so the hold stays and commands
+are refused with its texts; a command held behind a stop gets the hold's
+text, not the `status-unreadable` refusal. A stop the server refused, that
+LinuxCNC did not take (its command queue was full), or whose serial the
+server's status cannot judge (the status belongs to another LinuxCNC) holds
+nothing. Stops themselves are never held or refused by any of this.
+Measured: the hold was kept across the reconnect 6 of 6, a feed override was refused with the hold's text, an untargeted `WaitComplete` after the reconnect answered `RCS_ERROR` ("The connection to LinuxCNC changed; the latest command's outcome is not known"), and the hold cleared 0.12 to 0.19 s after the task was continued.
+
+**`GetServerInfo` shows the stops not taken.** `ServerInfo.stops_not_taken`
+is the number of stops the server wrote that no good status read has shown
+taken, plus each stop lost with the command helper process, counted one
+each. It is computed from the hold on every call and read without any lock
+a blocked send or a status read can hold. Measured with two clients each
+sending a stop every 20 ms for 3 s to a frozen task:
+Measured with two clients each sending a stop every 20 ms for 3 s to a frozen task (three runs, 258 to 268 stops): every stop was written once the task ran, each answered with `acknowledged` true, and the echo reached the last one 6.8 to 7.2 s after the task was continued. `stops_not_taken` stayed 0 throughout: it counts only stops whose call has returned with the echo behind them, and stops waiting for their turn are not counted (they go ahead of every command by priority instead).
+A server that does not send stops first reports 0.
+
+**`SendCommand` has threads of its own.** Every RPC in progress holds a
+worker thread, and one that finds none free waits before it starts, where the
+server cannot see it. `SendCommand` therefore runs in a pool of its own:
+`max_workers // 2` threads, at least 4 (16 with the default 32). Commands that
+are not stops may take all of them but two (14 by default, 3 with 10 workers,
+2 with 8 or fewer); one more is answered `RCS_ERROR`, `not_sent` true, `Too
+many commands are waiting; the command was not sent`. Stops are never counted
+or refused, and a stop holds a thread of this pool for its whole call,
+LinuxCNC's waits included: many stops sent while the task does not answer can
+fill the pool and its queue. Everything else runs in the general pool of
+`max_workers` threads, where the calls that can last are capped so that two
+threads stay for short calls: health watchers get at most half of
+`max_workers - 2` and never more than 4, and the streams (status, error, HAL)
+and `WaitComplete` calls together the rest (26 with 32 workers, 4 with 10).
+One more stream or `WaitComplete` is refused with `RESOURCE_EXHAUSTED`, one
+more health watcher with `UNIMPLEMENTED`. So streams, watchers and slow
+status calls cannot take the threads a stop needs: the server's tests fill
+the general pool (every stream and watcher allowed, `GetStatus` calls blocked
+and more queued behind them) and every command the limit allows, and require
+an E-stop's handler to start within half a second. This does not make a
+stop's thread certain; see [What the server cannot do](#what-the-server-cannot-do).
+When the server stops, both pools stay in use until the transport has
+terminated, and are then shut down; a call handed to a pool after that is
+refused, not raised into gRPC. Measured on the 2.9.4 simulator with the
+default 32 workers and the task frozen while it held none of LinuxCNC's
+buffers:
+
+- The general pool full (26 status streams and 4 health watchers open, a third
+  stream refused with `RESOURCE_EXHAUSTED`, 64 threads calling `GetStatus` back
+  to back) and all 14 commands in progress (one blocked in its send, 13
+  waiting): the E-stop's handler started 0.4 to 1.2 ms after it was sent, on a thread of the command pool every time (five runs); its RPC answered after about 8.5 s, after the blocked command's wait and its own, with `acknowledged` false.
+- The same 14 commands, and 64 threads sending `SendCommand` calls that were
+  refused (`Too many commands are waiting`): 15.6 to 16.5 ms (five runs, about 48,800 refusals each).
+  That is the queue in front of it: the refusals ahead of the stop each took
+  a command thread for a moment.
+
+See [Thread Pool](#thread-pool).
+
+### Measured
+
+On the LinuxCNC 2.9.4 simulator with the task process frozen by `SIGSTOP`
+(three runs each, medians; times from the first command of the scenario;
+"before" is the server without stops first, run the same way).
+
+| Scenario | Stop written, before | Stop written, now | Stop answered, before | Stop answered, now |
+|---|---|---|---|---|
+| E-stop at 0.2 s behind a mode change blocked from 0; task continued at 2 s | 2.06 s | 2.05-2.07 s, when the mode change returned | 2.25 s | 2.17-2.19 s, `acknowledged` true |
+| The same, task continued at 8 s | 5.01 s | 5.02-5.03 s (8.09 s in one run), when the mode change returned | 8.17 s | 8.20-8.22 s, `acknowledged` true |
+| E-stop at 1.0 s behind a blocked mode change and two queued commands; continued at 8 s | 8.11 s (5.01-8.12) | 5.02 s, when the mode change returned | 8.24 s | 8.19-8.26 s, `acknowledged` true |
+| E-stop at 0.5 s while `coolant` waits on its first message; continued at 8 s | 8.12 s | 5.01-5.02 s, when mist returned (flood not sent) | 8.26 s | 8.13-8.23 s, `acknowledged` true |
+| Task running, error queue full: E-stop, six jog stops at 0.3 s (5 s each in E-stop), a second E-stop at 1.0 s | second E-stop 25.35 s (15.33-25.35) | 1.005 s, at once (the server read the error queue, its default on this headless simulator, so the queue did not stay full) | 25.48 s | 1.13-1.15 s, `acknowledged` true |
+| `SIGTERM` to the server at 1.2 s, E-stop behind a blocked command; continued at 8 s | 5.04 s | about 5.03 s, when the mode change returned, during the shutdown | `UNAVAILABLE` at 6.36 s | `UNAVAILABLE` at 6.0-6.3 s; in effect after the task continued, 3 of 3 |
+| `SIGKILL` to the server at 1.2 s, same | not written | not written (killed while waiting for its turn), 3 of 3 | `UNAVAILABLE` | `UNAVAILABLE` |
+
+What the other commands got: the commands queued behind the blocked one were refused at the moment the E-stop arrived (`A stop was issued; the command was not sent`), the `coolant` command sent its first message and not its second (`A stop was issued; the rest of the command was not sent`), and every E-stop was written within 2 ms of the call ahead of it returning and took effect after it; in the `SIGTERM` case the E-stop was still written during the shutdown and took effect when the task was continued (3 of 3); after `SIGKILL` it was lost (3 of 3), as it was before.
+
+On a healthy simulator: the medians of 100 commands, the previous release and this one run one after the other, twice, were 121 and 118 ms, then 122 and 122 ms for an E-stop (the E-stop median moves between about 110 and 200 ms from run to run with either), 76 and 73, then 74 and 72 ms for an abort, 27 and 31 ms for a jog stop, 51 and 52, then 51 and 53 ms for a mode change and 28 and 29, then 29 and 30 ms for a feed override, measured before stops were written by their own call. Now, 100 of each: E-stop 216 ms, abort 82 ms, jog stop 28.5 ms, mode change 57 ms, feed override 31 ms (medians; a stop's RPC now answers when its call returns, and the E-stop median moves between about 110 and 230 ms from run to run). The cost of refusing what a stop overtakes, with one client sending feed overrides back to back: while a second client sent an abort or a jog stop every 50 ms, 8 of 198, 13 of 209 and 7 of 198 were refused (3.5 to 6.2 %); while it jogged (jog start, 0.3 s, jog stop, 0.5 s pause), 1 of 1518, 1 of 1475 and 1 of 1489 (0.07 %); every one was overtaken by a stop, none lost without `not_sent`. A jog start and a jog stop sent by two clients 0 to 2 ms apart: 6000 pairs, never written in the other order and never left moving; the jog start was refused in 300 to 319 pairs of 1000, and in 978 to 993 of 1000 while a third client streamed feed overrides. A burst of 25 commands at once: 11 of each 25 refused (`Too many commands are waiting`), with the limit of 14.
+
+### What the server cannot do
+
+- **A helper that does not start a call is not waited for.** The command
+  helper reports each request it has read before it calls into LinuxCNC; if
+  that report does not come within a second, the helper is ended and, when
+  its output shows it never started the call, the command is answered
+  `not_sent` and a stop waiting behind it is written through a new helper.
+  If it did report, the call may be under way, and what follows is
+  LinuxCNC's own wait. A stop whose request certainly did not reach its
+  helper is sent once more through a new one. Measured: with the helper
+  stopped before it read a command, an E-stop sent behind it was written
+  0.83 to 0.85 s after it was sent; with the helper stopped in the middle
+  of a call, only after the helper's 30-second reply timeout (29.8 to
+  29.9 s), the command then answered as possibly sent.
+- **A stop's `acknowledged` can be unset.** After its write, a stop's RPC does
+  not wait for another status read to finish: if one holds the status, the
+  answer comes without `acknowledged`, and the hold is kept as usual.
+- **`stops_not_taken` falls only on a status read.** Under `create_server`
+  the server reads the status at least every 2 seconds; a servicer used
+  directly reads only for its clients' status calls and held commands.
+- **Shutdown.** Stopping the server waits at most 15 seconds for gRPC's
+  transport to finish, then ends both thread pools whether or not it has; a
+  call that arrives after that is refused without running.
+- **Fork support.** Importing `linuxcnc_grpc` sets `GRPC_ENABLE_FORK_SUPPORT=false`
+  in the process's environment unless it is set. It has no effect if `grpc`
+  was imported first; a program that embeds the server and imports `grpc`
+  earlier must set it itself. The helper start timeout counts from the
+  moment the child process exists, so it does not bound a stall before the
+  child has started.
+- **Nothing overtakes LinuxCNC's queue.** A stop is written after the message
+  being sent, and LinuxCNC takes it after every message written before it, by
+  this server or any other program (a GUI, a pendant). The server orders only
+  what it has not written yet.
+- **There is one writer.** Every command, stops included, goes through the
+  one command helper process one at a time, so a stop waits for the message
+  being written. Two writers would leave the order of the writes unknown, and
+  with it the hold and `WaitComplete`.
+- **A task that does not run acts on nothing.** An E-stop sent through the
+  server to a frozen or hung task takes effect only when the task runs again.
+  Use the machine's physical E-stop; the server is no substitute for it.
+- **A stop is not faster than a status read that waits.** While the server
+  reads the status of a task that stopped holding the status buffer, the whole
+  server process waits for up to the status read timeout (0.1 s by default;
+  `--status-read-timeout` up to 60 s). A stop that arrives then is handed over
+  when the read ends.
+- **A stop waiting for its turn is lost if the server process is killed
+  outright** (`SIGKILL`, a crash, power). On a normal shutdown (`SIGTERM`,
+  `server.stop()`) a stop already waiting for its turn is still written by
+  its own call, through a command helper started for it if the server's
+  helper has been ended by then; commands that are not stops are refused and
+  start no helper. No bound is given for the shutdown as a whole.
+  With `SIGTERM` an E-stop waiting behind a blocked command was still written during the shutdown and took effect when the task was continued (3 of 3); with `SIGKILL` it was lost (3 of 3).
+- **A command refused because of a stop is not retried by the server.** The
+  client decides: read the status, then send it again if it still makes sense.
+  `not_sent` true means it was not written, so sending it again cannot run it
+  twice. Confirm a stop with the status (`task.task_state` for an E-stop or
+  machine off, the velocities for a jog stop) as well as with the count.
+- **A command LinuxCNC refuses with an operator message can stall the task
+  for 5 seconds when nobody reads the error channel.** Measured: a jog stop
+  sent in E-stop was taken in 22 ms while LinuxCNC's error queue had room;
+  after 25 such messages that nobody read (a sim without a GUI and the server
+  not reading the error channel), the next one took 5.0 s, and the task took
+  nothing else meanwhile. Such a stop holds the other commands for those 5
+  seconds. A program that reads the error channel (a GUI, a `StreamErrors`
+  client, or the server in `always` mode, which `auto` chooses on a machine
+  without a GUI) keeps the queue from filling.
+- **`--in-process-commands`** applies stops first as well (the order does not
+  depend on the helper), but a send waiting for the task stalls the whole
+  server process.
+- **A reconnect** to the same LinuxCNC keeps the hold of stops already
+  written; one to a LinuxCNC that started again ends it (their serials mean
+  nothing there). The server tells the two apart by the echo serial alone,
+  which cannot prove identity (see above).
+- **A flood of `SendCommand` calls can delay a stop.** gRPC hands a call to
+  the `SendCommand` pool before the request is read, so the server cannot
+  tell a stop from any other command there; the pool runs calls in the order
+  they came, and a command refused over the limit still takes a thread for the
+  moment its refusal takes. A client that sends commands faster than they are
+  refused (the server has no authentication) queues them ahead of every stop.
+  Bind the server to `127.0.0.1` or a trusted network (see
+  [Security Considerations](#security-considerations)). If the installed gRPC
+  ignored the pool a handler names, `SendCommand` would share the general pool;
+  the server logs an error the first time it sees that.
+- **LinuxCNC 2.9 or newer** is required (see [Requirements](#requirements)).
+
 ## Network Configuration
 
 ### Firewall
@@ -773,6 +1112,10 @@ homing sequence is usually still running when the response arrives. To know
 when it has finished, call `WaitComplete` or watch the status
 (`task.exec_state`, `task.interp_state`, `task.task_mode`).
 
+A stop is answered the same way, once its call has returned; it may have
+waited for its turn behind the message being written first (see
+[Stops go first](#stops-go-first)).
+
 ### `RCS_ERROR` from `SendCommand`
 
 `SendCommand` answers `RCS_ERROR`, with the reason in `error_message`, in
@@ -787,12 +1130,28 @@ these cases:
 - **The command helper process was lost with the command.** The text says the
   command may have been sent; check the status before sending it again (see
   [A LinuxCNC task that does not respond](#a-linuxcnc-task-that-does-not-respond)).
+- **A stop arrived, or has not been taken yet.** A command that was waiting
+  for its turn when a stop arrived, one that arrived while a stop has not
+  been taken by LinuxCNC's task and was still not taken a second later, and
+  every command while a stop lost with the command helper is outstanding,
+  are refused without being sent; so is the rest of a command of several
+  messages that a stop cut short. The texts are in
+  [Stops go first](#stops-go-first).
+- **Too many commands are waiting.** `Too many commands are waiting; the
+  command was not sent` (see [Thread Pool](#thread-pool)).
 - **LinuxCNC did not take the command.** If the write to LinuxCNC's command
   channel fails, LinuxCNC's Python bindings report no error. The server
   notices because LinuxCNC's command serial did not change, and answers
   `RCS_ERROR` with a message that the command was not accepted by LinuxCNC.
-  Nothing was sent. This check needs LinuxCNC bindings that expose
-  `command.serial`; those of 2.8, 2.9 and master do.
+  Nothing was sent.
+- **The server could not get a command helper ready.** A command that is not a
+  stop starts a new helper, if its own has died, before it waits for its turn;
+  if that fails, it is refused with the start error (`not_sent` true). If the
+  connection or the helper changed three times while it waited, it is refused
+  with `The command was not sent: the connection to LinuxCNC or its command
+  helper changed 3 times while the command waited for its turn`. A helper that
+  dies between two messages of a command of several messages is not replaced
+  for the rest of it: the rest is not sent, and `not_sent` is false.
 
 Most commands are one LinuxCNC message. Four are sent as several messages, one
 after the other:
@@ -804,8 +1163,9 @@ after the other:
 | `override_config` | Feed override, spindle override, feed hold, adaptive feed |
 | `program_options` | Optional stop, block delete |
 
-If one of these messages fails, the ones before it have been sent and stay in
-effect, and the ones after it are not sent. The answer is `RCS_ERROR` all the
+If one of these messages fails, or a stop arrives between two of them, the
+ones before it have been sent and stay in effect, and the ones after it are
+not sent. The answer is `RCS_ERROR` all the
 same, and the response does not say how many messages went out.
 
 The server's own checks all run before the first message (see
@@ -825,7 +1185,8 @@ send the command again: part of it may have taken effect.
 **`not_sent` says when a retry is safe.** With `RCS_ERROR`,
 `CommandResponse.not_sent` is true when the server is certain that nothing
 was written to LinuxCNC for the request: the server rejected it, it was
-dropped while waiting its turn (shutdown, client gone), no command helper
+dropped while waiting its turn (shutdown, client gone, a stop), it was held
+behind a stop and refused, too many commands were waiting, no command helper
 could be started, or LinuxCNC took none of its messages. Sending it again
 cannot run it twice. False means the server cannot rule out that something
 was written: a LinuxCNC call that failed during a send, a command of several
@@ -865,9 +1226,7 @@ command. It is set whenever the command was dispatched:
   [above](#rcs_error-from-sendcommand)) it is the serial of the last message
   LinuxCNC took, so a wait on it covers that message only.
 - **It is unset** whenever the answer is `RCS_ERROR`, also when part of the
-  command was sent (see [`RCS_ERROR` from `SendCommand`](#rcs_error-from-sendcommand)),
-  and when the LinuxCNC Python bindings don't expose `command.serial`.
-  LinuxCNC 2.8, 2.9 and master do.
+  command was sent (see [`RCS_ERROR` from `SendCommand`](#rcs_error-from-sendcommand)).
 - Serials are only meaningful for one run of LinuxCNC. Don't keep them across
   a restart of LinuxCNC.
 - **It can be set while `acknowledged` is unset**, when the server's status
@@ -942,12 +1301,14 @@ The rest of this section describes the wait without `linuxcnc_serial`.
   for any command still in progress. That is also what versions up to 1.0
   answered, only later: there the wait could not even start until the send
   had returned. If the server's command helper process is lost with that
-  command before any of its messages is known to have gone out, what became
-  of it is not known, and the wait reports on the command before it. If an
-  earlier message of the same command is known to have gone out (the mist
-  message of a `coolant` command lost during the flood message, say), the
-  wait is on that message, as for any command that failed part-way. Either
-  way the `SendCommand` itself says the command may have been sent.
+  command, what became of it is not known, and the wait answers `RCS_ERROR`
+  (`The latest command sent through this server was lost with the command
+  helper process; its outcome is not known`), never `RCS_DONE` about the
+  command before it. A wait made afterwards answers the same, until the next
+  command has been sent and recorded, or the server reconnects. The same
+  holds for a stop lost that way, and for a command whose helper replied
+  without a usable serial (not a signed 32-bit number). The `SendCommand` of
+  a lost command itself says it may have been sent (`not_sent` false).
 - A wait with `linuxcnc_serial` is not held up by a command being sent. After
   `acknowledged` false it waits for the task to take the command, and answers
   `RCS_EXEC` at its timeout while the task does not answer.
@@ -960,7 +1321,10 @@ The rest of this section describes the wait without `linuxcnc_serial`.
 - If the server has no command to wait for, it returns `RCS_DONE` immediately,
   whatever the machine is doing. That is the case when nothing has been sent
   through this server yet, and after the server has reconnected to LinuxCNC,
-  which makes it forget the command it last sent.
+  which makes it forget the command it last sent. The exception: while a stop
+  holds the other commands (see [Stops go first](#stops-go-first)), a wait
+  after a reconnect answers `RCS_ERROR`, `The connection to LinuxCNC changed;
+  the latest command's outcome is not known`.
 - If the server reconnects to LinuxCNC while a wait is in progress, the wait
   switches to the most recent command sent since the reconnect, or returns
   `RCS_DONE` if there is none. Check the status rather than rely on
@@ -970,8 +1334,13 @@ The rest of this section describes the wait without `linuxcnc_serial`.
   another client or thread is not queued behind it. (Up to 1.0.0 it was:
   every other RPC waited until the `WaitComplete` returned.)
 - Each waiting `WaitComplete` still occupies one of the server's worker
-  threads (10 by default) until it returns. Don't park many long waits at
-  once, or new RPCs will have to queue for a free thread.
+  threads (32 by default) until it returns, and the server does not limit how
+  many there are. Don't park many long waits at once, or new RPCs, stops
+  included, will have to queue for a free thread.
+- A stop answered before LinuxCNC's task took it (see
+  [Stops go first](#stops-go-first)) counts as the latest command: an
+  untargeted wait made after that answer waits until the stop has been
+  written and its send has returned, then judges the stop.
 
 ### Error messages and the GUI
 
@@ -1065,8 +1434,8 @@ How `auto` decides:
   line such as `M999`, which LinuxCNC refuses with an error message).
 - Anything else means `always`: `dummy`, `linuxcncrsh`, `halui`, a headless
   stand-in, a program of your own, an empty value, a missing `[DISPLAY]`
-  section, an INI file the server cannot read, and LinuxCNC 2.8, whose
-  status does not name the INI file.
+  section, an INI file the server cannot read, and a status that does not
+  name the INI file.
 - Before the first connect nothing is read (there is nothing to read).
 - The decision is logged at INFO level in one line, for example
   `Error channel auto: [DISPLAY]DISPLAY = 'headless', not a display known to
@@ -1102,7 +1471,7 @@ flood of about 300 messages per second (sends waited at most 75 ms).
   shows LinuxCNC's error popups, it reads the messages; start the server with
   `--error-channel on-demand`. Otherwise `auto` reads as `always` and the GUI
   loses most of its error popups to the server. The same applies when the
-  server cannot read the INI file, or with LinuxCNC 2.8.
+  server cannot read the INI file.
 - **A headless machine, or one driven entirely over gRPC:** keep the default
   (it reads as `always`) or say `always`. Every client then sees every
   message the server read, `status.errors` is filled, and `replay_buffered`
@@ -1199,10 +1568,12 @@ for `""` (the server as a whole), `linuxcnc.LinuxCNCService` and
 **Use `Check` for probes.** It answers at once and holds nothing on the
 server.
 
-`Watch` is supported for up to 4 watchers at a time (with the default 10
+`Watch` is supported for up to 4 watchers at a time (with the default 32
 worker threads; a server built with `create_server(max_workers=n)` allows half
-of `n`, at most 4, so one worker is always left for other RPCs; with a single
-worker `Watch` is not available at all). Each open `Watch` occupies one
+of `n - 2`, at most 4, so threads are left for the other RPCs (stops run in a
+pool of their own);
+with 3 workers or fewer `Watch` is not available at all; see
+[Thread Pool](#thread-pool)). Each open `Watch` occupies one
 worker thread for as long as it lasts. The first message is the current status
 (`SERVICE_UNKNOWN` for a name the server has not set), and after that the
 status whenever it differs from the last one sent; a status that did not
@@ -1231,17 +1602,57 @@ with `stop(0)` may close the stream first.
 
 ### Thread Pool
 
-The server uses a thread pool for handling concurrent requests:
+The server uses two thread pools:
 
-- Default: 10 worker threads
-- Sufficient for most use cases
-- Can be customized in code if needed
+- **The general pool**, for every RPC but `SendCommand`: 32 worker threads by
+  default (`create_server(max_workers=n)` changes it). Threads are started
+  when needed; 32 instead of 10 made no difference to the server's idle
+  memory or start-up time (measured).
+- **The command pool**, for `SendCommand` alone: `max_workers // 2` threads,
+  at least 4 (16 by default). Its threads are named `linuxcnc-command`.
+- When the server stops, both pools stay in use until the transport has
+  terminated and are then shut down; a call handed to a pool after that is
+  refused, not raised into gRPC.
+- In the command pool, `SendCommand` calls that are not stops may take every
+  thread but two; the two are kept from them for stops. In the general pool, health
+  `Watch` calls get at most half of `max_workers - 2` and never more than 4
+  (see [Health service](#health-service)), and the streams (`StreamStatus`,
+  `StreamErrors`, the HAL streams `StreamStatus` and `WatchValues`) and
+  `WaitComplete` calls together the rest of `max_workers - 2`; two threads are
+  left for the short calls:
 
-Every stream that is open (`StreamStatus`, `StreamErrors`, the HAL streams,
-health `Watch` calls) occupies one worker thread for as long as it lasts. With
-10 streams open every worker is taken, and other RPCs, the health `Check`
-included, wait until one ends (or time out). Health watchers are capped for
-this reason (see [Health service](#health-service)). A stream gives its thread
+  | Workers | Health watchers | Streams and `WaitComplete` | Command pool | Commands that are not stops |
+  |---|---|---|---|---|
+  | 1 | 0 | 0 | 4 | 2 |
+  | 4 | 1 | 1 | 4 | 2 |
+  | 10 | 4 | 4 | 5 | 3 |
+  | 32 (default) | 4 | 26 | 16 | 14 |
+
+- One more stream or `WaitComplete` is refused with `RESOURCE_EXHAUSTED`
+  before it starts; one more command is answered `RCS_ERROR`, `not_sent` true,
+  `Too many commands are waiting; the command was not sent`; one more health
+  watcher gets `UNIMPLEMENTED`. With 2 workers or fewer every stream and
+  `WaitComplete` is refused. Stops are never counted or refused for this.
+- Not counted: the general pool's RPCs that end within their own work
+  (`GetStatus`, `GetMachineConfig`, `ResolveFile`, `GetServerInfo`, the file
+  RPCs, the HAL queries, health `Check`). They cannot take the command pool's
+  threads.
+- **What the pools do not bound.** gRPC gives a call to its pool before the
+  request is read, so the command pool cannot tell a stop from another
+  `SendCommand`, and it runs calls in the order they came. A command refused
+  over the limit still holds a thread for the moment its refusal takes. A
+  client that sends `SendCommand` calls faster than they are refused queues
+  them ahead of every stop (the server has no authentication; see
+  [Security Considerations](#security-considerations)). The command pool needs
+  gRPC to honour the thread pool a handler names (grpcio 1.76 does); if it did
+  not, `SendCommand` would share the general pool, and the server logs an
+  error the first time it sees that.
+
+Every stream that is open occupies one worker thread for as long as it lasts,
+and so does every `WaitComplete` while it waits; every stop's `SendCommand`
+occupies a command pool thread until its answer, which comes when its
+LinuxCNC call has returned (up to about 5 seconds for the message ahead of it
+and 5 more for its own while the task does not answer). A stream gives its thread
 back as soon as the client cancels or disconnects, whatever interval it asked
 for. So does every `SendCommand` that waits for its turn behind a command the
 LinuxCNC task is not answering (see

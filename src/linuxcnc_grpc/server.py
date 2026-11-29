@@ -17,14 +17,22 @@ import logging
 import signal
 import time
 import sys
-from concurrent import futures
+import threading
 from typing import Callable
 
 import grpc
 
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 from linuxcnc_pb import linuxcnc_pb2_grpc, hal_pb2_grpc
-from .health_service import HealthServicer, health_watcher_limit
+from .call_budget import (
+    STOP_WORKERS_RESERVED,
+    CommandPoolRouter,
+    LongLivedCallBudget,
+    new_command_pool,
+    new_general_pool,
+    worker_budget,
+)
+from .health_service import HealthServicer
 from .linuxcnc_service import MAX_UPLOAD_SIZE, LinuxCNCServiceServicer
 from .error_broker import ERROR_CHANNEL_AUTO, ERROR_CHANNEL_MODES
 from .hal_service import HalServiceServicer
@@ -48,6 +56,29 @@ HAL_HEALTH_SERVICE = "hal.HalService"
 SHUTDOWN_POLL_INTERVAL = 0.2  # seconds
 # How long serve() lets RPCs in progress finish when it stops the server.
 SHUTDOWN_GRACE_PERIOD = 5  # seconds
+# create_server's general worker threads. Each status stream, error stream,
+# HAL stream, health watcher and WaitComplete holds one while it lasts, and
+# they are shared out by call_budget.worker_budget; SendCommand runs in a
+# pool of its own, half as large (measured: idle memory and start-up time
+# the same with 32 as with 10).
+DEFAULT_MAX_WORKERS = 32
+
+
+def command_limit(max_workers: int) -> int:
+    """
+    How many SendCommand calls that are not stops may be in progress at once
+    on a server with this many worker threads (see call_budget).
+
+    Every such call holds a command pool thread from its start to its end
+    (while it waits for its turn, while it is held behind a stop, and while
+    it is sent, up to about 5 seconds per message for a LinuxCNC task that
+    does not answer). They leave STOP_WORKERS_RESERVED of the pool's threads
+    to stops: 14 with the default 32 workers (a pool of 16), 3 with 10, and
+    2 with 8 or fewer (a pool of 4).
+    """
+    return worker_budget(max_workers).commands
+
+
 # Longest serve() waits for the stopped server to report that it is done.
 # Longer than the grace period, and never for ever: a transport that never
 # finishes stopping must not keep the process from exiting.
@@ -82,7 +113,7 @@ class _RequestLoggingInterceptor(grpc.ServerInterceptor):
 def create_server(
     host: str = "0.0.0.0",
     port: int = 50051,
-    max_workers: int = 10,
+    max_workers: int = DEFAULT_MAX_WORKERS,
     nc_files_dir: str | None = None,
     error_channel_mode: str = ERROR_CHANNEL_AUTO,
     require_linuxcnc: bool = False,
@@ -96,7 +127,12 @@ def create_server(
     Args:
         host: Host address to bind to
         port: Port number to listen on
-        max_workers: Maximum number of worker threads
+        max_workers: Worker threads for every RPC but SendCommand (each RPC
+            in progress holds one). SendCommand runs in a pool of its own of
+            max_workers // 2 threads (at least 4), of which commands that
+            are not stops may take all but STOP_WORKERS_RESERVED. Health
+            watchers and streams and WaitComplete calls are limited too (see
+            call_budget.worker_budget)
         nc_files_dir: Override directory for NC files
         error_channel_mode: When the server reads LinuxCNC's error channel:
             "auto" (the default: decided on every connect to LinuxCNC, as
@@ -142,9 +178,24 @@ def create_server(
     """
     # Refused before anything is built (see nml_file for the range).
     status_read_timeout = checked_status_read_timeout(status_read_timeout)
+    budget = worker_budget(max_workers)
+    logger.info(
+        f"{max_workers} worker threads: up to {budget.health_watchers} health watchers and "
+        f"{budget.long_lived_calls} streams and WaitComplete calls at once; SendCommand in "
+        f"its own {budget.command_workers} threads, up to {budget.commands} of them for "
+        f"commands that are not stops ({STOP_WORKERS_RESERVED} kept from them for stops)"
+    )
+    command_pool = new_command_pool(budget.command_workers)
+    general_pool = new_general_pool(max_workers)
     server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=max_workers),
-        interceptors=[_RequestLoggingInterceptor()],
+        general_pool,
+        # The router first: gRPC takes the executor from the handler the
+        # whole pipeline returns.
+        interceptors=[
+            CommandPoolRouter(command_pool),
+            _RequestLoggingInterceptor(),
+            LongLivedCallBudget(budget.long_lived_calls),
+        ],
         options=[
             ('grpc.keepalive_time_ms', 30000),
             ('grpc.keepalive_timeout_ms', 10000),
@@ -157,10 +208,8 @@ def create_server(
 
     address = f"{host}:{port}"
     # Each open Watch holds a worker thread, so the number of watchers is
-    # capped well below the number of workers (see health_service.py).
-    health_servicer = HealthServicer(
-        max_concurrent_watchers=health_watcher_limit(max_workers)
-    )
+    # capped well below the number of workers (see call_budget).
+    health_servicer = HealthServicer(max_concurrent_watchers=budget.health_watchers)
     linuxcnc_servicer = None
     try:
         # Health check service. The overall status ("") and the LinuxCNC
@@ -201,6 +250,7 @@ def create_server(
             on_unrecoverable=on_unrecoverable,
             command_helper=command_helper,
             status_read_timeout=status_read_timeout,
+            max_concurrent_commands=budget.commands,
         )
         linuxcnc_pb2_grpc.add_LinuxCNCServiceServicer_to_server(linuxcnc_servicer, server)
         hal_servicer = HalServiceServicer()
@@ -225,6 +275,27 @@ def create_server(
         # not keep reading LinuxCNC's error channel.
         stop_grpc_server = server.stop
 
+        def shut_down_the_pools_after(stopped):
+            """
+            Shut both pools down once the transport has terminated (at most
+            SHUTDOWN_WAIT_TIMEOUT, as serve() waits), in a thread of its own so
+            stop() returns as gRPC's does. A handler still running finishes
+            in its thread.
+            """
+
+            def shut_down():
+                if stopped is not None:
+                    stopped.wait(SHUTDOWN_WAIT_TIMEOUT)
+                command_pool.shutdown(wait=False)
+                general_pool.shutdown(wait=False)
+
+            try:
+                threading.Thread(
+                    target=shut_down, name="linuxcnc-pool-shutdown", daemon=True
+                ).start()
+            except RuntimeError:
+                shut_down()
+
         def stop_server_and_servicer(grace):
             # Health watchers are told first: every service turns
             # NOT_SERVING. Then the transport, and only then the servicer.
@@ -247,6 +318,9 @@ def create_server(
                 linuxcnc_servicer.close()
             except Exception as close_failure:
                 failures.append(close_failure)
+            # Both pools stay usable until the transport has terminated:
+            # gRPC can still hand them a call while it stops.
+            shut_down_the_pools_after(stopped)
             for later_failure in failures[1:]:
                 logger.error(
                     "Another step of stopping the server failed as well",
@@ -276,6 +350,9 @@ def create_server(
             health_servicer.enter_graceful_shutdown()
         except Exception:
             logger.exception("Cleaning up after a failed start: the health service failed")
+        # Nothing was started, so no call can reach them.
+        command_pool.shutdown(wait=False)
+        general_pool.shutdown(wait=False)
         if linuxcnc_servicer is not None:
             try:
                 linuxcnc_servicer.close()

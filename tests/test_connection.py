@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import grpc
 import pytest
+from command_stand_in import serial_counting_command
 
 
 def wait_until(predicate, timeout=5.0):
@@ -54,7 +55,7 @@ class LinuxCNCSwitch:
         self._module = mock_linuxcnc_module
         self._template_stat = mock_linuxcnc_stat
         mock_linuxcnc_module.stat.side_effect = self._new_stat
-        mock_linuxcnc_module.command.side_effect = lambda: MagicMock()
+        mock_linuxcnc_module.command.side_effect = lambda: serial_counting_command()
         mock_linuxcnc_module.error_channel.side_effect = self._new_error_channel
 
     def probe(self):
@@ -452,7 +453,7 @@ class TestWaitingForLinuxCNC:
         service = make_service(require_linuxcnc=False)
         linuxcnc_switch.is_running = True
         command_in_progress = service_module.DispatchRecord(
-            linuxcnc_serial=77, echo_serial_before_dispatch=None
+            linuxcnc_serial=77
         )
 
         def probe_during_which_something_else_connects():
@@ -550,11 +551,11 @@ class TestWaitingForLinuxCNC:
         connect_attempts = []
         real_connect = service._connect
 
-        def connect_that_fails_once():
+        def connect_that_fails_once(**connect_arguments):
             connect_attempts.append(len(connect_attempts))
             if len(connect_attempts) == 1:
                 raise mock_linuxcnc_module.error("emcStatusBuffer invalid err=3")
-            real_connect()
+            real_connect(**connect_arguments)
 
         linuxcnc_switch.is_running = True
         with patch.object(service, "_connect", side_effect=connect_that_fails_once):
@@ -567,7 +568,7 @@ class TestWaitingForLinuxCNC:
     def _failing_connect(mock_linuxcnc_module, connect_attempts, real_connect=None,
                          failures_before_success=None, before_attempt=None):
         """A stand-in for _connect that fails, optionally only the first few times."""
-        def connect():
+        def connect(**connect_arguments):
             connect_attempts.append(len(connect_attempts) + 1)
             if before_attempt is not None:
                 before_attempt(len(connect_attempts))
@@ -576,7 +577,7 @@ class TestWaitingForLinuxCNC:
                 and len(connect_attempts) > failures_before_success
             )
             if succeeds:
-                real_connect()
+                real_connect(**connect_arguments)
                 return
             raise mock_linuxcnc_module.error("emcStatusBuffer invalid err=3")
         return connect
@@ -844,7 +845,7 @@ class TestWaitingForLinuxCNC:
         connection_that_failed = service._connection_snapshot()
         service._connect()  # another RPC reconnected first, then dispatched
         command_in_progress = service_module.DispatchRecord(
-            linuxcnc_serial=5, echo_serial_before_dispatch=None
+            linuxcnc_serial=5
         )
         service._latest_dispatch_record = command_in_progress
         generation_after_other_reconnect = service._connection_generation
@@ -961,18 +962,23 @@ class TestCommandsAtShutdown:
         assert sorted(stops) == sorted(self.STOP_COMMANDS)
         assert sorted(others) == sorted(self.OTHER_COMMANDS)
 
-    def _send_behind_a_held_lock(self, service, context, command, while_the_lock_is_held):
+    def _send_behind_a_held_lock(
+        self, service, context, command, while_the_lock_is_held, is_a_stop=False
+    ):
         """
-        Send a command from another thread while this test holds the
-        servicer lock, do ``while_the_lock_is_held``, release the lock, and
-        return the command's response.
+        Send a command from another thread while this test holds the turn
+        (the command lock), do ``while_the_lock_is_held``, release it, and
+        return the command's
+        response. A command that is not a stop waits for the turn and cannot
+        have been answered meanwhile; a stop is answered by its bound, and
+        may have been.
         """
         lock_is_held = threading.Event()
         release_lock = threading.Event()
         responses = []
 
         def hold_the_lock():
-            with service._lock:
+            with service._command_lock:
                 lock_is_held.set()
                 release_lock.wait(timeout=10.0)
 
@@ -986,14 +992,19 @@ class TestCommandsAtShutdown:
         try:
             assert lock_is_held.wait(timeout=5.0)
             sender.start()
+            if not is_a_stop:
+                # Waiting for the turn before the test acts, and not
+                # answered yet.
+                assert service._command_lock.wait_until(
+                    lambda scheduler: scheduler.commands_waiting == 1, 5.0
+                )
+                assert responses == []
             while_the_lock_is_held()
-            sent_while_the_lock_was_held = len(responses)
         finally:
             release_lock.set()
             lock_holder.join(timeout=5.0)
             if sender.ident:
                 sender.join(timeout=5.0)
-        assert sent_while_the_lock_was_held == 0
         assert not sender.is_alive()
         return responses[0]
 
@@ -1054,7 +1065,8 @@ class TestCommandsAtShutdown:
         command, command_method = self._commands()[0][command_name]
 
         response = self._send_behind_a_held_lock(
-            service, mock_grpc_context, command, self._close_quickly(service, service_module)
+            service, mock_grpc_context, command, self._close_quickly(service, service_module),
+            is_a_stop=True,
         )
 
         assert response.status == linuxcnc_pb2.RCS_DONE
@@ -1072,7 +1084,7 @@ class TestCommandsAtShutdown:
         mock_grpc_context.is_active.side_effect = lambda: not client_has_gone.is_set()
 
         response = self._send_behind_a_held_lock(
-            service, mock_grpc_context, command, client_has_gone.set
+            service, mock_grpc_context, command, client_has_gone.set, is_a_stop=True
         )
 
         assert response.status == linuxcnc_pb2.RCS_DONE
@@ -1335,13 +1347,14 @@ class TestServerHealthAndOptions:
         finally:
             server.stop(grace=0)
 
-    @pytest.mark.parametrize("max_workers, watcher_limit", [(10, 4), (4, 2), (1, 0)])
+    @pytest.mark.parametrize("max_workers, watcher_limit", [(10, 4), (6, 2), (4, 1), (1, 0)])
     def test_health_watchers_are_capped_by_the_worker_count(
         self, make_server, max_workers, watcher_limit
     ):
         """
         Each open Watch holds a worker thread. Over the limit a Watch gets
-        UNIMPLEMENTED, and the other RPCs keep answering promptly.
+        UNIMPLEMENTED, and the other RPCs keep answering promptly. The limit
+        is that of call_budget.worker_budget (two general workers left for short calls).
         """
         from grpc_health.v1 import health_pb2, health_pb2_grpc
         from linuxcnc_pb import linuxcnc_pb2, linuxcnc_pb2_grpc

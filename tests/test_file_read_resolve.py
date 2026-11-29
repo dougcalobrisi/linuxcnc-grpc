@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import grpc
 import pytest
+from command_stand_in import serial_counting_command
 
 
 @pytest.fixture
@@ -28,7 +29,7 @@ def nc_files_dir(tmp_path):
 def file_service(mock_linuxcnc_module, mock_linuxcnc_stat, nc_files_dir):
     """A servicer whose NC files directory is the temporary one."""
     mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-    mock_linuxcnc_module.command.return_value = MagicMock()
+    mock_linuxcnc_module.command.return_value = serial_counting_command()
     mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
     # Import the protobuf modules before patch.dict: anything first imported
@@ -1190,7 +1191,7 @@ class TestSymlinkLoopOutsideTheName:
         looping_directory = Path(os.path.realpath(tmp_path)) / "nc_files_loop"
         looping_directory.symlink_to(looping_directory)
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         def resolve_without_loop_detection(path, strict=False):

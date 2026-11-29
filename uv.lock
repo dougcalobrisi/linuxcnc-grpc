@@ -634,10 +634,10 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "build", marker = "extra == 'build'", specifier = ">=1.0.0" },
-    { name = "grpcio", specifier = ">=1.60.0" },
-    { name = "grpcio-health-checking", specifier = ">=1.60.0" },
-    { name = "grpcio-tools", marker = "extra == 'dev'", specifier = ">=1.60.0" },
-    { name = "protobuf", specifier = ">=4.25.0" },
+    { name = "grpcio", specifier = ">=1.76.0" },
+    { name = "grpcio-health-checking", specifier = ">=1.76.0" },
+    { name = "grpcio-tools", marker = "extra == 'dev'", specifier = ">=1.76.0" },
+    { name = "protobuf", specifier = ">=6.31.1" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=4.0" },
     { name = "twine", marker = "extra == 'build'", specifier = ">=5.0.0" },

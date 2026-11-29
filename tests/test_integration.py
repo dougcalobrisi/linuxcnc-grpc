@@ -44,7 +44,9 @@ def load_fixture(name: str) -> dict:
 class MockServerFixture:
     """Context manager for running mock server during tests."""
 
-    def __init__(self, port: int = 50099, extra_arguments: tuple[str, ...] = ()):
+    def __init__(self, port: int = 0, extra_arguments: tuple[str, ...] = ()):
+        # 0: the mock binds a free port and reports it (READY:<port>), so two
+        # test runs at once cannot reach each other's mock.
         self.port = port
         self.extra_arguments = list(extra_arguments)
         self.process = None
@@ -63,6 +65,7 @@ class MockServerFixture:
         while time.time() < deadline:
             line = self.process.stdout.readline()
             if line.startswith("READY:"):
+                self.port = int(line.strip().split(":", 1)[1])
                 break
             if self.process.poll() is not None:
                 raise RuntimeError(f"Mock server failed to start: {self.process.stderr.read()}")
@@ -86,7 +89,7 @@ class MockServerFixture:
 @pytest.fixture(scope="module")
 def mock_server():
     """Start mock server for the test module."""
-    with MockServerFixture(port=50099) as server:
+    with MockServerFixture() as server:
         yield server
 
 
@@ -286,9 +289,20 @@ class TestLinuxCNCServiceIntegration:
                 "joint index 3 out of range (0..2)",
             ),
             (
+                # A stop is checked against LinuxCNC's 16 joint slots.
                 {"jog": linuxcnc_pb2.JogCommand(
                     type=linuxcnc_pb2.JOG_STOP, is_joint=True, index=-1)},
-                "joint index -1 out of range (0..2)",
+                "joint index -1 out of range (0..15)",
+            ),
+            (
+                {"jog": linuxcnc_pb2.JogCommand(
+                    type=linuxcnc_pb2.JOG_STOP, is_joint=True, index=16)},
+                "joint index 16 out of range (0..15)",
+            ),
+            (
+                {"jog": linuxcnc_pb2.JogCommand(
+                    type=linuxcnc_pb2.JOG_CONTINUOUS, is_joint=True, velocity=1.0, index=3)},
+                "joint index 3 out of range (0..2)",
             ),
             (
                 {"jog": linuxcnc_pb2.JogCommand(
@@ -306,8 +320,14 @@ class TestLinuxCNCServiceIntegration:
             ),
             (
                 {"spindle": linuxcnc_pb2.SpindleControlCommand(
-                    command=linuxcnc_pb2.SPINDLE_CMD_OFF, spindle=1)},
+                    command=linuxcnc_pb2.SPINDLE_CMD_FORWARD, speed=100.0, spindle=1)},
                 "spindle index 1 out of range (0..0)",
+            ),
+            (
+                # A stop is checked against LinuxCNC's 8 spindle slots.
+                {"spindle": linuxcnc_pb2.SpindleControlCommand(
+                    command=linuxcnc_pb2.SPINDLE_CMD_OFF, spindle=8)},
+                "spindle index 8 out of range (0..7)",
             ),
         ],
     )
@@ -326,6 +346,17 @@ class TestLinuxCNCServiceIntegration:
         assert response.not_sent
         assert not response.HasField("acknowledged")
 
+    def test_a_stop_for_a_joint_the_machine_does_not_have_is_sent(self, linuxcnc_client):
+        """As the real server: a stop's index is checked against the fixed slots only."""
+        response = linuxcnc_client.SendCommand(
+            linuxcnc_pb2.LinuxCNCCommand(jog=linuxcnc_pb2.JogCommand(
+                type=linuxcnc_pb2.JOG_STOP, is_joint=True, index=5
+            ))
+        )
+
+        assert response.status == linuxcnc_pb2.RCS_DONE
+        assert response.acknowledged
+
     def test_accepted_command_is_acknowledged_and_not_marked_not_sent(self, linuxcnc_client):
         """The mock answers an accepted command as a server whose LinuxCNC took it."""
         response = linuxcnc_client.SendCommand(
@@ -338,6 +369,17 @@ class TestLinuxCNCServiceIntegration:
         assert response.HasField("acknowledged")
         assert response.acknowledged
         assert not response.not_sent
+
+    def test_a_stop_is_answered_like_any_command(self, linuxcnc_client):
+        """The mock's LinuxCNC takes every command, so a stop is acknowledged."""
+        response = linuxcnc_client.SendCommand(
+            linuxcnc_pb2.LinuxCNCCommand(
+                state=linuxcnc_pb2.StateCommand(state=linuxcnc_pb2.STATE_ESTOP)
+            )
+        )
+
+        assert response.status == linuxcnc_pb2.RCS_DONE
+        assert response.acknowledged
 
     @pytest.mark.parametrize(
         "command_fields",
@@ -575,6 +617,7 @@ class TestLinuxCNCServiceIntegration:
         assert server_info.linuxcnc_connected
         assert server_info.linuxcnc_version == status.version == "2.9.0-mock"
         assert server_info.error_channel_mode == "always"
+        assert server_info.stops_not_taken == 0
 
     def test_stream_errors_replays_buffered_messages(self, linuxcnc_client):
         """StreamErrors with replay_buffered starts with the server's buffered messages."""
@@ -889,7 +932,7 @@ class TestHalServiceIntegration:
 @pytest.fixture(scope="module")
 def disconnected_linuxcnc_client():
     """A client of a mock that plays a server not yet connected to LinuxCNC."""
-    with MockServerFixture(port=50096, extra_arguments=("--disconnected",)) as server:
+    with MockServerFixture(extra_arguments=("--disconnected",)) as server:
         channel = grpc.insecure_channel(server.address)
         yield linuxcnc_pb2_grpc.LinuxCNCServiceStub(channel)
         channel.close()

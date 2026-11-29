@@ -23,7 +23,8 @@ import threading
 import grpc
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
-# Most watchers create_server allows with the default 10 worker threads.
+# Most watchers a server allows (create_server reaches it from 10 worker
+# threads on; see call_budget.worker_budget).
 MAX_HEALTH_WATCHERS = 4
 # How long a watcher waits for a change before it checks again whether its
 # call is still active. gRPC wakes it as soon as the call ends; this only

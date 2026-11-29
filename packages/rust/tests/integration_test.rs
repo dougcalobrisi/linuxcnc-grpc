@@ -23,16 +23,18 @@ use tonic::Streaming;
 use futures_util::StreamExt;
 use serial_test::serial;
 
-const MOCK_SERVER_PORT: u16 = 50096;
-
 struct MockServer {
     process: Child,
+    // The port the mock server bound, read from its READY line: it is
+    // started with port 0, so runs of this suite at the same time cannot
+    // meet each other's mock.
+    port: u16,
 }
 
 impl MockServer {
     fn start() -> Result<Self, Box<dyn std::error::Error>> {
         let mut process = Command::new("python3")
-            .args(["../../tests/mock_server.py", "--port", &MOCK_SERVER_PORT.to_string()])
+            .args(["../../tests/mock_server.py", "--port", "0"])
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -44,17 +46,21 @@ impl MockServer {
 
         for line in reader.lines() {
             let line = line?;
-            if line.starts_with("READY:") {
-                // Put stdout back (even though we've consumed it)
-                break;
+            if let Some(port_text) = line.strip_prefix("READY:") {
+                let port: u16 = port_text.trim().parse()?;
+                return Ok(MockServer { process, port });
             }
         }
 
-        Ok(MockServer { process })
+        // The mock ended (or closed its output) without saying it was
+        // ready: a failure, never a server to dial.
+        let _ = process.kill();
+        let _ = process.wait();
+        Err("the mock server ended without a READY:<port> line".into())
     }
 
     fn address(&self) -> String {
-        format!("http://localhost:{}", MOCK_SERVER_PORT)
+        format!("http://localhost:{}", self.port)
     }
 }
 
@@ -209,6 +215,37 @@ async fn test_send_command_reports_acknowledged() {
 
 #[tokio::test]
 #[serial]
+async fn test_send_command_answers_a_stop_like_any_command() {
+    let server = MockServer::start().expect("Failed to start mock server");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut client = LinuxCncServiceClient::connect(server.address())
+        .await
+        .expect("Failed to connect");
+
+    let command = LinuxCncCommand {
+        timestamp: 0,
+        serial: 105,
+        command: Some(linuxcnc_grpc::linuxcnc::linux_cnc_command::Command::State(
+            StateCommand {
+                state: TaskState::StateEstop as i32,
+            },
+        )),
+    };
+
+    let resp = client
+        .send_command(command)
+        .await
+        .expect("SendCommand failed")
+        .into_inner();
+
+    assert_eq!(resp.status, RcsStatus::RcsDone as i32);
+    // The mock's LinuxCNC takes every command at once.
+    assert_eq!(resp.acknowledged, Some(true));
+}
+
+#[tokio::test]
+#[serial]
 async fn test_send_command_marks_a_refused_command_not_sent() {
     let server = MockServer::start().expect("Failed to start mock server");
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -316,6 +353,7 @@ async fn test_get_server_info() {
     assert!(server_info.linuxcnc_connected);
     assert_eq!(server_info.linuxcnc_version, "2.9.0-mock");
     assert_eq!(server_info.error_channel_mode, "always");
+    assert_eq!(server_info.stops_not_taken, 0);
 }
 
 #[tokio::test]

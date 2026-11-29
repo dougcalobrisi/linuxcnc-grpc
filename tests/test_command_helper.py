@@ -12,9 +12,11 @@ events and FIFOs, never with sleeps.
 import importlib
 import os
 import pathlib
+import select
 import signal
 import sys
 import threading
+import time
 from concurrent import futures
 from unittest.mock import MagicMock, patch
 
@@ -24,9 +26,12 @@ import pytest
 from linuxcnc_grpc import command_helper
 from linuxcnc_grpc.command_helper import (
     COMMAND_MAY_HAVE_BEEN_SENT_MESSAGE,
+    LINUXCNC_NOT_SUPPORTED_MESSAGE,
     CommandHelperLost,
+    CommandHelperNotRunning,
     CommandNotHandedOver,
     HelperCommandChannel,
+    LinuxCNCNotSupported,
 )
 from linuxcnc_pb import linuxcnc_pb2, linuxcnc_pb2_grpc
 
@@ -38,10 +43,23 @@ FIRST_STAND_IN_SERIAL = 101
 HELPER_THAT_DOES_NOT_READ = (
     pathlib.Path(__file__).parent / "helper_stand_in" / "helper_that_does_not_read.py"
 )
+HELPER_WITH_UNEXPECTED_FRAMES = (
+    pathlib.Path(__file__).parent / "helper_stand_in" / "helper_with_unexpected_frames.py"
+)
 
 
 class StandInLinuxCNCError(Exception):
     """What the channel raises here for a linuxcnc.error in the helper."""
+
+
+def wait_for(condition, timeout=THREAD_WAIT_TIMEOUT) -> bool:
+    """Look at condition() every 10 ms until it is true or timeout passes."""
+    give_up_at = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= give_up_at:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 def process_exists(process_id: int) -> bool:
@@ -157,16 +175,6 @@ class TestHelperChannel:
         # with this process.
         assert "noise from a C library" in capfd.readouterr().err
 
-    def test_bindings_without_a_serial_report_none(self, make_channel, helper_stand_in):
-        helper_stand_in.set_behaviour("command", "no_serial")
-        channel = make_channel()
-        channel.begin_command()
-
-        channel.mode(3)
-
-        assert channel.serial is None
-        assert helper_stand_in.calls() == [("mode", [3])]
-
     def test_start_fails_when_the_helper_cannot_reach_linuxcnc(
         self, make_channel, helper_stand_in
     ):
@@ -214,6 +222,11 @@ class TestHelperChannel:
         os.kill(first_process_id, signal.SIGKILL)
         channel._process._popen.wait(timeout=THREAD_WAIT_TIMEOUT)
 
+        # A command that is not a stop starts no helper itself (it would
+        # hold the turn meanwhile); the servicer restarts it before the turn.
+        with pytest.raises(CommandHelperNotRunning):
+            channel.begin_command()
+        channel.restart_if_lost()
         channel.begin_command()
         # A new helper's own command.serial starts at 0; the channel's
         # serial is still the last message LinuxCNC took.
@@ -309,6 +322,140 @@ class TestHelperChannel:
 
         assert helper_stand_in.calls() == []
 
+    def test_a_write_into_a_full_pipe_gives_up_when_asked(self, make_channel, helper_stand_in):
+        """
+        The helper is stopped and the pipe fills: the write gives up as soon
+        as give_up() says so (a stop is waiting), long before its timeout,
+        and no newline went out, so the helper can never act on it.
+        """
+        channel = make_channel()
+        process = channel._process
+        os.kill(process.process_id, signal.SIGSTOP)
+        reasons = iter([None, None, "a stop is waiting"])
+        request_line = b'{"id": 1, "method": "mdi", "args": ["' + b"X" * 1_000_000 + b'"]}\n'
+        started = time.monotonic()
+        try:
+            with pytest.raises(TimeoutError, match="a stop is waiting"):
+                process.write_request(request_line, 5.0, lambda: next(reasons))
+        finally:
+            os.kill(process.process_id, signal.SIGCONT)
+        gave_up_after = time.monotonic() - started
+        channel.close()
+
+        assert gave_up_after < 1.0
+        assert helper_stand_in.calls() == []
+
+    def test_a_write_that_waited_for_room_asks_again_before_it_goes_on(
+        self, make_channel, helper_stand_in
+    ):
+        """
+        The pipe is full after part of the line; a stop is accepted while the
+        write waits for room, and room is there when the wait ends. The write
+        asks give_up() before it writes again, so the rest of the line, with
+        its newline, never goes out.
+        """
+        channel = make_channel()
+        process = channel._process
+        request_descriptor = process._popen.stdin.fileno()
+        request_line = b'{"id": 1, "method": "mode", "args": [3]}\n'
+        real_write = os.write
+        writes_to_the_helper = []
+        stop_accepted = threading.Event()
+
+        def write_that_finds_the_pipe_full_once(descriptor, data):
+            if descriptor != request_descriptor:
+                return real_write(descriptor, data)
+            writes_to_the_helper.append(len(data))
+            if len(writes_to_the_helper) == 1:
+                return real_write(descriptor, data[:-10])
+            if len(writes_to_the_helper) == 2:
+                raise BlockingIOError
+            return real_write(descriptor, data)
+
+        class PollerThatWakesWithRoom:
+            def register(self, *arguments):
+                pass
+
+            def poll(self, timeout_milliseconds):
+                stop_accepted.set()
+                return [(request_descriptor, select.POLLOUT)]
+
+        def give_up():
+            return "a stop is waiting" if stop_accepted.is_set() else None
+
+        with patch.object(command_helper.os, "write", write_that_finds_the_pipe_full_once), \
+                patch.object(command_helper.select, "poll", PollerThatWakesWithRoom):
+            with pytest.raises(TimeoutError, match="a stop is waiting"):
+                process.write_request(request_line, 5.0, give_up)
+        process.end(kill_now=True)
+
+        assert len(writes_to_the_helper) == 2
+        assert helper_stand_in.calls() == []
+
+    def test_a_write_that_took_part_of_the_line_asks_again_before_the_rest(
+        self, make_channel, helper_stand_in
+    ):
+        """
+        The first write takes only part of the line and a stop is accepted
+        right then: the next write would take the rest at once, without a
+        wait for room, but give_up() is asked before it.
+        """
+        channel = make_channel()
+        process = channel._process
+        request_descriptor = process._popen.stdin.fileno()
+        request_line = b'{"id": 1, "method": "mode", "args": [3]}\n'
+        real_write = os.write
+        writes_to_the_helper = []
+        stop_accepted = threading.Event()
+
+        def write_that_takes_part_first(descriptor, data):
+            if descriptor != request_descriptor:
+                return real_write(descriptor, data)
+            writes_to_the_helper.append(len(data))
+            if len(writes_to_the_helper) == 1:
+                stop_accepted.set()
+                return real_write(descriptor, data[:-10])
+            return real_write(descriptor, data)
+
+        def give_up():
+            return "a stop is waiting" if stop_accepted.is_set() else None
+
+        with patch.object(command_helper.os, "write", write_that_takes_part_first):
+            with pytest.raises(TimeoutError, match="a stop is waiting"):
+                process.write_request(request_line, 5.0, give_up)
+        process.end(kill_now=True)
+
+        assert writes_to_the_helper == [len(request_line)]
+        assert helper_stand_in.calls() == []
+
+    @pytest.mark.parametrize("first_line_kind", ["final", "other_id", "not_json", "loose_types"])
+    def test_an_unexpected_first_line_leaves_the_outcome_unknown(
+        self, first_line_kind, helper_stand_in
+    ):
+        """
+        The first line after a stop's request is not its "started" line: a
+        final reply (the call may have run), a line for another request, or
+        not JSON. Delivery is not known: the stop is not sent again, and it
+        is not reported as not sent.
+        """
+        channel = HelperCommandChannel(
+            linuxcnc_error_type=StandInLinuxCNCError,
+            helper_argv=[sys.executable, str(HELPER_WITH_UNEXPECTED_FRAMES), first_line_kind],
+        )
+        try:
+            channel.start()
+            channel.begin_command(for_a_stop=True)
+            with pytest.raises(CommandHelperLost):
+                channel.state(1)
+        finally:
+            channel.close()
+        request_log = helper_stand_in.control_directory / "unexpected_frames.log"
+
+        assert channel.helper_was_lost
+        assert not channel._call_in_flight
+        assert channel._process is None
+        assert len(request_log.read_text().split()) == 1
+
     def test_a_line_written_whole_counts_as_handed_over(self, make_channel, helper_stand_in):
         """Once the newline is written, no deadline turns it into "not sent"."""
         channel = make_channel()
@@ -318,6 +465,7 @@ class TestHelperChannel:
         with patch.object(command_helper.time, "monotonic", lambda: next(clock_readings)):
             channel._process.write_request(b'{"id": 1, "method": "mode", "args": [3]}\n', 5.0)
 
+        assert channel._process.read_reply(THREAD_WAIT_TIMEOUT) == {"id": 1, "started": True}
         assert channel._process.read_reply(THREAD_WAIT_TIMEOUT)["ok"] is True
         assert helper_stand_in.calls() == [("mode", [3])]
 
@@ -377,7 +525,11 @@ class TestHelperChannel:
         channels = []
 
         def read_reply_held(process, timeout):
-            if channels and process is started_processes[0] and channels[0]._call_in_flight:
+            # The reply's read, not the one for the "started" line.
+            if (
+                channels and process is started_processes[0] and channels[0]._call_in_flight
+                and timeout == command_helper.HELPER_REPLY_TIMEOUT
+            ):
                 call_is_reading.set()
                 let_the_read_fail.wait(THREAD_WAIT_TIMEOUT)
                 raise CommandHelperLost("the helper process ended")
@@ -438,12 +590,12 @@ class TestHelperChannel:
         # The thread that waited for the reply ended the helper.
         assert not process_exists(helper_process_id)
 
-    def test_call_after_close_gets_a_helper_of_its_own(self, make_channel, helper_stand_in):
+    def test_a_stop_after_close_gets_a_helper_of_its_own(self, make_channel, helper_stand_in):
         channel = make_channel()
         first_process_id = channel.process_id
         channel.close()
 
-        channel.begin_command()
+        channel.begin_command(for_a_stop=True)
         assert channel.process_id is None  # nothing is started until a call needs it
         channel.abort()
         channel.abort()
@@ -487,28 +639,33 @@ class InProcessCommand:
         return method
 
 
-class LockThatReportsWaiting:
-    """Wraps a lock and sets an event when an attempt to take it fails."""
+def without_the_gone_reporter(service_module):
+    """
+    Keep the linuxcnc-gone-reporter thread from starting (it would close the
+    old helper itself); every other thread starts.
+    """
+    real_start = service_module.threading.Thread.start
 
-    def __init__(self, wrapped_lock):
-        self._wrapped_lock = wrapped_lock
-        self.an_attempt_failed = threading.Event()
+    def start_unless_the_gone_reporter(thread):
+        if thread.name == "linuxcnc-gone-reporter":
+            return None
+        return real_start(thread)
 
-    def acquire(self, *arguments, **keyword_arguments):
-        acquired = self._wrapped_lock.acquire(*arguments, **keyword_arguments)
-        if not acquired:
-            self.an_attempt_failed.set()
-        return acquired
+    return patch.object(service_module.threading.Thread, "start", start_unless_the_gone_reporter)
 
-    def release(self):
-        self._wrapped_lock.release()
 
-    def __enter__(self):
-        self._wrapped_lock.acquire()
-        return self
+def wait_until_commands_wait(service, count=1):
+    """Until that many commands that are not stops wait for their turn."""
+    return service._command_lock.wait_until(
+        lambda scheduler: scheduler.commands_waiting >= count, THREAD_WAIT_TIMEOUT
+    )
 
-    def __exit__(self, *exception_details):
-        self._wrapped_lock.release()
+
+def wait_until_stops_wait(service, count=1):
+    """Until that many stop jobs wait for their turn."""
+    return service._command_lock.wait_until(
+        lambda scheduler: scheduler.stops_waiting >= count, THREAD_WAIT_TIMEOUT
+    )
 
 
 @pytest.fixture
@@ -594,6 +751,62 @@ def command_with_a_bad_number():
     return feedrate_command(scale=float("nan"))
 
 
+class TestHelperThatEndsWhileStarting:
+    """
+    A helper that ends before it writes anything (killed or crashed while
+    starting) is started once more; one that answers is never retried.
+    """
+
+    @staticmethod
+    def helper_that_ends_silently(tmp_path, times):
+        """A helper script that ends at once, silently, the first `times` starts."""
+        starts_file = tmp_path / "starts"
+        script = tmp_path / "flaky_helper.py"
+        script.write_text(
+            "import os, runpy, sys\n"
+            f"starts_file = {str(starts_file)!r}\n"
+            "starts = int(open(starts_file).read()) if os.path.exists(starts_file) else 0\n"
+            "open(starts_file, 'w').write(str(starts + 1))\n"
+            f"if starts < {times}:\n"
+            "    os._exit(0)\n"
+            f"sys.argv[0] = {command_helper.HELPER_SCRIPT_PATH!r}\n"
+            f"runpy.run_path({command_helper.HELPER_SCRIPT_PATH!r}, run_name='__main__')\n"
+        )
+        return [sys.executable, str(script)], starts_file
+
+    def test_it_is_started_once_more(self, tmp_path, helper_stand_in):
+        helper_argv, starts_file = self.helper_that_ends_silently(tmp_path, times=1)
+        channel = HelperCommandChannel(
+            linuxcnc_error_type=StandInLinuxCNCError, helper_argv=helper_argv
+        )
+        try:
+            channel.start()
+            channel.mode(3)
+        finally:
+            channel.close()
+
+        assert starts_file.read_text() == "2"
+        assert [name for name, _ in helper_stand_in.calls()] == ["mode"]
+
+    def test_twice_in_a_row_is_not_sent(self, tmp_path, helper_stand_in):
+        helper_argv, starts_file = self.helper_that_ends_silently(tmp_path, times=2)
+        channel = HelperCommandChannel(
+            linuxcnc_error_type=StandInLinuxCNCError, helper_argv=helper_argv
+        )
+        with pytest.raises(command_helper.CommandNotHandedOver, match="did not start"):
+            channel.start()
+
+        assert starts_file.read_text() == "2"
+
+    def test_a_helper_that_says_it_cannot_connect_is_not_retried(self, make_channel, helper_stand_in):
+        helper_stand_in.set_behaviour("stat.poll", "raise_linuxcnc_error")
+
+        with pytest.raises(command_helper.CommandNotHandedOver, match="could not connect"):
+            make_channel()
+
+        assert len(set(helper_stand_in.processes_that_polled())) == 1
+
+
 class TestSendingThroughTheHelper:
     def test_command_goes_through_the_helper(self, helper_service, helper_stand_in):
         response = helper_service.SendCommand(mode_command(), active_context())
@@ -629,25 +842,6 @@ class TestSendingThroughTheHelper:
 
         assert response.status == linuxcnc_pb2.RCS_ERROR
         assert response.error_message == "mdi failed in LinuxCNC"
-
-    def test_bindings_without_a_serial_use_the_fallback_record(
-        self, make_service, helper_stand_in, mock_linuxcnc_stat
-    ):
-        """LinuxCNC 2.8 style bindings: no linuxcnc_serial, no acknowledged."""
-        helper_stand_in.set_behaviour("command", "no_serial")
-        mock_linuxcnc_stat.echo_serial_number = 77
-        service = make_service(command_helper=True)
-
-        response = service.SendCommand(mode_command(), active_context())
-
-        assert response.status == linuxcnc_pb2.RCS_DONE
-        assert not response.HasField("linuxcnc_serial")
-        assert not response.HasField("acknowledged")
-        assert not response.not_sent
-        assert helper_stand_in.calls() == [("mode", [3])]
-        record = service._latest_dispatch_record
-        assert record.linuxcnc_serial is None
-        assert record.echo_serial_before_dispatch == 77
 
     def test_helper_is_started_before_anything_is_tried_in_process(
         self, make_service, helper_stand_in, mock_linuxcnc_module
@@ -704,6 +898,27 @@ class TestSendingThroughTheHelper:
             started_process_ids.append(channel.process_id)
 
         with patch.object(HelperCommandChannel, "start", start_and_remember):
+            assert helper_service._connect() is False
+
+        assert helper_service._command_channel is closed_channel
+        assert helper_service._connection_generation == generation_before
+        # Seen before anything is started.
+        assert started_process_ids == []
+
+    def test_close_while_a_connect_prepares_publishes_nothing_and_ends_its_helper(
+        self, helper_service
+    ):
+        closed_channel = helper_service._command_channel
+        generation_before = helper_service._connection_generation
+        started_process_ids = []
+        real_start = HelperCommandChannel.start
+
+        def start_and_then_close(channel):
+            real_start(channel)
+            started_process_ids.append(channel.process_id)
+            helper_service._stop_requested.set()  # what close() does first
+
+        with patch.object(HelperCommandChannel, "start", start_and_then_close):
             assert helper_service._connect() is False
 
         assert helper_service._command_channel is closed_channel
@@ -788,13 +1003,10 @@ class TestLocks:
     def test_second_command_waits_for_the_first(
         self, helper_service, helper_stand_in, blocked_send, worker_threads
     ):
-        observed_command_lock = LockThatReportsWaiting(helper_service._command_lock)
-        helper_service._command_lock = observed_command_lock
-
         second_send = worker_threads.submit(
             helper_service.SendCommand, feedrate_command(), active_context()
         )
-        assert observed_command_lock.an_attempt_failed.wait(THREAD_WAIT_TIMEOUT)
+        assert wait_until_commands_wait(helper_service)
         assert helper_stand_in.calls() == [("mode", [3])]
         assert not second_send.done()
 
@@ -810,8 +1022,6 @@ class TestLocks:
         self, helper_service, helper_stand_in, worker_threads
     ):
         helper_stand_in.set_behaviour("mist", "block")
-        observed_command_lock = LockThatReportsWaiting(helper_service._command_lock)
-        helper_service._command_lock = observed_command_lock
         coolant_send = worker_threads.submit(
             helper_service.SendCommand, coolant_command(), active_context()
         )
@@ -819,7 +1029,7 @@ class TestLocks:
         feedrate_send = worker_threads.submit(
             helper_service.SendCommand, feedrate_command(), active_context()
         )
-        assert observed_command_lock.an_attempt_failed.wait(THREAD_WAIT_TIMEOUT)
+        assert wait_until_commands_wait(helper_service)
 
         helper_stand_in.release()
         coolant_response = coolant_send.result(timeout=THREAD_WAIT_TIMEOUT)
@@ -848,17 +1058,15 @@ class TestLocks:
         assert helper_stand_in.calls() == [("mode", [3])]
 
     def test_waiting_stop_is_sent_although_its_client_went_away(
-        self, helper_service, helper_stand_in, blocked_send, worker_threads
+        self, helper_service, helper_stand_in, blocked_send, worker_threads, service_module
     ):
-        observed_command_lock = LockThatReportsWaiting(helper_service._command_lock)
-        helper_service._command_lock = observed_command_lock
         context_of_a_gone_client = MagicMock(spec=grpc.ServicerContext)
         context_of_a_gone_client.is_active.return_value = False
 
         stop_send = worker_threads.submit(
             helper_service.SendCommand, estop_command(), context_of_a_gone_client
         )
-        assert observed_command_lock.an_attempt_failed.wait(THREAD_WAIT_TIMEOUT)
+        assert wait_until_stops_wait(helper_service)
         assert not stop_send.done()
         helper_stand_in.release()
 
@@ -870,13 +1078,12 @@ class TestLocks:
     ):
         """The command channel is never replaced under a command."""
         channel_in_use = helper_service._command_channel
-        observed_command_lock = LockThatReportsWaiting(helper_service._command_lock)
-        helper_service._command_lock = observed_command_lock
 
         connect = worker_threads.submit(
             helper_service._connect_if_unchanged_since, helper_service._connection_snapshot()
         )
-        assert observed_command_lock.an_attempt_failed.wait(THREAD_WAIT_TIMEOUT)
+        # Its channels are made and read; only publishing waits for the turn.
+        assert wait_for(lambda: helper_service._connects_waiting_to_publish >= 1)
         assert not connect.done()
         helper_service._stop_requested.set()
 
@@ -1025,24 +1232,34 @@ class TestWaitCompleteDuringASend:
         )
         assert response.status == linuxcnc_pb2.RCS_DONE
 
-    def test_finished_records_are_kept_for_a_bounded_number_of_commands(
-        self, helper_service, service_module, mock_linuxcnc_stat, monkeypatch
+    def test_a_wait_keeps_what_its_command_left_however_many_finish_after(
+        self, helper_service
     ):
-        monkeypatch.setattr(service_module, "FINISHED_DISPATCHES_REMEMBERED", 2)
-        for _ in range(3):
-            helper_service._begin_outstanding_dispatch()
-            helper_service._finish_outstanding_dispatch()
+        """
+        The wait holds the command itself, not a number in a history: what
+        that command left stays its answer, also after many more commands.
+        """
+        helper_service._begin_outstanding_dispatch()
+        held_by_a_wait = helper_service._outstanding_dispatch
+        helper_service._finish_outstanding_dispatch()
+        record_it_left = held_by_a_wait.dispatch_record
+        for _ in range(200):
+            helper_service.SendCommand(feedrate_command(), active_context())
 
-        assert list(helper_service._finished_dispatch_records) == [2, 3]
+        assert held_by_a_wait.finished
+        assert held_by_a_wait.dispatch_record is record_it_left
+        assert helper_service._latest_dispatch_record is not record_it_left
 
-    def test_command_lost_with_its_helper_leaves_the_previous_record(
+    def test_a_wait_on_a_command_lost_with_its_helper_answers_outcome_unknown(
         self, helper_service, helper_stand_in, mock_linuxcnc_stat, worker_threads,
-        wait_sleeping,
+        wait_sleeping, service_module,
     ):
         """
         What became of a command lost with its helper is not known. The mark
-        is cleared and the wait reports on the command before, as the
-        response to the lost command tells its client to check the status.
+        is cleared and the record stays the command before, but a wait that
+        had bound the lost command answers RCS_ERROR saying its outcome is
+        unknown, never RCS_DONE about the command before; so does a wait
+        made afterwards, until the next command is recorded.
         """
         earlier = helper_service.SendCommand(feedrate_command(), active_context())
         mock_linuxcnc_stat.echo_serial_number = earlier.linuxcnc_serial + 5
@@ -1061,9 +1278,25 @@ class TestWaitCompleteDuringASend:
         assert send.result(timeout=THREAD_WAIT_TIMEOUT).error_message == (
             COMMAND_MAY_HAVE_BEEN_SENT_MESSAGE
         )
-        assert wait.result(timeout=THREAD_WAIT_TIMEOUT).status == linuxcnc_pb2.RCS_DONE
+        bound_wait = wait.result(timeout=THREAD_WAIT_TIMEOUT)
+        assert bound_wait.status == linuxcnc_pb2.RCS_ERROR
+        assert bound_wait.error_message == service_module.WAIT_COMMAND_LOST_MESSAGE
         assert helper_service._outstanding_dispatch is None
         assert helper_service._latest_dispatch_record.linuxcnc_serial == earlier.linuxcnc_serial
+        later_wait = helper_service.WaitComplete(
+            linuxcnc_pb2.WaitCompleteRequest(timeout=1), active_context()
+        )
+        assert later_wait.error_message == service_module.WAIT_COMMAND_LOST_MESSAGE
+
+        # The next command recorded ends it.
+        helper_stand_in.set_behaviour("mode", "")
+        mock_linuxcnc_stat.echo_serial_number = earlier.linuxcnc_serial
+        next_command = helper_service.SendCommand(feedrate_command(), active_context())
+        assert next_command.status == linuxcnc_pb2.RCS_DONE
+        mock_linuxcnc_stat.echo_serial_number = next_command.linuxcnc_serial
+        assert helper_service.WaitComplete(
+            linuxcnc_pb2.WaitCompleteRequest(timeout=1), active_context()
+        ).status == linuxcnc_pb2.RCS_DONE
 
     @pytest.mark.parametrize(
         "how_the_command_ends",
@@ -1106,11 +1339,24 @@ class TestWaitCompleteDuringASend:
         assert service._outstanding_dispatch is None
 
 
+def read_status_once(service, stat, echo_serial_number):
+    """
+    One good status read that sees this echo serial: the newest good read,
+    which is what a command is checked against before its send (the
+    servicer reads no status of its own before a send).
+    """
+    stat.echo_serial_number = echo_serial_number
+    service.GetStatus(linuxcnc_pb2.GetStatusRequest(), active_context())
+    assert service._newest_good_read == echo_serial_number
+
+
 def echo_serials_on_successive_polls(stat, *echo_serials):
     """
     Make each status read see the next of these echo serials; the last one
-    stays. A command's first read is the one made before its send. A read
-    is two polls (see _poll_status), so each value serves two polls.
+    stays. With bindings that expose command.serial a command makes one
+    read, after its send (the echo before it is the newest good read's, see
+    read_status_once). A read is two polls (see _poll_status), so each
+    value serves two polls.
     """
     remaining_echo_serials = list(echo_serials)
     polls_made = [0]
@@ -1128,9 +1374,7 @@ class TestAcknowledged:
     def test_true_when_the_task_has_echoed_the_serial(
         self, helper_service, mock_linuxcnc_stat
     ):
-        echo_serials_on_successive_polls(
-            mock_linuxcnc_stat, FIRST_STAND_IN_SERIAL - 1, FIRST_STAND_IN_SERIAL
-        )
+        echo_serials_on_successive_polls(mock_linuxcnc_stat, FIRST_STAND_IN_SERIAL)
 
         response = helper_service.SendCommand(mode_command(), active_context())
 
@@ -1142,9 +1386,7 @@ class TestAcknowledged:
         self, helper_service, mock_linuxcnc_stat
     ):
         """Another client's command, sent after ours, was echoed too."""
-        echo_serials_on_successive_polls(
-            mock_linuxcnc_stat, FIRST_STAND_IN_SERIAL - 1, FIRST_STAND_IN_SERIAL + 3
-        )
+        echo_serials_on_successive_polls(mock_linuxcnc_stat, FIRST_STAND_IN_SERIAL + 3)
 
         response = helper_service.SendCommand(mode_command(), active_context())
 
@@ -1170,7 +1412,8 @@ class TestAcknowledged:
         """An echo serial that wrapped past the largest int is ahead, not behind."""
         service = make_service()
         service._command_channel.serial = 2**31 - 2  # the command gets 2**31 - 1
-        echo_serials_on_successive_polls(mock_linuxcnc_stat, 2**31 - 2, -(2**31))
+        read_status_once(service, mock_linuxcnc_stat, 2**31 - 2)
+        echo_serials_on_successive_polls(mock_linuxcnc_stat, -(2**31))
 
         response = service.SendCommand(mode_command(), active_context())
 
@@ -1187,18 +1430,6 @@ class TestAcknowledged:
 
         assert response.linuxcnc_serial == FIRST_STAND_IN_SERIAL + 1
         assert response.acknowledged is False
-
-    def test_unset_when_the_bindings_have_no_serial(self, service_module, make_service):
-        with patch.object(
-            service_module.linuxcnc, "command",
-            side_effect=lambda: InProcessCommand(has_serial=False),
-        ):
-            service = make_service()
-
-        response = service.SendCommand(mode_command(), active_context())
-
-        assert response.status == linuxcnc_pb2.RCS_DONE
-        assert not response.HasField("acknowledged")
 
     def test_unset_when_nothing_was_dispatched(self, helper_service):
         response = helper_service.SendCommand(command_with_a_bad_number(), active_context())
@@ -1325,23 +1556,6 @@ class TestNotSent:
         assert response.error_message == service_module.COMMAND_NOT_ACCEPTED_MESSAGE
         assert response.not_sent
 
-    def test_true_when_the_status_poll_before_a_fallback_dispatch_fails(
-        self, service_module, make_service, mock_linuxcnc_stat
-    ):
-        with patch.object(
-            service_module.linuxcnc, "command",
-            side_effect=lambda: InProcessCommand(has_serial=False),
-        ):
-            service = make_service()
-        mock_linuxcnc_stat.poll.side_effect = RuntimeError("status channel gone")
-
-        response = service.SendCommand(mode_command(), active_context())
-
-        assert response.status == linuxcnc_pb2.RCS_ERROR
-        assert response.error_message == "status channel gone"
-        assert response.not_sent
-        assert service._command_channel.calls == []
-
     def test_true_when_a_command_call_fails_and_the_serial_did_not_move(self, make_service):
         """The binding refused its arguments: it raised before writing."""
         service = make_service()
@@ -1420,34 +1634,6 @@ class TestNotSent:
 
         assert response.status == linuxcnc_pb2.RCS_ERROR
         assert response.not_sent
-
-    def test_unset_when_a_helper_call_fails_with_bindings_that_have_no_serial(
-        self, make_service, helper_stand_in
-    ):
-        helper_stand_in.set_behaviour("command", "no_serial")
-        helper_stand_in.set_behaviour("mode", "raise_value_error")
-        service = make_service(command_helper=True)
-
-        response = service.SendCommand(mode_command(), active_context())
-
-        assert response.status == linuxcnc_pb2.RCS_ERROR
-        assert not response.not_sent
-
-    def test_unset_when_a_command_call_fails_with_bindings_that_have_no_serial(
-        self, service_module, make_service
-    ):
-        """Nothing shows whether the failed call had written its message."""
-        with patch.object(
-            service_module.linuxcnc, "command",
-            side_effect=lambda: InProcessCommand(has_serial=False),
-        ):
-            service = make_service()
-        service._command_channel.methods_that_raise["mode"] = RuntimeError("failed")
-
-        response = service.SendCommand(mode_command(), active_context())
-
-        assert response.status == linuxcnc_pb2.RCS_ERROR
-        assert not response.not_sent
 
     def test_unset_when_a_command_of_several_messages_fails_part_way(self, make_service):
         service = make_service()
@@ -1643,10 +1829,15 @@ class TestHelperLoss:
         lost_process_id = channel.process_id
         channel.begin_command()
 
-        with patch.object(
-            command_helper._HelperProcess, "read_reply",
-            side_effect=ValueError("filedescriptor out of range"),
-        ):
+        real_read_reply = command_helper._HelperProcess.read_reply
+
+        def reply_read_fails(process, timeout):
+            # The reply's read; the "started" line is read as usual.
+            if timeout == command_helper.HELPER_REPLY_TIMEOUT:
+                raise ValueError("filedescriptor out of range")
+            return real_read_reply(process, timeout)
+
+        with patch.object(command_helper._HelperProcess, "read_reply", reply_read_fails):
             with pytest.raises(CommandHelperLost, match="may have been sent"):
                 channel.mode(3)
 
@@ -1694,17 +1885,18 @@ class TestHelperLoss:
         stop queued meanwhile takes its turn and gets a helper of its own.
         """
         replacement_may_start = threading.Event()
+        helper_was_killed = threading.Event()
         lock_held_during_restart = []
         real_restart_if_lost = HelperCommandChannel.restart_if_lost
 
-        def restart_later(channel):
-            # Only the first call, the lost command's, is held back; the
-            # stop's own call afterwards goes through.
-            is_first_call = not lock_held_during_restart
-            lock_held_during_restart.append(helper_service._command_lock._is_owned())
-            if is_first_call:
+        def restart_later(channel, **restart_options):
+            # Only the restart after the loss (the lost command's own) is
+            # held back; the call each command makes before its turn, and
+            # anything after, goes through.
+            if helper_was_killed.is_set() and not lock_held_during_restart:
+                lock_held_during_restart.append(helper_service._command_lock._is_owned())
                 replacement_may_start.wait(THREAD_WAIT_TIMEOUT)
-            real_restart_if_lost(channel)
+            real_restart_if_lost(channel, **restart_options)
 
         helper_stand_in.set_behaviour("mode", "block")
         with patch.object(HelperCommandChannel, "restart_if_lost", restart_later):
@@ -1712,6 +1904,7 @@ class TestHelperLoss:
                 helper_service.SendCommand, mode_command(), active_context()
             )
             helper_stand_in.wait_until_entered()
+            helper_was_killed.set()
             os.kill(helper_service._command_channel.process_id, signal.SIGKILL)
 
             stop = worker_threads.submit(
@@ -1849,8 +2042,8 @@ class TestShutdown:
         """Starting a replacement helper takes time; close() can come meanwhile."""
         real_begin_command = HelperCommandChannel.begin_command
 
-        def begin_command_and_meanwhile_stop(channel):
-            real_begin_command(channel)
+        def begin_command_and_meanwhile_stop(channel, **begin_arguments):
+            real_begin_command(channel, **begin_arguments)
             helper_service._stop_requested.set()  # what close() does first
 
         with patch.object(
@@ -1886,9 +2079,10 @@ class TestShutdown:
         assert not process_exists(helper_stand_in.process_ids()[0])
         assert helper_service._command_channel.process_id is None
 
-    def test_rest_of_a_command_is_sent_when_close_comes_between_its_messages(
+    def test_rest_of_a_command_is_not_sent_when_close_comes_between_its_messages(
         self, helper_service, helper_stand_in, worker_threads
     ):
+        """No helper with the status check is started after close()."""
         helper_stand_in.set_behaviour("mist", "block")
         send = worker_threads.submit(
             helper_service.SendCommand, coolant_command(), active_context()
@@ -1899,9 +2093,10 @@ class TestShutdown:
 
         response = send.result(timeout=THREAD_WAIT_TIMEOUT)
 
-        assert response.status == linuxcnc_pb2.RCS_DONE
-        assert [method_name for method_name, _ in helper_stand_in.calls()] == ["mist", "flood"]
-        assert response.linuxcnc_serial == FIRST_STAND_IN_SERIAL + 1
+        assert response.status == linuxcnc_pb2.RCS_ERROR
+        assert not response.not_sent
+        assert [method_name for method_name, _ in helper_stand_in.calls()] == ["mist"]
+        assert helper_service._latest_dispatch_record.linuxcnc_serial == FIRST_STAND_IN_SERIAL
         assert not any(
             process_exists(process_id) for process_id in helper_stand_in.process_ids()
         )
@@ -2118,11 +2313,13 @@ class TestMessagesTaken:
         assert not response.not_sent
         assert helper_service._latest_dispatch_record.linuxcnc_serial == FIRST_STAND_IN_SERIAL
 
-    def test_helper_that_dies_between_two_messages(self, helper_service, helper_stand_in):
+    def test_helper_that_dies_between_two_messages_leaves_the_rest_unsent(
+        self, helper_service, helper_stand_in
+    ):
         """
-        The helper dies after mist was answered; flood goes through a helper
-        started for it, which a restarted LinuxCNC gives the serial the
-        channel had before the command. Both messages were taken.
+        The helper dies after mist was answered. Flood is not sent: a
+        command that is not a stop starts no helper while it holds the turn.
+        Mist was taken, so it is what a WaitComplete now follows.
         """
         helper_service.SendCommand(mode_command(), active_context())
         channel = helper_service._command_channel
@@ -2132,18 +2329,19 @@ class TestMessagesTaken:
             forward_to_the_helper(method_name, arguments)
             if method_name == "mist":
                 kill_the_helper(helper_service)
-                helper_stand_in.set_last_serial(FIRST_STAND_IN_SERIAL - 1)
 
         with patch.object(channel, "_forward", forward_then_kill_after_mist):
             response = helper_service.SendCommand(coolant_command(), active_context())
 
-        assert response.status == linuxcnc_pb2.RCS_DONE
+        assert response.status == linuxcnc_pb2.RCS_ERROR
+        assert "No command helper process" in response.error_message
         assert not response.not_sent
-        assert response.linuxcnc_serial == FIRST_STAND_IN_SERIAL
-        assert [name for name, _ in helper_stand_in.calls()] == ["mode", "mist", "flood"]
-        mist_process, flood_process = helper_stand_in.process_ids()[1:]
-        assert mist_process != flood_process
-        assert channel.messages_taken == 2
+        assert [name for name, _ in helper_stand_in.calls()] == ["mode", "mist"]
+        assert helper_service._latest_dispatch_record.linuxcnc_serial == (
+            FIRST_STAND_IN_SERIAL + 1
+        )
+        # Replaced after the turn was given back, for the next command.
+        assert channel.has_running_helper()
 
     def test_nothing_taken_is_still_refused_through_a_new_helper(
         self, helper_service, helper_stand_in
@@ -2192,7 +2390,7 @@ class TestStatusFromAnotherLinuxCNC:
     ):
         """Measured: a stale status with echo 9 while the new LinuxCNC gave serial 3."""
         service = make_service(command_helper=True, on_unrecoverable=unrecoverable_reports)
-        mock_linuxcnc_stat.echo_serial_number = echo_serial_before
+        read_status_once(service, mock_linuxcnc_stat, echo_serial_before)
 
         with caplog.at_level("ERROR"):
             response = service.SendCommand(mode_command(), active_context())
@@ -2212,7 +2410,7 @@ class TestStatusFromAnotherLinuxCNC:
         self, make_service, mock_linuxcnc_stat
     ):
         service = make_service(command_helper=True)
-        mock_linuxcnc_stat.echo_serial_number = FIRST_STAND_IN_SERIAL + 3
+        read_status_once(service, mock_linuxcnc_stat, FIRST_STAND_IN_SERIAL + 3)
         response = service.SendCommand(mode_command(), active_context())
         context = active_context()
 
@@ -2233,7 +2431,8 @@ class TestStatusFromAnotherLinuxCNC:
         """The counter wrapped from 2**31 - 1 to -2**31 between the two."""
         service = make_service()
         service._command_channel.serial = -(2**31) - 1  # the command gets -2**31
-        echo_serials_on_successive_polls(mock_linuxcnc_stat, 2**31 - 1, -(2**31))
+        read_status_once(service, mock_linuxcnc_stat, 2**31 - 1)
+        echo_serials_on_successive_polls(mock_linuxcnc_stat, -(2**31))
 
         response = service.SendCommand(mode_command(), active_context())
 
@@ -2414,9 +2613,30 @@ class TestLinuxCNCGone:
         assert not stop.HasField("acknowledged")
         assert stop.linuxcnc_serial not in helper_service._issued_linuxcnc_serials
 
-    def test_stop_with_no_linuxcnc_to_reach_is_not_sent(self, helper_service, helper_stand_in):
+    def test_stop_with_no_linuxcnc_to_reach_is_not_sent(
+        self, helper_service, helper_stand_in, service_module
+    ):
+        """
+        A helper started for a stop makes no status check, and with no
+        LinuxCNC running its command channel still opens (measured); the
+        write is not taken (the serial does not move): not written.
+        """
         helper_service._declare_linuxcnc_gone("test")
         helper_stand_in.set_behaviour("stat.poll", "raise_linuxcnc_error")
+        helper_stand_in.set_behaviour("state", "write_fails")
+
+        stop = helper_service.SendCommand(estop_command(), active_context())
+
+        assert stop.status == linuxcnc_pb2.RCS_ERROR
+        assert stop.not_sent
+        assert stop.error_message == service_module.COMMAND_NOT_ACCEPTED_MESSAGE
+
+    def test_stop_whose_helper_cannot_open_its_channel_is_not_sent(
+        self, helper_service, helper_stand_in
+    ):
+        """A command channel that cannot be opened at all: the helper is not ready."""
+        helper_service._declare_linuxcnc_gone("test")
+        helper_stand_in.set_behaviour("command", "raise_linuxcnc_error")
 
         stop = helper_service.SendCommand(estop_command(), active_context())
 
@@ -2895,31 +3115,45 @@ class TestAdmissionAtTheHandOver:
         assert len(set(helper_stand_in.process_ids())) == 1
         assert channel._process is None  # no helper was started for it
 
-    def test_stop_whose_own_validation_finds_linuxcnc_gone_uses_a_fresh_helper(
-        self, helper_service, helper_stand_in, service_module, mock_linuxcnc_stat
+    def test_stop_sent_once_linuxcnc_is_gone_while_a_read_holds_the_lock_uses_a_fresh_helper(
+        self, helper_service, helper_stand_in, service_module
     ):
         """
-        A jog stop's validation poll is the fifth failure in a row and
-        declares LinuxCNC gone; the reporting thread has not run (it would
-        close the old helper). The stop must still not go through the old
-        helper.
+        LinuxCNC is found gone (only the reason is set yet; the reporter
+        does the rest under the state lock, which a status read holds). A
+        jog stop sent then does not wait for that lock and makes no check of
+        its own: it reads the flag and goes through a helper started now,
+        never through the old one.
         """
         helper_service.SendCommand(mode_command(), active_context())
         old_helper_process_id = helper_service._command_channel.process_id
-        mock_linuxcnc_stat.poll.side_effect = SystemError("error return without exception set")
-        # The sample before the send will be the fourth failure, the
-        # validation poll the fifth.
-        helper_service._consecutive_status_poll_failures = 3
         jog_stop = linuxcnc_pb2.LinuxCNCCommand(jog=linuxcnc_pb2.JogCommand(
             type=linuxcnc_pb2.JOG_STOP, is_joint=True, index=1
         ))
+        lock_taken = threading.Event()
+        give_the_lock_back = threading.Event()
 
-        with patch.object(service_module, "MIN_STATUS_POLL_FAILURE_SPAN", 0), \
-                patch.object(service_module.threading.Thread, "start"):
-            response = helper_service.SendCommand(jog_stop, active_context())
+        def hold_the_state_lock():
+            with helper_service._lock:
+                lock_taken.set()
+                give_the_lock_back.wait(THREAD_WAIT_TIMEOUT)
 
-        assert helper_service._linuxcnc_gone_reason is not None
-        assert "failed 5 times" in helper_service._linuxcnc_gone_reason
+        lock_holder = threading.Thread(target=hold_the_state_lock)
+        lock_holder.start()
+        assert lock_taken.wait(THREAD_WAIT_TIMEOUT)
+        try:
+            with without_the_gone_reporter(service_module), patch.object(
+                service_module.linuxcnc_instance, "gone_linuxcnc_segments"
+            ) as segment_check:
+                assert helper_service._set_gone_reason("the segments were removed")
+                response = helper_service.SendCommand(jog_stop, active_context())
+            stop_answered_while_the_lock_was_held = lock_holder.is_alive()
+        finally:
+            give_the_lock_back.set()
+            lock_holder.join(THREAD_WAIT_TIMEOUT)
+
+        assert stop_answered_while_the_lock_was_held
+        segment_check.assert_not_called()
         assert response.status == linuxcnc_pb2.RCS_DONE, response.error_message
         names_and_process_ids = list(zip(
             [name for name, _ in helper_stand_in.calls()], helper_stand_in.process_ids()
@@ -2927,7 +3161,6 @@ class TestAdmissionAtTheHandOver:
         assert names_and_process_ids[0] == ("mode", old_helper_process_id)
         assert names_and_process_ids[1][0] == "jog"
         assert names_and_process_ids[1][1] != old_helper_process_id
-        assert not process_exists(old_helper_process_id)
 
     def test_the_gate_decides_at_the_channel(self, make_channel, helper_stand_in):
         channel = make_channel()
@@ -2935,7 +3168,8 @@ class TestAdmissionAtTheHandOver:
         decision = [(command_helper.ADMIT_THROUGH_CURRENT_HELPER, None)]
         channel.admission_gate = lambda: decision[0]
 
-        channel.begin_command()
+        # A stop: only a stop is ever admitted through a fresh helper.
+        channel.begin_command(for_a_stop=True)
         channel.mode(1)
         decision[0] = (command_helper.REFUSE, "refused at the gate")
         with pytest.raises(CommandNotHandedOver, match="refused at the gate"):
@@ -2954,16 +3188,18 @@ class TestAdmissionAtTheHandOver:
 
 
 class TestStopThatFindsLinuxCNCGone:
-    def test_stop_whose_own_check_finds_it_goes_through_a_new_helper(
+    def test_stop_after_the_watch_found_it_goes_through_a_new_helper(
         self, helper_service, helper_stand_in, service_module
     ):
+        """The instance watch finds it (its own check); the stop only reads the flag."""
         helper_service.SendCommand(mode_command(), active_context())
         old_helper_process_id = helper_service._command_channel.process_id
         # The reporting thread must not be what closes the old helper here.
-        with patch.object(service_module.threading.Thread, "start"), patch.object(
+        with without_the_gone_reporter(service_module), patch.object(
             service_module.linuxcnc_instance, "gone_linuxcnc_segments",
             return_value=[removed_linuxcnc_segment("key 0x000003ea, shmid 27: removed")],
         ):
+            assert not helper_service._check_linuxcnc_instance()
             stop = helper_service.SendCommand(estop_command(), active_context())
 
         assert helper_service._linuxcnc_gone_reason is not None
@@ -3088,7 +3324,7 @@ class TestNothingPublishedAfterTheTransition:
         mock_linuxcnc_stat.echo_serial_number = 100
         service._declare_linuxcnc_gone("test")
 
-        assert service._task_has_echoed(10) is None
+        assert service._task_has_echoed(10, service._connection_generation) is None
 
     def test_acknowledged_is_unset_when_found_gone_during_its_poll(
         self, make_service, mock_linuxcnc_stat
@@ -3097,7 +3333,18 @@ class TestNothingPublishedAfterTheTransition:
         mock_linuxcnc_stat.echo_serial_number = 100
         mock_linuxcnc_stat.poll.side_effect = lambda: service._declare_linuxcnc_gone("test")
 
-        assert service._task_has_echoed(10) is None
+        assert service._task_has_echoed(10, service._connection_generation) is None
+
+    def test_acknowledged_is_unset_after_a_reconnect(self, make_service, mock_linuxcnc_stat):
+        """Another connection's echo says nothing about the command."""
+        service = make_service()
+        mock_linuxcnc_stat.echo_serial_number = 100
+        sent_on = service._connection_generation
+        service._connection_generation += 1
+        polls_before = mock_linuxcnc_stat.poll.call_count
+
+        assert service._task_has_echoed(10, sent_on) is None
+        assert mock_linuxcnc_stat.poll.call_count == polls_before
 
     def test_stream_status_does_not_yield_a_read_made_as_linuxcnc_was_found_gone(
         self, make_service, mock_linuxcnc_stat, worker_threads
@@ -3239,15 +3486,15 @@ class TestTransitionsInsideTheHandOver:
         real_begin_command = HelperCommandChannel.begin_command
         real_start_process = HelperCommandChannel._start_process
 
-        def begin_command_then_lose_the_helper(channel):
-            real_begin_command(channel)
+        def begin_command_then_lose_the_helper(channel, *call_arguments, **call_keyword_arguments):
+            real_begin_command(channel, *call_arguments, **call_keyword_arguments)
             if channel._process is not None:
                 kill_the_helper(service)
 
-        def start_process_while_linuxcnc_is_found_gone(channel):
+        def start_process_while_linuxcnc_is_found_gone(channel, *call_arguments, **call_keyword_arguments):
             if not started_process_ids:
                 service._declare_linuxcnc_gone("found during the helper start")
-            real_start_process(channel)
+            real_start_process(channel, *call_arguments, **call_keyword_arguments)
             started_process_ids.append(channel._process.process_id)
 
         return (
@@ -3255,9 +3502,14 @@ class TestTransitionsInsideTheHandOver:
             patch.object(HelperCommandChannel, "_start_process", start_process_while_linuxcnc_is_found_gone),
         )
 
-    def test_non_stop_is_not_sent_when_gone_is_declared_during_the_helper_start(
+    def test_non_stop_whose_helper_dies_under_the_turn_starts_none_there(
         self, helper_service, helper_stand_in
     ):
+        """
+        A command that is not a stop does not start a helper in the
+        hand-over (it holds the turn): it is not sent, and the helper is
+        replaced only after the turn has passed.
+        """
         helper_service.SendCommand(mode_command(), active_context())
         started_process_ids = []
         begin_patch, start_patch = self.helper_start_that_finds_linuxcnc_gone(
@@ -3268,7 +3520,7 @@ class TestTransitionsInsideTheHandOver:
         with begin_patch, start_patch:
             response = helper_service.SendCommand(mdi, active_context())
 
-        assert started_process_ids  # the hand-over did start a helper
+        assert started_process_ids == []
         assert [name for name, _ in helper_stand_in.calls()] == ["mode"]
         assert response.status == linuxcnc_pb2.RCS_ERROR
         assert response.not_sent
@@ -3286,7 +3538,7 @@ class TestTransitionsInsideTheHandOver:
             helper_service, started_process_ids
         )
 
-        with begin_patch, start_patch, patch.object(service_module.threading.Thread, "start"):
+        with begin_patch, start_patch, without_the_gone_reporter(service_module):
             stop = helper_service.SendCommand(estop_command(), active_context())
 
         assert stop.status == linuxcnc_pb2.RCS_DONE, stop.error_message
@@ -3296,45 +3548,12 @@ class TestTransitionsInsideTheHandOver:
         assert not process_exists(prepared_during_the_transition)
 
 
-class LockThatPausesInValidation:
+class TestStopsAreCheckedAgainstTheFixedBounds:
     """
-    Wraps the servicer's state lock: the first entry made from an index
-    validator first sets reached and waits for go.
-    """
-
-    # Where the validators take the state lock (also the names they had
-    # before the decision moved into the lock hold).
-    VALIDATORS = ("_index_bound", "_validate_joint_index", "_validate_spindle_index")
-
-    def __init__(self, wrapped_lock):
-        self._wrapped_lock = wrapped_lock
-        self.reached = threading.Event()
-        self.go = threading.Event()
-        self._paused = False
-
-    def acquire(self, *arguments, **keyword_arguments):
-        return self._wrapped_lock.acquire(*arguments, **keyword_arguments)
-
-    def release(self):
-        self._wrapped_lock.release()
-
-    def __enter__(self):
-        if not self._paused and sys._getframe(1).f_code.co_name in self.VALIDATORS:
-            self._paused = True
-            self.reached.set()
-            assert self.go.wait(THREAD_WAIT_TIMEOUT)
-        self._wrapped_lock.acquire()
-        return self
-
-    def __exit__(self, *exception_details):
-        self._wrapped_lock.release()
-
-
-class TestGoneWhileAValidatorWaitsForTheLock:
-    """
-    LinuxCNC is found gone while a stop's index validation waits for the
-    state lock; the stale status that is still readable must not supply the
-    old machine's counts (3 joints, 1 spindle).
+    A stop's index is checked against the binding's fixed array sizes,
+    never against a status read, so neither a read that waits nor the
+    counts of a LinuxCNC that is gone can hold it up. LinuxCNC does nothing
+    with a stop for a joint or spindle the machine does not have.
     """
 
     @pytest.mark.parametrize("stop_command", [
@@ -3345,70 +3564,50 @@ class TestGoneWhileAValidatorWaitsForTheLock:
             command=linuxcnc_pb2.SPINDLE_CMD_OFF, spindle=1
         )),
     ], ids=["jog stop of joint 4", "spindle off of spindle 1"])
-    def test_the_fixed_bounds_apply(
-        self, helper_service, helper_stand_in, worker_threads, stop_command
+    def test_an_index_the_machine_does_not_have_is_sent(
+        self, helper_service, helper_stand_in, mock_linuxcnc_stat, stop_command
     ):
-        pausing_lock = LockThatPausesInValidation(helper_service._lock)
-        helper_service._lock = pausing_lock
-        send = worker_threads.submit(helper_service.SendCommand, stop_command, active_context())
-        assert pausing_lock.reached.wait(THREAD_WAIT_TIMEOUT)
+        mock_linuxcnc_stat.joints = 3
+        mock_linuxcnc_stat.spindles = 1
+        polls_before = mock_linuxcnc_stat.poll.call_count
 
-        helper_service._declare_linuxcnc_gone("found while the validator waited")
-        pausing_lock.go.set()
-        response = send.result(timeout=THREAD_WAIT_TIMEOUT)
+        response = helper_service.SendCommand(stop_command, active_context())
 
         assert response.status == linuxcnc_pb2.RCS_DONE, response.error_message
         assert len(helper_stand_in.calls()) == 1
+        # The only reads are the watcher's, after the stop's call returned.
+        assert mock_linuxcnc_stat.poll.call_count - polls_before <= 4
 
-
-class TestStopsWithoutASerialOrAStatus:
-    """Bindings without command.serial need a status sample before a send; a stop does not."""
-
-    @pytest.fixture
-    def service_without_serial_and_status(self, service_module, make_service, mock_linuxcnc_stat):
-        with patch.object(
-            service_module.linuxcnc, "command",
-            side_effect=lambda: InProcessCommand(has_serial=False),
-        ):
-            service = make_service()
-        mock_linuxcnc_stat.poll.side_effect = SystemError("error return without exception set")
-        with patch.object(service_module, "MIN_STATUS_POLL_FAILURE_SPAN", 3600):
-            yield service
-
-    def test_a_stop_is_sent_without_a_baseline(self, service_without_serial_and_status):
-        service = service_without_serial_and_status
-        record_before = service._latest_dispatch_record
-
-        response = service.SendCommand(estop_command(), active_context())
-
-        assert response.status == linuxcnc_pb2.RCS_DONE, response.error_message
-        assert [name for name, _ in service._command_channel.calls] == ["state"]
-        assert not response.HasField("acknowledged")
-        assert not response.HasField("linuxcnc_serial")
-        # No record a wait could judge it by: an untargeted wait reports on
-        # the command before (here: none).
-        assert service._latest_dispatch_record is record_before
-
-    def test_a_command_that_is_not_a_stop_is_refused_as_before(
-        self, service_without_serial_and_status
+    @pytest.mark.parametrize("stop_command, error_text", [
+        (linuxcnc_pb2.LinuxCNCCommand(jog=linuxcnc_pb2.JogCommand(
+            type=linuxcnc_pb2.JOG_STOP, is_joint=True, index=16
+        )), "joint index 16 out of range (0..15)"),
+        (linuxcnc_pb2.LinuxCNCCommand(jog=linuxcnc_pb2.JogCommand(
+            type=linuxcnc_pb2.JOG_STOP, is_joint=False, index=9
+        )), "axis index 9 out of range (0..8)"),
+        (linuxcnc_pb2.LinuxCNCCommand(spindle=linuxcnc_pb2.SpindleControlCommand(
+            command=linuxcnc_pb2.SPINDLE_CMD_OFF, spindle=8
+        )), "spindle index 8 out of range (0..7)"),
+    ], ids=["joint 16", "axis 9", "spindle 8"])
+    def test_an_index_beyond_the_fixed_bound_is_refused(
+        self, helper_service, helper_stand_in, stop_command, error_text
     ):
-        service = service_without_serial_and_status
-
-        response = service.SendCommand(mode_command(), active_context())
+        response = helper_service.SendCommand(stop_command, active_context())
 
         assert response.status == linuxcnc_pb2.RCS_ERROR
         assert response.not_sent
-        assert service._command_channel.calls == []
+        assert response.error_message == error_text
+        assert helper_stand_in.calls() == []
 
 
-class TestNoHelperLeftAfterARefusalOnAClosedChannel:
-    def test_helper_prepared_during_the_transition_is_ended(
+class TestNoCheckedHelperAfterClose:
+    def test_a_command_under_way_when_the_channel_closes_starts_no_helper(
         self, helper_service, helper_stand_in, service_module
     ):
         """
-        LinuxCNC is found gone during a helper start in the hand-over, and
-        close() then gives up waiting for the channel's lock (the start holds
-        it). The refusal that follows must end the idle helper it prepared.
+        The channel is closed while a command that is not a stop is under
+        way and its helper has gone: its call starts no helper (only a stop
+        gets one after close), and nothing is sent.
         """
         helper_service.SendCommand(mode_command(), active_context())
         channel = helper_service._command_channel
@@ -3416,17 +3615,16 @@ class TestNoHelperLeftAfterARefusalOnAClosedChannel:
         real_begin_command = HelperCommandChannel.begin_command
         real_start_process = HelperCommandChannel._start_process
 
-        def begin_command_then_lose_the_helper(channel_object):
-            real_begin_command(channel_object)
+        def begin_command_then_lose_the_helper(channel_object, *call_arguments, **call_keyword_arguments):
+            real_begin_command(channel_object, *call_arguments, **call_keyword_arguments)
             if channel_object._process is not None:
                 kill_the_helper(helper_service)
+                # Closed (as the server's shutdown does) with the command
+                # under way: its call starts a helper of its own.
+                channel_object.close()
 
-        def start_process_while_linuxcnc_is_found_gone_and_closed(channel_object):
-            helper_service._declare_linuxcnc_gone("found during the helper start")
-            # As the reporting thread does; it times out on the lock this
-            # thread holds, after marking the channel closed.
-            channel_object.close()
-            real_start_process(channel_object)
+        def start_process_while_linuxcnc_is_found_gone_and_closed(channel_object, *call_arguments, **call_keyword_arguments):
+            real_start_process(channel_object, *call_arguments, **call_keyword_arguments)
             started_process_ids.append(channel_object._process.process_id)
 
         mdi = linuxcnc_pb2.LinuxCNCCommand(mdi=linuxcnc_pb2.MdiCommand(command="G0 X1"))
@@ -3434,12 +3632,191 @@ class TestNoHelperLeftAfterARefusalOnAClosedChannel:
                 patch.object(
                     HelperCommandChannel, "_start_process",
                     start_process_while_linuxcnc_is_found_gone_and_closed,
-                ), patch.object(service_module.threading.Thread, "start"):
+                ), without_the_gone_reporter(service_module):
             response = helper_service.SendCommand(mdi, active_context())
 
         assert response.not_sent
         assert channel.closed
-        (prepared_process_id,) = started_process_ids
+        assert started_process_ids == []
         assert channel._process is None
-        assert not process_exists(prepared_process_id)
         assert [name for name, _ in helper_stand_in.calls()] == ["mode"]
+
+
+# =============================================================================
+# A LinuxCNC whose Python module has no command.serial
+# =============================================================================
+
+
+class TestLinuxCNCWithoutACommandSerial:
+    """
+    The server tells commands apart by LinuxCNC's command serial, and does
+    not connect without it. Checked where a command channel is made: the
+    helper's ready message and, in-process, the command object.
+    """
+
+    def test_a_helper_without_a_serial_is_refused(self, make_channel, helper_stand_in):
+        helper_stand_in.set_behaviour("command", "no_serial")
+        channel = make_channel(start=False)
+
+        with pytest.raises(LinuxCNCNotSupported) as refused:
+            channel.start()
+
+        assert str(refused.value) == LINUXCNC_NOT_SUPPORTED_MESSAGE
+        assert channel.process_id is None
+
+    def test_the_servicer_raises_when_linuxcnc_is_required(self, make_service, helper_stand_in):
+        helper_stand_in.set_behaviour("command", "no_serial")
+
+        with pytest.raises(LinuxCNCNotSupported):
+            make_service(command_helper=True)
+
+    def test_otherwise_it_is_reported_as_unrecoverable_and_stays_disconnected(
+        self, make_service, helper_stand_in, service_module
+    ):
+        helper_stand_in.set_behaviour("command", "no_serial")
+        reports = []
+        with patch.object(
+            service_module.LinuxCNCServiceServicer, "_linuxcnc_is_reachable", return_value=True
+        ):
+            service = make_service(
+                command_helper=True, require_linuxcnc=False, on_unrecoverable=reports.append
+            )
+
+        assert reports == [LINUXCNC_NOT_SUPPORTED_MESSAGE]
+        assert not service._connected
+
+    def test_the_waiting_thread_reports_it_and_ends(
+        self, make_service, service_module, mock_linuxcnc_module
+    ):
+        mock_linuxcnc_module.command.side_effect = lambda: InProcessCommand(has_serial=False)
+        reports = []
+        reported = threading.Event()
+
+        def record_report(error_text):
+            reports.append(error_text)
+            reported.set()
+
+        with patch.object(
+            service_module.LinuxCNCServiceServicer, "_linuxcnc_is_reachable", return_value=False
+        ):
+            service = make_service(require_linuxcnc=False, on_unrecoverable=record_report)
+        with patch.object(
+            service_module.LinuxCNCServiceServicer, "_linuxcnc_is_reachable", return_value=True
+        ):
+            service.start_waiting_for_linuxcnc()
+            assert reported.wait(THREAD_WAIT_TIMEOUT)
+            service._waiting_thread.join(THREAD_WAIT_TIMEOUT)
+
+        assert reports == [LINUXCNC_NOT_SUPPORTED_MESSAGE]
+        assert not service._connected
+        assert not service._waiting_thread.is_alive()
+
+
+# =============================================================================
+# A reply whose serial cannot be used
+# =============================================================================
+
+
+class TestMalformedReplySerial:
+    """
+    After the hand-over the reply is the only evidence of what LinuxCNC did
+    with the request: a reply without a signed 32-bit serial is an unknown
+    outcome, never "not sent", and never None in the bookkeeping.
+    """
+
+    @pytest.mark.parametrize("bad_serial", [None, "102", True, 2**31, -(2**31) - 1, 1.5])
+    def test_the_channel_reports_the_helper_lost(self, make_channel, helper_stand_in, bad_serial):
+        channel = make_channel()
+        process = channel._process
+        real_read_reply = process.read_reply
+
+        def reply_with_a_bad_serial(timeout):
+            reply = real_read_reply(timeout)
+            reply["serial"] = bad_serial
+            return reply
+
+        process.read_reply = reply_with_a_bad_serial
+        channel.begin_command()
+
+        with pytest.raises(CommandHelperLost):
+            channel.mode(3)
+
+        assert channel.helper_was_lost
+        assert channel.messages_taken == 0
+        assert channel.serial == process.command_serial  # unchanged, still an int
+
+    def test_the_servicer_answers_may_have_been_sent(self, helper_service, service_module):
+        process = helper_service._command_channel._process
+        real_read_reply = process.read_reply
+
+        def reply_without_a_serial(timeout):
+            reply = real_read_reply(timeout)
+            if not reply.get("started"):
+                del reply["serial"]
+            return reply
+
+        process.read_reply = reply_without_a_serial
+
+        response = helper_service.SendCommand(mode_command(), active_context())
+
+        assert response.status == linuxcnc_pb2.RCS_ERROR
+        assert not response.not_sent
+        assert response.error_message == COMMAND_MAY_HAVE_BEEN_SENT_MESSAGE
+        assert helper_service._latest_outcome_unknown == service_module.WAIT_COMMAND_LOST_MESSAGE
+
+
+# =============================================================================
+# gRPC's fork handlers in the children the server starts
+# =============================================================================
+
+FORKED_CHILD_THREADS_PROBE = r"""
+import os, subprocess, sys, time
+os.environ.pop("GRPC_ENABLE_FORK_SUPPORT", None)
+IMPORT_LINE  # sets the default before grpc is imported
+from concurrent import futures
+import grpc
+server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+server.add_insecure_port("127.0.0.1:0")
+server.start()
+child = os.fork()
+if child == 0:
+    time.sleep(1.5)
+    os._exit(0)
+time.sleep(0.7)
+if os.path.isdir(f"/proc/{child}/task"):
+    threads = len(os.listdir(f"/proc/{child}/task"))
+else:
+    threads = subprocess.run(["ps", "-M", str(child)], capture_output=True, text=True).stdout.count("\n") - 1
+os.waitpid(child, 0)
+server.stop(0)
+print(os.environ["GRPC_ENABLE_FORK_SUPPORT"], threads)
+"""
+
+
+class TestNoGrpcForkHandlersInChildren:
+    @pytest.mark.parametrize("import_line", [
+        "import linuxcnc_grpc",
+        # What `python -m linuxcnc_grpc.server` does before it runs the
+        # module: the package is imported first.
+        "import runpy; runpy._get_module_details('linuxcnc_grpc.server')",
+    ], ids=["package import", "CLI entry point"])
+    def test_a_forked_child_of_a_running_server_has_only_its_own_thread(self, import_line):
+        """
+        With gRPC's fork support on, a child forked by a process running a
+        gRPC server starts about 17 gRPC threads before it can exec, and one
+        stuck on a gRPC lock there never reaches exec (seen while starting a
+        command helper). Importing linuxcnc_grpc turns it off by default.
+        """
+        import subprocess
+
+        environment = dict(os.environ)
+        environment.pop("GRPC_ENABLE_FORK_SUPPORT", None)
+        result = subprocess.run(
+            [sys.executable, "-c", FORKED_CHILD_THREADS_PROBE.replace("IMPORT_LINE", import_line)],
+            capture_output=True, text=True, timeout=60, env=environment,
+        )
+
+        assert result.returncode == 0, result.stderr
+        fork_support, threads = result.stdout.split()
+        assert fork_support == "false"
+        assert int(threads) == 1

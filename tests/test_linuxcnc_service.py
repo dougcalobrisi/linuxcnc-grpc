@@ -13,6 +13,7 @@ import grpc
 import pytest
 
 from linuxcnc_grpc.error_broker import ErrorBroker
+from command_stand_in import serial_counting_command
 
 
 @pytest.fixture(autouse=True)
@@ -42,7 +43,7 @@ class TestLinuxCNCServiceInit:
     def test_init_success(self, mock_linuxcnc_module, mock_linuxcnc_stat):
         """Service initializes with LinuxCNC connection."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -71,7 +72,7 @@ class TestGetStatus:
     def test_success(self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context):
         """Returns complete LinuxCNC status."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -91,7 +92,7 @@ class TestGetStatus:
     def test_linuxcnc_error(self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context):
         """Sets error code on linuxcnc.error after reconnect fails."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -122,7 +123,7 @@ class TestSendCommand:
     ):
         """Returns error for unknown command type."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -142,7 +143,7 @@ class TestSendCommand:
     ):
         """Uses serial from request."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -163,7 +164,7 @@ class TestSendCommand:
     ):
         """Auto-increments serial when not provided."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -201,7 +202,7 @@ class TestStateCommand:
     ):
         """Tests all state transitions."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -229,7 +230,7 @@ class TestModeCommand:
     ):
         """Tests all mode transitions."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -256,7 +257,7 @@ class TestMdiCommand:
     ):
         """Sends G-code to MDI."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -278,7 +279,7 @@ class TestMdiCommand:
     ):
         """Sends MDI command with full coordinate specification."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -304,7 +305,7 @@ class TestMdiValidation:
     ):
         """Returns error for empty MDI command."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -326,7 +327,7 @@ class TestMdiValidation:
     ):
         """Returns error for whitespace-only MDI command."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -348,7 +349,7 @@ class TestMdiValidation:
     ):
         """Returns error for MDI command containing null bytes."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -374,7 +375,7 @@ class TestIndexValidation:
     ):
         """Returns error for out-of-bounds joint index."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.JOG_STOP = 0
@@ -399,7 +400,7 @@ class TestIndexValidation:
     ):
         """Returns error for axis index -1 (only valid for joints)."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.JOG_STOP = 0
@@ -424,7 +425,7 @@ class TestIndexValidation:
     ):
         """Returns error for out-of-bounds spindle index."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.SPINDLE_FORWARD = 1
@@ -453,7 +454,7 @@ class TestProgramPathValidation:
     ):
         """Returns error for paths containing '..'."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -476,7 +477,7 @@ class TestProgramPathValidation:
     ):
         """Returns error for empty program path."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -498,7 +499,7 @@ class TestProgramPathValidation:
     ):
         """Returns error for paths containing null bytes."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -522,7 +523,7 @@ class TestJogCommand:
     def test_jog_stop(self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context):
         """Stops jogging."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.JOG_STOP = 0
@@ -546,7 +547,7 @@ class TestJogCommand:
     ):
         """Continuous jog with velocity."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.JOG_CONTINUOUS = 1
@@ -573,7 +574,7 @@ class TestJogCommand:
     ):
         """Incremental jog."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.JOG_INCREMENT = 2
@@ -605,7 +606,7 @@ class TestHomeCommand:
     ):
         """Homes specific joint."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -625,7 +626,7 @@ class TestHomeCommand:
     def test_home_all(self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context):
         """Homes all joints with -1."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -651,7 +652,7 @@ class TestUnhomeCommand:
     ):
         """Unhomes a specific joint."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -677,7 +678,7 @@ class TestSpindleCommand:
     ):
         """Starts spindle forward."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.SPINDLE_FORWARD = 1
@@ -701,7 +702,7 @@ class TestSpindleCommand:
     ):
         """Starts spindle in reverse."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.SPINDLE_REVERSE = -1
@@ -725,7 +726,7 @@ class TestSpindleCommand:
     ):
         """Stops spindle."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.SPINDLE_OFF = 0
@@ -749,7 +750,7 @@ class TestSpindleCommand:
     ):
         """Increases spindle speed."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.SPINDLE_INCREASE = 2
@@ -777,7 +778,7 @@ class TestBrakeCommand:
     ):
         """Engages spindle brake."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.BRAKE_ENGAGE = 1
@@ -805,7 +806,7 @@ class TestFeedrateCommand:
     ):
         """Sets feedrate override."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -827,7 +828,7 @@ class TestFeedrateCommand:
     ):
         """Sets rapid override."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -853,7 +854,7 @@ class TestSpindleOverrideCommand:
     ):
         """Sets spindle override."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -878,7 +879,7 @@ class TestCoolantCommand:
     def test_mist_on(self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context):
         """Turns on mist."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.MIST_ON = 1
@@ -902,7 +903,7 @@ class TestCoolantCommand:
     ):
         """Turns on flood."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.MIST_OFF = 0
@@ -926,7 +927,7 @@ class TestCoolantCommand:
     ):
         """Turns on both mist and flood."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.MIST_ON = 1
@@ -955,7 +956,7 @@ class TestProgramCommand:
     ):
         """Opens a program file."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -984,7 +985,7 @@ class TestProgramCommand:
     ):
         """Runs program from line."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.AUTO_RUN = 0
@@ -1006,7 +1007,7 @@ class TestProgramCommand:
     ):
         """Pauses running program."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.AUTO_PAUSE = 1
@@ -1028,7 +1029,7 @@ class TestProgramCommand:
     ):
         """Resumes paused program."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.AUTO_RESUME = 2
@@ -1050,7 +1051,7 @@ class TestProgramCommand:
     ):
         """Steps through program."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_linuxcnc_module.AUTO_STEP = 3
@@ -1072,7 +1073,7 @@ class TestProgramCommand:
     ):
         """Aborts running program."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -1258,7 +1259,7 @@ class TestWaitComplete:
 
         mock_linuxcnc_stat.state = getattr(mock_linuxcnc_module, task_state_name)
         service = self._make_service(
-            mock_linuxcnc_module, mock_linuxcnc_stat, MagicMock()
+            mock_linuxcnc_module, mock_linuxcnc_stat, serial_counting_command()
         )
 
         polls_before_wait = mock_linuxcnc_stat.poll.call_count
@@ -1281,7 +1282,7 @@ class TestWaitComplete:
         from linuxcnc_pb import linuxcnc_pb2
 
         service = self._make_service(
-            mock_linuxcnc_module, mock_linuxcnc_stat, MagicMock()
+            mock_linuxcnc_module, mock_linuxcnc_stat, serial_counting_command()
         )
         mock_linuxcnc_stat.poll.side_effect = mock_linuxcnc_module.error("NML gone")
 
@@ -1444,75 +1445,39 @@ class TestWaitComplete:
         assert mock_linuxcnc_stat.poll.call_count == polls_before_wait
         mock_grpc_context.abort.assert_not_called()
 
-    def test_times_out_while_another_rpc_holds_the_lock_when_taking_the_record(
+    def test_takes_its_record_without_the_state_lock(
         self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
     ):
-        """The acquisition that resolves the dispatch record is bounded too."""
+        """
+        What a wait follows is taken under the dispatch lock, which no
+        status read holds: with the state lock held elsewhere, a wait whose
+        latest command has an unknown outcome answers at once.
+        """
         import threading
         from linuxcnc_pb import linuxcnc_pb2
 
         command = FakeLinuxCNCCommand(mock_linuxcnc_stat)
         service = self._make_service(mock_linuxcnc_module, mock_linuxcnc_stat, command)
-        send_response = service.SendCommand(self._mdi_request("G1 X5 F5"), mock_grpc_context)
-        mock_linuxcnc_stat.state = mock_linuxcnc_module.RCS_DONE
-        polls_before_wait = mock_linuxcnc_stat.poll.call_count
-        real_lock = service._lock
-        lock_holds = []
-        wait_responses = []
-        hold_service_lock = self._hold_service_lock
-
-        class LockTakenElsewhereBeforeSecondTake:
-            """Passes everything to the real lock; another thread takes it
-            just before WaitComplete takes it the second time (the first
-            time is the connection check)."""
-
-            def __init__(self):
-                self.takes_by_the_wait = 0
-
-            def _before_take(self):
-                if threading.current_thread() is not wait_thread:
-                    return
-                self.takes_by_the_wait += 1
-                if self.takes_by_the_wait == 2:
-                    lock_holds.append(hold_service_lock(service))
-
-            def acquire(self, *args, **kwargs):
-                self._before_take()
-                return real_lock.acquire(*args, **kwargs)
-
-            def release(self):
-                real_lock.release()
-
-            def __enter__(self):
-                self._before_take()
-                return real_lock.__enter__()
-
-            def __exit__(self, *exception_details):
-                return real_lock.__exit__(*exception_details)
-
-        def run_wait():
-            wait_responses.append(service.WaitComplete(
-                linuxcnc_pb2.WaitCompleteRequest(serial=send_response.serial, timeout=0.2),
-                mock_grpc_context,
-            ))
-
-        wait_thread = threading.Thread(target=run_wait, daemon=True)
-        service._lock = LockTakenElsewhereBeforeSecondTake()
+        service._latest_outcome_unknown = "outcome unknown for this test"
+        release_lock, lock_holder = self._hold_service_lock(service)
         try:
+            wait_responses = []
+            wait_thread = threading.Thread(
+                target=lambda: wait_responses.append(service.WaitComplete(
+                    linuxcnc_pb2.WaitCompleteRequest(timeout=30), mock_grpc_context
+                )),
+                daemon=True,
+            )
             wait_thread.start()
             wait_thread.join(timeout=10)
-            wait_returned_while_lock_was_held = not wait_thread.is_alive()
+            answered_while_the_lock_was_held = not wait_thread.is_alive()
         finally:
-            for release_lock, lock_holder in lock_holds:
-                release_lock.set()
-                lock_holder.join(timeout=5)
-            service._lock = real_lock
+            release_lock.set()
+            lock_holder.join(timeout=5)
 
-        assert len(lock_holds) == 1
-        assert wait_returned_while_lock_was_held, "WaitComplete overran its timeout"
-        assert wait_responses[0].status == linuxcnc_pb2.RCS_EXEC
-        assert wait_responses[0].error_message == ""
-        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait
+        assert answered_while_the_lock_was_held
+        assert wait_responses[0].status == linuxcnc_pb2.RCS_ERROR
+        assert wait_responses[0].error_message == "outcome unknown for this test"
 
     def test_times_out_while_another_rpc_holds_the_lock_between_polls(
         self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
@@ -1670,19 +1635,23 @@ class TestWaitComplete:
         assert first_response.serial == 1
         assert second_response.serial == 42
 
-    def test_send_command_leaves_linuxcnc_serial_unset_without_bindings_support(
-        self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
+    def test_bindings_without_command_serial_refuse_to_connect(
+        self, mock_linuxcnc_module, mock_linuxcnc_stat
     ):
-        """No linuxcnc_serial when the bindings don't expose command.serial."""
-        from linuxcnc_pb import linuxcnc_pb2
+        """The server needs command.serial (LinuxCNC 2.9 or newer)."""
+        from linuxcnc_grpc.command_helper import (
+            LINUXCNC_NOT_SUPPORTED_MESSAGE,
+            LinuxCNCNotSupported,
+        )
 
         command = FakeLinuxCNCCommand(mock_linuxcnc_stat, exposes_serial=False)
-        service = self._make_service(mock_linuxcnc_module, mock_linuxcnc_stat, command)
 
-        response = service.SendCommand(self._mdi_request("G0 X1"), mock_grpc_context)
+        with pytest.raises(LinuxCNCNotSupported) as refused:
+            self._make_service(mock_linuxcnc_module, mock_linuxcnc_stat, command)
 
-        assert response.status == linuxcnc_pb2.RCS_DONE
-        assert not response.HasField("linuxcnc_serial")
+        assert str(refused.value) == LINUXCNC_NOT_SUPPORTED_MESSAGE
+        # Refused before this process read anything from LinuxCNC.
+        mock_linuxcnc_stat.poll.assert_not_called()
 
     def test_send_command_leaves_linuxcnc_serial_unset_when_rejected(
         self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
@@ -2031,37 +2000,6 @@ class TestWaitComplete:
         assert response.linuxcnc_serial == 301
         assert list(service._issued_linuxcnc_serials) == [300, 301]
 
-    def test_fallback_cannot_tell_a_command_linuxcnc_did_not_take(
-        self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
-    ):
-        """Without command.serial there is nothing to compare, so the answer stays RCS_DONE."""
-        from linuxcnc_pb import linuxcnc_pb2
-
-        command = FakeLinuxCNCCommand(mock_linuxcnc_stat, exposes_serial=False)
-        command.calls_whose_write_fails = {"mdi"}
-        service = self._make_service(mock_linuxcnc_module, mock_linuxcnc_stat, command)
-
-        response = service.SendCommand(self._mdi_request("G0 X1"), mock_grpc_context)
-
-        assert response.status == linuxcnc_pb2.RCS_DONE
-        assert not response.HasField("linuxcnc_serial")
-
-    def test_fallback_refuses_to_dispatch_when_the_baseline_cannot_be_sampled(
-        self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
-    ):
-        """Without command.serial, a failed status poll stops the command going out untracked."""
-        from linuxcnc_pb import linuxcnc_pb2
-
-        command = FakeLinuxCNCCommand(mock_linuxcnc_stat, exposes_serial=False)
-        service = self._make_service(mock_linuxcnc_module, mock_linuxcnc_stat, command)
-        mock_linuxcnc_stat.poll.side_effect = mock_linuxcnc_module.error("status unavailable")
-
-        response = service.SendCommand(self._mdi_request("G0 X1"), mock_grpc_context)
-
-        assert response.status == linuxcnc_pb2.RCS_ERROR
-        assert "status unavailable" in response.error_message
-        assert command.sent_commands == []
-
     def test_reconnect_during_wait_drops_the_stale_serial(
         self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
     ):
@@ -2111,10 +2049,11 @@ class TestWaitComplete:
         def sleep_that_reconnects_then_finishes(duration):
             sleep_calls.append(duration)
             if len(sleep_calls) == 1:
-                service._connect()
-                # A restarted LinuxCNC: its counter and its status start again.
-                command._next_linuxcnc_serial = 7
+                # A restarted LinuxCNC: its counter and its status start
+                # again, which the connect sees in its first read.
                 mock_linuxcnc_stat.echo_serial_number = 6
+                service._connect()
+                command._next_linuxcnc_serial = 7
                 service.SendCommand(self._mdi_request("G0 X2"), mock_grpc_context)
                 mock_linuxcnc_stat.state = mock_linuxcnc_module.RCS_EXEC
             elif len(sleep_calls) == 3:
@@ -2243,58 +2182,6 @@ class TestWaitComplete:
         assert service._latest_dispatch_record is record_before_rejection
         assert record_before_rejection.linuxcnc_serial == 500
 
-    def test_fallback_without_command_serial(
-        self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
-    ):
-        """Without command.serial, wait for the echo serial to pass its pre-send value."""
-        from linuxcnc_pb import linuxcnc_pb2
-
-        command = FakeLinuxCNCCommand(
-            mock_linuxcnc_stat, first_serial=1235, exposes_serial=False
-        )
-        mock_linuxcnc_stat.echo_serial_number = 1234
-        service = self._make_service(mock_linuxcnc_module, mock_linuxcnc_stat, command)
-
-        send_response = service.SendCommand(self._mdi_request("G0 X1"), mock_grpc_context)
-        record = service._latest_dispatch_record
-        assert record.linuxcnc_serial is None
-        assert record.echo_serial_before_dispatch == 1234
-
-        # Echo serial back at its pre-send value: not our command yet.
-        mock_linuxcnc_stat.echo_serial_number = 1234
-        mock_linuxcnc_stat.state = mock_linuxcnc_module.RCS_DONE
-        not_yet_response = service.WaitComplete(
-            linuxcnc_pb2.WaitCompleteRequest(serial=send_response.serial, timeout=0.15),
-            mock_grpc_context,
-        )
-        assert not_yet_response.status == linuxcnc_pb2.RCS_EXEC
-
-        # Echo serial advanced but still executing: keep waiting.
-        mock_linuxcnc_stat.echo_serial_number = 1235
-        mock_linuxcnc_stat.state = mock_linuxcnc_module.RCS_EXEC
-        executing_response = service.WaitComplete(
-            linuxcnc_pb2.WaitCompleteRequest(serial=send_response.serial, timeout=0.15),
-            mock_grpc_context,
-        )
-        assert executing_response.status == linuxcnc_pb2.RCS_EXEC
-
-        # Advanced and idle: done.
-        mock_linuxcnc_stat.state = mock_linuxcnc_module.RCS_DONE
-        done_response = service.WaitComplete(
-            linuxcnc_pb2.WaitCompleteRequest(serial=send_response.serial, timeout=0.15),
-            mock_grpc_context,
-        )
-        assert done_response.status == linuxcnc_pb2.RCS_DONE
-
-        # Advanced and errored: reported as before.
-        mock_linuxcnc_stat.state = mock_linuxcnc_module.RCS_ERROR
-        error_response = service.WaitComplete(
-            linuxcnc_pb2.WaitCompleteRequest(serial=send_response.serial, timeout=0.15),
-            mock_grpc_context,
-        )
-        assert error_response.status == linuxcnc_pb2.RCS_ERROR
-        assert error_response.error_message == "Command failed"
-
     def test_reconnect_clears_latest_record(
         self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
     ):
@@ -2331,7 +2218,7 @@ class TestWaitComplete:
         replacement_stat.echo_serial_number = 3
         replacement_stat.state = mock_linuxcnc_module.RCS_DONE
         mock_linuxcnc_module.stat.return_value = replacement_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         connection_failure = mock_linuxcnc_module.error("LinuxCNC went away")
         if failing_step == "poll":
@@ -2516,51 +2403,6 @@ class TestWaitComplete:
         )
         assert completion_state == expected_state
 
-    @pytest.mark.parametrize(
-        "echo_serial_before_dispatch, echo_serial, task_state_name, expected_state_name",
-        [
-            # Echo not past the sample taken before dispatch: keep waiting.
-            (INT32_MIN, INT32_MAX, "RCS_DONE", None),
-            (INT32_MIN + 3, INT32_MAX - 1, "RCS_ERROR", None),
-            (INT32_MAX, INT32_MAX, "RCS_DONE", None),
-            (INT32_MIN, INT32_MIN, "RCS_DONE", None),
-            # Echo past the sample: the task's state decides.
-            (INT32_MAX, INT32_MIN, "RCS_DONE", "RCS_DONE"),
-            (INT32_MAX, INT32_MIN, "RCS_ERROR", "RCS_ERROR"),
-            (INT32_MAX, INT32_MIN, "RCS_EXEC", None),
-            (INT32_MAX - 1, INT32_MIN + 3, "RCS_DONE", "RCS_DONE"),
-            (INT32_MAX - 1, INT32_MAX, "RCS_DONE", "RCS_DONE"),
-        ],
-    )
-    def test_fallback_completion_state_across_the_serial_rollover(
-        self,
-        mock_linuxcnc_module,
-        mock_linuxcnc_stat,
-        mock_grpc_context,
-        echo_serial_before_dispatch,
-        echo_serial,
-        task_state_name,
-        expected_state_name,
-    ):
-        command = FakeLinuxCNCCommand(mock_linuxcnc_stat, exposes_serial=False)
-        service = self._make_service(mock_linuxcnc_module, mock_linuxcnc_stat, command)
-        service.SendCommand(self._mdi_request("G0 X1"), mock_grpc_context)
-        assert service._latest_dispatch_record.linuxcnc_serial is None
-        dispatch_record = service._latest_dispatch_record._replace(
-            echo_serial_before_dispatch=echo_serial_before_dispatch
-        )
-
-        completion_state = service._completion_state(
-            dispatch_record, echo_serial, getattr(mock_linuxcnc_module, task_state_name)
-        )
-
-        expected_state = (
-            None
-            if expected_state_name is None
-            else getattr(mock_linuxcnc_module, expected_state_name)
-        )
-        assert completion_state == expected_state
-
     def test_wait_reports_done_when_the_echo_serial_wrapped_past_the_command(
         self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
     ):
@@ -2645,7 +2487,7 @@ class TestStreamStatus:
     ):
         """Yields status while context active."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_grpc_context.is_active.side_effect = [True, True, False]
 
@@ -2668,7 +2510,7 @@ class TestStreamStatus:
     ):
         """Uses default 100ms interval when not specified."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         mock_grpc_context.is_active.side_effect = [True, False]
 
@@ -2695,7 +2537,7 @@ class TestOverrideLimitsCommand:
     ):
         """Overrides soft limits."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -2721,7 +2563,7 @@ class TestProgramOptionsCommand:
     ):
         """Enables optional stop."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -2744,7 +2586,7 @@ class TestProgramOptionsCommand:
     ):
         """Enables block delete."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         mock_linuxcnc_module.command.return_value = mock_cmd
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
@@ -2771,7 +2613,7 @@ class TestUploadFile:
     ):
         """Uploads a new file and verifies content on disk."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -2798,7 +2640,7 @@ class TestUploadFile:
     ):
         """Overwrites existing file when fail_if_exists is not set."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -2829,7 +2671,7 @@ class TestUploadFile:
     ):
         """Rejects upload when file exists and fail_if_exists is set."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -2860,7 +2702,7 @@ class TestUploadFile:
     ):
         """Creates subdirectories as needed."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -2886,7 +2728,7 @@ class TestUploadFile:
     ):
         """Rejects path traversal attempts."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -2912,7 +2754,7 @@ class TestUploadFile:
     ):
         """Rejects empty content."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -2938,7 +2780,7 @@ class TestUploadFile:
     ):
         """Rejects empty filename."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -2968,7 +2810,7 @@ class TestListFiles:
     ):
         """Lists files in the root nc_files directory."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -3001,7 +2843,7 @@ class TestListFiles:
     ):
         """Lists files in a subdirectory."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -3029,7 +2871,7 @@ class TestListFiles:
     ):
         """Returns NOT_FOUND for nonexistent directory."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -3052,7 +2894,7 @@ class TestListFiles:
     ):
         """Verifies FileInfo fields are populated correctly."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -3090,7 +2932,7 @@ class TestDeleteFile:
     ):
         """Deletes an existing file."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -3116,7 +2958,7 @@ class TestDeleteFile:
     ):
         """Returns NOT_FOUND for nonexistent file."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -3139,7 +2981,7 @@ class TestDeleteFile:
     ):
         """Rejects path traversal attempts."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -3164,7 +3006,7 @@ class TestDeleteFile:
     ):
         """Rejects attempts to delete directories."""
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
 
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
@@ -3232,7 +3074,7 @@ class TestSpindleCommandArguments:
         # distinguishable from one that lands on spindle 0.
         mock_linuxcnc_stat.spindle = [dict(mock_linuxcnc_stat.spindle[0]) for _ in range(2)]
         mock_linuxcnc_stat.spindles = 2
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
         response = service.SendCommand(
             linuxcnc_pb2.LinuxCNCCommand(
@@ -3370,7 +3212,7 @@ class TestBrakeCommandArguments:
 
         mock_linuxcnc_stat.spindle = [dict(mock_linuxcnc_stat.spindle[0]) for _ in range(2)]
         mock_linuxcnc_stat.spindles = 2
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
         response = service.SendCommand(
             linuxcnc_pb2.LinuxCNCCommand(
@@ -3499,7 +3341,7 @@ class TestNumberValidation:
     ):
         from linuxcnc_pb import linuxcnc_pb2
 
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
         request = _command_builders_forwarding_a_float()[field_name](not_finite_value)
 
@@ -3516,7 +3358,7 @@ class TestNumberValidation:
     ):
         from linuxcnc_pb import linuxcnc_pb2
 
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
         request = _command_builders_forwarding_a_float()[field_name](-0.5)
 
@@ -3532,7 +3374,7 @@ class TestNumberValidation:
         """Zero is a real setting (feed override 0 holds the feed)."""
         from linuxcnc_pb import linuxcnc_pb2
 
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
         builders = _command_builders_forwarding_a_float()
 
@@ -3552,7 +3394,7 @@ class TestNumberValidation:
     ):
         from linuxcnc_pb import linuxcnc_pb2
 
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
 
         continuous_response = service.SendCommand(
@@ -3586,7 +3428,7 @@ class TestNumberValidation:
     ):
         from linuxcnc_pb import linuxcnc_pb2
 
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
 
         response = service.SendCommand(
@@ -3607,7 +3449,7 @@ class TestNumberValidation:
     ):
         from linuxcnc_pb import linuxcnc_pb2
 
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
 
         response = service.SendCommand(
@@ -3628,7 +3470,7 @@ class TestNumberValidation:
     ):
         from linuxcnc_pb import linuxcnc_pb2
 
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
 
         response = service.SendCommand(
@@ -3653,7 +3495,7 @@ class TestNumberValidation:
     ):
         from linuxcnc_pb import linuxcnc_pb2
 
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
 
         response = service.SendCommand(
@@ -3675,7 +3517,7 @@ class TestNumberValidation:
         """Both limits are checked before the first of the two messages."""
         from linuxcnc_pb import linuxcnc_pb2
 
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
 
         response = service.SendCommand(
@@ -3713,7 +3555,7 @@ class TestIndexChecksBeforeDispatch:
         """Send one command; return the response and the command object's calls."""
         from linuxcnc_pb import linuxcnc_pb2
 
-        mock_cmd = MagicMock()
+        mock_cmd = serial_counting_command()
         service = make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, mock_cmd)
         response = service.SendCommand(
             linuxcnc_pb2.LinuxCNCCommand(**command_fields), mock_grpc_context
@@ -3751,13 +3593,41 @@ class TestIndexChecksBeforeDispatch:
         response, command_calls = self.send(
             mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context,
             spindle=linuxcnc_pb2.SpindleControlCommand(
-                command=linuxcnc_pb2.SPINDLE_CMD_OFF, spindle=3
+                command=linuxcnc_pb2.SPINDLE_CMD_FORWARD, spindle=3, speed=100.0
             ),
         )
 
         assert response.status == linuxcnc_pb2.RCS_ERROR
         assert response.error_message == "spindle index 3 out of range (0..0)"
         assert command_calls == []
+
+    def test_spindle_off_is_checked_against_the_fixed_bound_only(
+        self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
+    ):
+        """A stop reads no status: spindle 3 of 8 goes out, 8 does not."""
+        from linuxcnc_pb import linuxcnc_pb2
+
+        mock_linuxcnc_stat.spindle = [mock_linuxcnc_stat.spindle[0]] * 8
+        mock_linuxcnc_stat.spindles = 1
+
+        sent, sent_calls = self.send(
+            mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context,
+            spindle=linuxcnc_pb2.SpindleControlCommand(
+                command=linuxcnc_pb2.SPINDLE_CMD_OFF, spindle=3
+            ),
+        )
+        refused, refused_calls = self.send(
+            mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context,
+            spindle=linuxcnc_pb2.SpindleControlCommand(
+                command=linuxcnc_pb2.SPINDLE_CMD_OFF, spindle=8
+            ),
+        )
+
+        assert sent.status == linuxcnc_pb2.RCS_DONE, sent.error_message
+        assert len(sent_calls) == 1
+        assert refused.status == linuxcnc_pb2.RCS_ERROR
+        assert refused.error_message == "spindle index 8 out of range (0..7)"
+        assert refused_calls == []
 
     def test_override_config_with_a_good_spindle_sends_all_four_messages(
         self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
@@ -3825,13 +3695,37 @@ class TestIndexChecksBeforeDispatch:
         response, command_calls = self.send(
             mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context,
             jog=linuxcnc_pb2.JogCommand(
-                type=linuxcnc_pb2.JOG_STOP, is_joint=True, index=joint_index
+                type=linuxcnc_pb2.JOG_CONTINUOUS, is_joint=True, index=joint_index,
+                velocity=1.0,
             ),
         )
 
         assert response.status == linuxcnc_pb2.RCS_ERROR
         assert response.error_message == f"joint index {joint_index} out of range (0..2)"
         assert command_calls == []
+
+    @pytest.mark.parametrize("joint_index, sent", [(-1, False), (3, True), (15, True), (16, False)])
+    def test_joint_jog_stop_is_bounded_by_the_fixed_joint_array(
+        self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context, joint_index, sent
+    ):
+        """A stop reads no status, so it is checked against the 16 joints of the binding."""
+        from linuxcnc_pb import linuxcnc_pb2
+
+        give_stat_a_full_joint_array(mock_linuxcnc_stat, configured_joint_count=3)
+        response, command_calls = self.send(
+            mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context,
+            jog=linuxcnc_pb2.JogCommand(
+                type=linuxcnc_pb2.JOG_STOP, is_joint=True, index=joint_index
+            ),
+        )
+
+        if sent:
+            assert response.status == linuxcnc_pb2.RCS_DONE, response.error_message
+            assert len(command_calls) == 1
+        else:
+            assert response.status == linuxcnc_pb2.RCS_ERROR
+            assert response.error_message == f"joint index {joint_index} out of range (0..15)"
+            assert command_calls == []
 
     @pytest.mark.parametrize("command_name", ["home", "unhome"])
     def test_home_and_unhome_are_bounded_by_the_configured_joint_count(
@@ -4042,7 +3936,7 @@ class TestStreamStatusWaiting:
 
     @staticmethod
     def _make_service(mock_linuxcnc_module, mock_linuxcnc_stat):
-        return make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, MagicMock())
+        return make_service_with_command(mock_linuxcnc_module, mock_linuxcnc_stat, serial_counting_command())
 
     @pytest.mark.parametrize(
         "requested_interval_ms, expected_wait_seconds",
@@ -4226,7 +4120,7 @@ class TestUnexpectedPollErrors:
     @pytest.fixture
     def service(self, mock_linuxcnc_module, mock_linuxcnc_stat, tmp_path):
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = MagicMock()
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
             sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
