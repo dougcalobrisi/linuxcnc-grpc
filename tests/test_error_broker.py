@@ -7,7 +7,7 @@ import logging
 import sys
 import threading
 import time
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import grpc
 import pytest
@@ -1185,7 +1185,11 @@ class TestAutoModeOnConnect:
         assert service._connect()
 
         assert service._error_broker.effective_mode == explicit_mode
-        mock_linuxcnc_module.ini.assert_not_called()
+        # The connect reads the INI file for GetMachineConfig, but never asks
+        # for the display in an explicit mode.
+        asked_for = mock_linuxcnc_module.ini.return_value.find.call_args_list
+        assert asked_for
+        assert call("DISPLAY", "DISPLAY") not in asked_for
         channel.post(OPERATOR_ERROR_KIND, "message")
         if explicit_mode == ERROR_CHANNEL_ALWAYS:
             wait_until(lambda: channel.queued_count == 0)

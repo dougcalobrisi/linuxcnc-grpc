@@ -27,8 +27,8 @@ import linuxcnc
 # on demand, so this import cannot form a cycle.
 import linuxcnc_grpc
 from linuxcnc_pb import linuxcnc_pb2, linuxcnc_pb2_grpc
-from .linuxcnc_mapper import LinuxCNCMapper
-from .machine_config import build_machine_config
+from .linuxcnc_mapper import LinuxCNCMapper, real_entry_count
+from .machine_config import build_machine_config, ini_keys_for
 from .error_broker import (
     ERROR_CHANNEL_ALWAYS,
     ERROR_CHANNEL_AUTO,
@@ -220,6 +220,20 @@ STATUS_UNREADABLE_MESSAGE = (
     "keeps trying; try again later"
 )
 REASON_STATUS_UNREADABLE = "status-unreadable"
+# GetMachineConfig's FAILED_PRECONDITION while the server has not read
+# LinuxCNC's INI file because the machine has been in cycle since the server
+# connected (see machine_is_in_cycle and _refresh_ini_settings_if_due).
+INI_NOT_READ_IN_CYCLE_MESSAGE = (
+    "The server has not read LinuxCNC's INI file yet: it does not start that "
+    "read while the machine is in cycle (a program, an MDI command, a jog or "
+    "homing under way), and the machine has been in cycle every time it "
+    "looked since it connected. Call again once the machine is idle"
+)
+REASON_INI_NOT_READ_IN_CYCLE = "ini-not-read-in-cycle"
+
+# Below this trajectory velocity the machine counts as standing still. The
+# same value the motion examples use for their busy rule.
+STOPPED_VELOCITY = 1e-6
 
 # Input validation limits
 MAX_MDI_COMMAND_LENGTH = 10000  # characters
@@ -345,6 +359,79 @@ COMMANDS_READING_THE_STATUS_FIRST = frozenset((
     "jog", "home", "unhome", "spindle", "spindle_override", "brake",
     "set_limit", "override_config",
 ))
+
+
+def machine_is_in_cycle(stat) -> bool:
+    """
+    Whether the machine is in cycle by this polled status. In cycle means:
+    on (task state STATE_ON) and busy, which is the interpreter not idle (a
+    program running or paused, an MDI command), or motion not in position,
+    or the trajectory velocity not below STOPPED_VELOCITY (a jog keeps inpos
+    true), or one of the real joints homing (during homing's switch-settle
+    delay the rest can read idle). E-stop, E-stop reset and off are not in
+    cycle, whatever the rest says (after an E-stop the velocity keeps its
+    last value). A task state that is none of the four, or not an int, and
+    a busy value that cannot be read count as in cycle.
+
+    The server does not start an INI read while the newest status it has
+    shows the machine in cycle (see _admitted_ini_read). That is best
+    effort: a cycle that starts between that status and the read is not
+    excluded.
+    """
+    task_state = getattr(stat, "task_state", None)
+    if isinstance(task_state, bool) or not isinstance(task_state, int):
+        return True
+    if task_state in (linuxcnc.STATE_ESTOP, linuxcnc.STATE_ESTOP_RESET, linuxcnc.STATE_OFF):
+        return False
+    if task_state != linuxcnc.STATE_ON:
+        return True
+    try:
+        if (
+            stat.interp_state != linuxcnc.INTERP_IDLE
+            or not stat.inpos
+            or not abs(float(stat.current_vel)) < STOPPED_VELOCITY
+        ):
+            return True
+        joint_entries = stat.joint
+        joint_count = real_entry_count(getattr(stat, "joints", None), len(joint_entries))
+        return any(joint_entries[joint_number].get("homing") for joint_number in range(joint_count))
+    except Exception:
+        return True
+
+
+def _ini_filename_of(stat) -> str:
+    """The INI file name the status gives, or "" if it gives none."""
+    # LinuxCNC 2.8's status has no ini_filename.
+    ini_filename = getattr(stat, "ini_filename", "")
+    return ini_filename if isinstance(ini_filename, str) else ""
+
+
+class IniSettings(NamedTuple):
+    """
+    What the server read from LinuxCNC's INI file for one connection, in one
+    pass (_read_ini_values). LinuxCNC reads its INI file once at start, so
+    the values hold for as long as that LinuxCNC runs.
+    """
+
+    ini_filename: str
+    # (section, key) -> what linuxcnc.ini(...).find returned (None: absent).
+    values: dict
+    # Why the file could not be read; None when it was read.
+    reason_unreadable: str | None
+    # Every (section, key) this pass asked for.
+    keys_read: frozenset = frozenset()
+
+    @property
+    def readable(self) -> bool:
+        return self.reason_unreadable is None
+
+    def covers(self, keys) -> bool:
+        """Whether this pass asked for every one of keys."""
+        return self.keys_read.issuperset(keys)
+
+    def lookup(self, section: str, key: str):
+        """The value read for (section, key), or None (absent, or not read)."""
+        return self.values.get((section, key))
 
 
 class _LinuxCNCFoundGone(Exception):
@@ -858,6 +945,17 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         # Incremented by every _connect(), so a WaitComplete in progress can
         # tell that the command channel it resolved its target on is gone.
         self._connection_generation = 0
+        # What was read from LinuxCNC's INI file for the current connection,
+        # or None while it has not been read: a connect made while the
+        # machine was in cycle leaves it None until a status read shows the
+        # machine not in cycle (_refresh_ini_settings_if_due). Assigned
+        # under the state lock; _read_ini_values is the only reader of the
+        # file.
+        self._ini_settings: IniSettings | None = None
+        # One INI read at a time outside a connect (the deferred read).
+        # Taken before the state lock, never while holding it.
+        self._ini_read_serializer = threading.Lock()
+        self._incomplete_ini_settings_logged = False
         # Set once (by _declare_linuxcnc_gone, never cleared) when the LinuxCNC
         # this process is attached to turns out to be gone: a description of
         # how that was found. From then on the RPCs that need LinuxCNC answer
@@ -1072,16 +1170,23 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 # poll shows that.
                 new_stat.poll()
                 new_stat.poll()
-                # Read outside the turn and the state lock (an INI file read);
-                # only applied when publishing.
+                # The INI file is read here, outside the turn and the state
+                # lock, through the one admission path, unless the new status
+                # shows the machine in cycle (machine_is_in_cycle): LinuxCNC's
+                # INI reader holds the interpreter lock, so a slow file holds
+                # up every stop while it reads. Then the read waits for a
+                # status that shows the machine not in cycle
+                # (_refresh_ini_settings_if_due). Both results are only
+                # applied when publishing.
+                ini_settings = self._read_ini_for_a_connect(new_stat, expected_snapshot)
                 auto_error_mode = (
-                    self._auto_error_mode_for(new_stat)
+                    self._auto_error_mode_for(ini_settings)
                     if self._error_broker.mode == ERROR_CHANNEL_AUTO else None
                 )
                 previous_command_channel = self._command_channel
                 connection_published = self._publish_connection(
                     new_stat, new_command_channel, new_error_channel, expected_snapshot,
-                    read_before_the_new_channel, auto_error_mode,
+                    read_before_the_new_channel, auto_error_mode, ini_settings,
                 )
             finally:
                 if not connection_published and new_helper_channel is not None:
@@ -1123,6 +1228,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         expected_snapshot: tuple[bool, int] | None,
         read_before_the_new_channel: int | None,
         auto_error_mode,
+        ini_settings: "IniSettings | None",
     ) -> bool:
         """
         Make the new channels the servicer's, with the state lock and the
@@ -1156,7 +1262,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     try:
                         self._swap_in_connection(
                             new_stat, new_command_channel, new_error_channel,
-                            read_before_the_new_channel, auto_error_mode,
+                            read_before_the_new_channel, auto_error_mode, ini_settings,
                         )
                     finally:
                         self._command_lock.release()
@@ -1174,11 +1280,13 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         new_error_channel,
         previous_read: int | None,
         auto_error_mode,
+        ini_settings: "IniSettings | None",
     ) -> None:
         """
         The publishing step of _connect: assignments, the hold's decision,
-        the auto error mode decided outside the lock, and the health
-        listener (_set_connected). Caller holds the turn and the state lock.
+        the INI settings and the auto error mode read and decided outside
+        the lock, and the health listener (_set_connected). Caller holds the
+        turn and the state lock.
         """
         self._stat = new_stat
         self._command_channel = new_command_channel
@@ -1216,9 +1324,12 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         # made after this point follows the previous connection's decision.
         if auto_error_mode is not None:
             self._error_broker.decide_auto_mode(auto_error_mode)
+        # None (not read: the machine was in cycle) also drops what an
+        # earlier connection read.
+        self._ini_settings = ini_settings
         self._set_connected(True)
 
-    def _auto_error_mode_for(self, connected_stat) -> str:
+    def _auto_error_mode_for(self, ini_settings: "IniSettings | None") -> str:
         """
         Decide what "auto" mode reads like on this connection, and log it.
 
@@ -1229,10 +1340,26 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         queue is full, and takes no command meanwhile. An INI file that names
         no display or cannot be read counts as anything else, because then
         nothing says a reader exists. Never raises: a connect must not fail
-        over this. Takes no lock: a connect makes this INI read before it
-        holds anything, and applies the result when it publishes.
+        over this. Takes no lock and reads no file: the INI values were read
+        before (_read_ini_values).
+
+        With ini_settings None (not read, because the machine was in cycle)
+        the mode is always for now, and decided again once the file has
+        been read (_refresh_ini_settings_if_due): a machine without a reader
+        of the error queue stalls from its 26th message, and stops sent then
+        land seconds late, which is worse than a display missing a popup.
         """
-        display_value, reason_unknown = self._read_display_setting(connected_stat)
+        if ini_settings is None:
+            logger.warning(
+                f"Error channel auto: reading LinuxCNC's error messages as "
+                f"{ERROR_CHANNEL_ALWAYS} for now. The machine is in cycle, so the server has "
+                f"not read [DISPLAY]DISPLAY from LinuxCNC's INI file; it decides once the "
+                f"machine is no longer in cycle. A display that reads LinuxCNC's error "
+                f"messages itself can miss some of them until then (pass --error-channel "
+                f"on-demand to avoid this)"
+            )
+            return ERROR_CHANNEL_ALWAYS
+        display_value, reason_unknown = self._read_display_setting(ini_settings)
         effective_mode = auto_mode_for_display(display_value)
         self._log_auto_error_mode(display_value, reason_unknown, effective_mode)
         return effective_mode
@@ -1258,27 +1385,227 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             )
 
     @staticmethod
-    def _read_display_setting(connected_stat) -> "tuple[str | None, str | None]":
+    def _read_display_setting(ini_settings: IniSettings) -> "tuple[str | None, str | None]":
         """
-        [DISPLAY]DISPLAY from the INI file the status names, as
-        ``(value, None)``, or ``(None, why it could not be read)``. A missing
-        entry is ``("", None)``: the file says nothing about a display.
+        [DISPLAY]DISPLAY from the INI values read, as ``(value, None)``, or
+        ``(None, why it is not known)``. A missing entry is ``("", None)``:
+        the file says nothing about a display.
         """
-        # LinuxCNC 2.8's status has no ini_filename.
-        ini_filename = getattr(connected_stat, "ini_filename", "")
-        if not isinstance(ini_filename, str) or not ini_filename:
-            return None, "LinuxCNC's status names no INI file"
-        try:
-            display_value = linuxcnc.ini(ini_filename).find("DISPLAY", "DISPLAY")
-        except Exception as e:
-            # linuxcnc.error when the file cannot be opened, for example by a
-            # server that runs as a user who cannot read the config directory.
-            return None, f"cannot read INI file {ini_filename!r}: {e}"
+        if not ini_settings.readable:
+            return None, ini_settings.reason_unreadable
+        display_value = ini_settings.lookup("DISPLAY", "DISPLAY")
         if display_value is None:
             return "", None
         if not isinstance(display_value, str):
-            return None, f"INI file {ini_filename!r} gave {type(display_value).__name__}"
+            return None, (
+                f"INI file {ini_settings.ini_filename!r} gave {type(display_value).__name__}"
+            )
         return display_value, None
+
+    def _ini_values_to_read(self, polled_stat) -> "tuple[str, frozenset]":
+        """
+        The INI file the status names and the (section, key) pairs to read
+        from it: those GetMachineConfig reports (ini_keys_for) and, in auto
+        error-channel mode, [DISPLAY]DISPLAY. Reads no file.
+        """
+        keys_to_read = set(ini_keys_for(polled_stat))
+        if self._error_broker.mode == ERROR_CHANNEL_AUTO:
+            keys_to_read.add(("DISPLAY", "DISPLAY"))
+        return _ini_filename_of(polled_stat), frozenset(keys_to_read)
+
+    @staticmethod
+    def _read_ini_values(ini_filename: str, keys_to_read: frozenset) -> IniSettings:
+        """
+        Read everything the server uses from the INI file in one pass
+        (_ini_values_to_read). The only place the server calls linuxcnc.ini;
+        called only through _admitted_ini_read.
+
+        LinuxCNC's binding does this file I/O holding the interpreter lock
+        (and rescans the file for every key), so while it runs no thread of
+        the server runs, stops included, for as long as the file system
+        takes. Never raises: a file that cannot be read gives an IniSettings
+        that says why.
+        """
+        if not ini_filename:
+            return IniSettings(
+                ini_filename, {}, "LinuxCNC's status names no INI file", keys_to_read
+            )
+        logger.info(f"Reading LinuxCNC's INI file {ini_filename} ({len(keys_to_read)} values)")
+        try:
+            ini_file = linuxcnc.ini(ini_filename)
+            values = {
+                (section, key): ini_file.find(section, key)
+                for section, key in sorted(keys_to_read)
+            }
+        except Exception as e:
+            # linuxcnc.error when the file cannot be opened, for example by a
+            # server that runs as a user who cannot read the config directory.
+            logger.warning(f"Could not read INI file {ini_filename!r}: {e}")
+            return IniSettings(
+                ini_filename, {}, f"cannot read INI file {ini_filename!r}: {e}", keys_to_read
+            )
+        return IniSettings(ini_filename, values, None, keys_to_read)
+
+    def _admitted_ini_read(
+        self,
+        read_plan: "Callable[[], tuple[str, frozenset] | None]",
+        wait_for_a_read_in_progress: bool,
+        apply_result: "Callable[[IniSettings], None] | None" = None,
+    ) -> "IniSettings | None":
+        """
+        The one admission path for an INI read: a connect or reconnect
+        (_read_ini_for_a_connect), the instance watch and GetMachineConfig
+        (both through _refresh_ini_settings_if_due) all read through here.
+
+        At most one read at a time per servicer (_ini_read_serializer):
+        another caller returns None at once, or with
+        wait_for_a_read_in_progress waits for the read in progress first.
+        Once admitted, read_plan() is called under the state lock and says
+        what to read, (ini_filename, keys), or None if no read is wanted any
+        more (the machine in cycle, closed, gone, a connect whose snapshot
+        is out of date, nothing missing): a caller that waited checks again
+        here, after the read before it. The read is made with no lock held.
+        apply_result, if given, is called with the result while the read is
+        still the only one, and must validate it itself under the state
+        lock. Returns what was read, or None.
+        """
+        if not self._ini_read_serializer.acquire(blocking=wait_for_a_read_in_progress):
+            return None
+        try:
+            with self._lock:
+                plan = read_plan()
+            if plan is None:
+                return None
+            ini_settings = self._read_ini_values(*plan)
+            if apply_result is not None:
+                apply_result(ini_settings)
+            return ini_settings
+        finally:
+            self._ini_read_serializer.release()
+
+    def _read_ini_for_a_connect(self, new_stat, expected_snapshot) -> "IniSettings | None":
+        """
+        The INI read of a connect, made before it publishes, or None when
+        the new status shows the machine in cycle (or the connect is no
+        longer wanted). Waits for a deferred read in progress, then checks
+        again under the state lock. Never raises: a connect must not fail
+        over the INI file.
+        """
+        machine_was_in_cycle = False
+
+        def read_plan():
+            nonlocal machine_was_in_cycle
+            if self._stop_requested.is_set() or self._linuxcnc_gone_reason is not None:
+                return None
+            if expected_snapshot is not None and expected_snapshot != (
+                self._connected, self._connection_generation
+            ):
+                return None
+            if machine_is_in_cycle(new_stat):
+                machine_was_in_cycle = True
+                return None
+            return self._ini_values_to_read(new_stat)
+
+        try:
+            ini_settings = self._admitted_ini_read(read_plan, wait_for_a_read_in_progress=True)
+        except Exception as e:
+            # A status the key list cannot be made from, say.
+            logger.warning(f"The INI file was not read at the connect: {type(e).__name__}: {e}")
+            return None
+        if machine_was_in_cycle:
+            self._log_ini_read_deferred()
+        return ini_settings
+
+    @staticmethod
+    def _log_ini_read_deferred() -> None:
+        logger.info(
+            "The machine is in cycle, so LinuxCNC's INI file is not read now; the server "
+            "reads it after a status read shows the machine no longer in cycle. "
+            "GetMachineConfig answers FAILED_PRECONDITION until then"
+        )
+
+    def _current_ini_settings(self) -> "IniSettings | None":
+        """
+        The INI settings read for this connection, if they belong to the INI
+        file the current status names; else None. Caller holds self._lock.
+        """
+        ini_settings = self._ini_settings
+        if ini_settings is None or ini_settings.ini_filename != _ini_filename_of(self._stat):
+            return None
+        return ini_settings
+
+    def _refresh_ini_settings_if_due(self, wait_for_a_read_in_progress: bool = False) -> None:
+        """
+        Read the INI file now (through _admitted_ini_read) if this connection
+        has nothing read for the INI file its status names, and the newest
+        status read shows the machine not in cycle. Called with no lock
+        held, right after a status read: by the instance watch (every
+        LINUXCNC_INSTANCE_CHECK_INTERVAL, which is when it looks, not a
+        deadline) and by GetMachineConfig. In auto error-channel mode the
+        mode is then decided from [DISPLAY]DISPLAY, as a connect does.
+
+        The result is applied under the state lock and the gone lock only if
+        the connection generation and the INI file name the status gives are
+        still those it was read for, close() has not been called and LinuxCNC
+        has not been found gone; otherwise it is dropped, auto decision
+        included (so a same-generation file name change never installs the
+        old file's decision). Never raises.
+        """
+        read_for = {}
+
+        def read_plan():
+            if (
+                self._stop_requested.is_set()
+                or self._linuxcnc_gone_reason is not None
+                or not self._connected
+                or self._status_replacement.pending
+                or self._current_ini_settings() is not None
+                or machine_is_in_cycle(self._stat)
+            ):
+                return None
+            read_for["generation"] = self._connection_generation
+            read_for["previously_read"] = self._ini_settings
+            return self._ini_values_to_read(self._stat)
+
+        def apply_result(ini_settings: IniSettings) -> None:
+            auto_error_mode = None
+            display_value = reason_unknown = None
+            if self._error_broker.mode == ERROR_CHANNEL_AUTO:
+                display_value, reason_unknown = self._read_display_setting(ini_settings)
+                auto_error_mode = auto_mode_for_display(display_value)
+            # The gone lock too: a holder of the turn sets the gone reason
+            # under it alone, and nothing may be applied once it is set.
+            with self._lock, self._gone_lock:
+                if (
+                    self._stop_requested.is_set()
+                    or self._linuxcnc_gone_reason is not None
+                    or self._connection_generation != read_for["generation"]
+                    or _ini_filename_of(self._stat) != ini_settings.ini_filename
+                ):
+                    logger.info(
+                        f"Dropped the INI values read from {ini_settings.ini_filename!r}: the "
+                        "connection, the INI file the status names, or the server's state "
+                        "changed during the read"
+                    )
+                    return
+                self._ini_settings = ini_settings
+                if auto_error_mode is not None:
+                    # Under the state lock, as at a connect: the reader
+                    # checks the mode again under it before every poll.
+                    self._error_broker.decide_auto_mode(auto_error_mode)
+            previously_read = read_for["previously_read"]
+            if previously_read is not None:
+                logger.info(
+                    f"LinuxCNC's status now names the INI file {ini_settings.ini_filename!r} "
+                    f"instead of {previously_read.ini_filename!r}; read it"
+                )
+            if auto_error_mode is not None:
+                self._log_auto_error_mode(display_value, reason_unknown, auto_error_mode)
+
+        try:
+            self._admitted_ini_read(read_plan, wait_for_a_read_in_progress, apply_result)
+        except Exception as e:
+            logger.error(f"Reading LinuxCNC's INI file failed: {type(e).__name__}: {e}")
 
     def _set_connected(self, connected: bool) -> None:
         """
@@ -1997,6 +2324,11 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             except Exception as poll_error:
                 # Counted by _poll_status; an RPC that polls reports it.
                 logger.debug(f"Status poll of the instance watch failed: {poll_error}")
+                continue
+            # After the lock hold: an INI file read deferred by a connect
+            # made while the machine was in cycle happens here, the first
+            # time this poll finds the machine not in cycle.
+            self._refresh_ini_settings_if_due()
 
     def _linuxcnc_is_reachable(self=None) -> bool:
         """
@@ -4817,41 +5149,52 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         limits, velocities and units.
 
         Limits, units, the axis mask and counts come from live status. The
-        rest is read from the INI file LinuxCNC was started with, on every
-        call. If that file can't be read, the status-based fields are still
-        returned and ini_readable is False.
+        rest comes from the INI file LinuxCNC was started with, read once
+        per connection, not while the newest status shows the machine in
+        cycle (see _admitted_ini_read); once that is done this call opens no
+        file, and before it, this call can be what makes the read. If the
+        file can't be read, or the read did not cover a key this status
+        needs, the status-based fields are still returned and ini_readable
+        is False. While nothing has been read because the machine has been
+        in cycle since the connect, the call is refused with
+        FAILED_PRECONDITION (REASON_INI_NOT_READ_IN_CYCLE).
         """
         logger.debug("GetMachineConfig called")
         if self._abort_if_disconnected(context):
             return
         linuxcnc_found_gone = False
         status_unreadable = False
+        ini_not_read_in_cycle = False
         try:
-            with self._lock:
-                # In the lock hold of the poll (see GetStatus).
-                if self._linuxcnc_gone_reason is not None:
-                    linuxcnc_found_gone = True
-                    raise _LinuxCNCFoundGone()
-                self._poll_status()
-                # LinuxCNC 2.8's status has no ini_filename.
-                ini_filename = getattr(self._stat, "ini_filename", "")
-                try:
-                    ini_file = linuxcnc.ini(ini_filename)
-                    ini_lookup = ini_file.find
-                except Exception as e:
-                    # linuxcnc.error when the file can't be opened. The server
-                    # may run as a user that cannot read the config directory.
-                    logger.warning(f"Could not read INI file {ini_filename!r}: {e}")
-                    ini_lookup = None
-                allowed_dir = self._resolved_nc_files_dir()
-                return build_machine_config(
-                    self._stat,
-                    ini_lookup,
-                    nc_files_directory=str(allowed_dir),
-                    kinematics_type=LinuxCNCMapper(
-                        self._stat, version=self._version
-                    )._map_kinematics_type(self._stat.kinematics_type),
-                )
+            # Normally one pass: the INI values were read at the connect. If
+            # they were not (the machine was in cycle then), the first pass
+            # polls, and the read is made between the passes if that poll
+            # shows the machine not in cycle; the second pass answers from it
+            # or refuses.
+            for answer_pass in range(2):
+                with self._lock:
+                    # In the lock hold of the poll (see GetStatus).
+                    if self._linuxcnc_gone_reason is not None:
+                        linuxcnc_found_gone = True
+                        raise _LinuxCNCFoundGone()
+                    self._poll_status()
+                    ini_settings = self._current_ini_settings()
+                    if ini_settings is not None:
+                        allowed_dir = self._resolved_nc_files_dir()
+                        return build_machine_config(
+                            self._stat,
+                            self._ini_lookup_for_this_status(ini_settings),
+                            nc_files_directory=str(allowed_dir),
+                            kinematics_type=LinuxCNCMapper(
+                                self._stat, version=self._version
+                            )._map_kinematics_type(self._stat.kinematics_type),
+                        )
+                if answer_pass == 0:
+                    # No lock held: the INI read stops the whole process
+                    # while it runs, and is made only if this poll shows the
+                    # machine not in cycle.
+                    self._refresh_ini_settings_if_due(wait_for_a_read_in_progress=True)
+            ini_not_read_in_cycle = True  # aborted below, outside the try
         except _LinuxCNCFoundGone:
             pass  # aborted below, outside the try
         except StatusUnreadable:
@@ -4873,6 +5216,36 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             self._abort_linuxcnc_gone(context)
         elif status_unreadable:
             self._abort_status_unreadable(context)
+        elif ini_not_read_in_cycle:
+            self._abort_ini_not_read_in_cycle(context)
+
+    def _ini_lookup_for_this_status(self, ini_settings: IniSettings):
+        """
+        The lookup build_machine_config gets, or None (ini_readable false):
+        when the file could not be read, and when the pass did not ask for
+        every key this status needs (the joints or axes changed under the
+        same INI file name), rather than report those values as 0 with
+        ini_readable true. Logged once per servicer. Caller holds
+        self._lock.
+        """
+        if not ini_settings.readable:
+            return None
+        if not ini_settings.covers(ini_keys_for(self._stat)):
+            if not self._incomplete_ini_settings_logged:
+                self._incomplete_ini_settings_logged = True
+                logger.warning(
+                    "LinuxCNC's status now has joints or axes the INI values read for this "
+                    "connection do not cover; GetMachineConfig reports ini_readable false "
+                    "until the server connects again"
+                )
+            return None
+        return ini_settings.lookup
+
+    @staticmethod
+    def _abort_ini_not_read_in_cycle(context: grpc.ServicerContext) -> None:
+        """Abort with FAILED_PRECONDITION: the INI file is not read in cycle."""
+        context.set_trailing_metadata(((REASON_METADATA_KEY, REASON_INI_NOT_READ_IN_CYCLE),))
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, INI_NOT_READ_IN_CYCLE_MESSAGE)
 
     # =========================================================================
     # GetServerInfo RPC

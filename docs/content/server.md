@@ -70,7 +70,7 @@ python -m linuxcnc_grpc.server --host 0.0.0.0 --port 50051
 | `--host` | `0.0.0.0` | Address to bind to. Use `127.0.0.1` for local-only access |
 | `--port` | `50051` | Port number to listen on |
 | `--nc-files` | `/home/linuxcnc/linuxcnc/nc_files` | Directory for G-code file operations |
-| `--error-channel` | `auto` | When to read LinuxCNC's error channel: `auto`, `on-demand`, `always` or `off`. `auto` reads as `on-demand` when the INI file's `[DISPLAY]DISPLAY` is a GUI that reads LinuxCNC's errors itself, and as `always` otherwise. See [Error messages and the GUI](#error-messages-and-the-gui) |
+| `--error-channel` | `auto` | When to read LinuxCNC's error channel: `auto`, `on-demand`, `always` or `off`. `auto` reads as `on-demand` when the INI file's `[DISPLAY]DISPLAY` is a GUI that reads LinuxCNC's errors itself, and as `always` otherwise (also until the INI file has been read, when the server connected while the machine was in cycle). See [Error messages and the GUI](#error-messages-and-the-gui) |
 | `--require-linuxcnc` | off | Exit with an error if LinuxCNC is not running at startup, as versions up to 1.0 did. See [Starting before LinuxCNC](#starting-before-linuxcnc) |
 | `--status-read-timeout SECONDS\|off` | 0.1 | How long a read of LinuxCNC's status or error buffer waits for the buffer's lock. `off` uses LinuxCNC's own NML file unchanged, as 1.0 did. See [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status) |
 | `--in-process-commands` | off | Send commands to LinuxCNC from the server's own process, as versions up to 1.0 did, instead of from its command helper process. See [A LinuxCNC task that does not respond](#a-linuxcnc-task-that-does-not-respond) |
@@ -932,6 +932,16 @@ On a healthy simulator: the medians of 100 commands, the previous release and th
   server process waits for up to the status read timeout (0.1 s by default;
   `--status-read-timeout` up to 60 s). A stop that arrives then is handed over
   when the read ends.
+- **A stop is not faster than the INI file read either.** LinuxCNC's INI
+  reader keeps the whole server process waiting while it reads, so on a
+  config directory that hangs (a network mount, a failing SD card) every
+  call, stops included, waits for as long as the read does. The server
+  therefore reads the INI file once per connection and does not start a
+  read while the last status it has shows the machine in cycle (see
+  [What the server reads from the INI file](#what-the-server-reads-from-the-ini-file)).
+  That is best effort: a cycle that starts in the moment between that status
+  and the read is not excluded, and any read that runs stops the process for
+  its length. Keep the INI file on local storage.
 - **A stop waiting for its turn is lost if the server process is killed
   outright** (`SIGKILL`, a crash, power). On a normal shutdown (`SIGTERM`,
   `server.stop()`) a stop already waiting for its turn is still written by
@@ -1407,8 +1417,8 @@ The `--error-channel` option chooses when the server reads:
 How `auto` decides:
 
 - When the server connects to LinuxCNC, and again on every reconnect, it
-  reads `[DISPLAY]DISPLAY` from the INI file LinuxCNC's status names. It
-  takes the first word of the value (the program LinuxCNC's launcher starts;
+  reads `[DISPLAY]DISPLAY` from the INI file LinuxCNC's status names, unless
+  the machine is in cycle then (see below). It takes the first word of the value (the program LinuxCNC's launcher starts;
   the rest are its arguments), without its directory, in lower case.
 - The displays known to read LinuxCNC's error messages mean `on-demand`:
 
@@ -1445,6 +1455,25 @@ How `auto` decides:
 - `GetServerInfo` reports the mode in use in `error_channel_mode`
   (`on-demand`, `always` or `off`; `auto` until the server has connected).
 
+If the server connects while the machine is in cycle (it was started or
+restarted in the middle of a program), it does not read the INI file then,
+and `auto` reads as `always` until it has:
+
+- The log says so in one line at WARNING level: `Error channel auto: reading
+  LinuxCNC's error messages as always for now. The machine is in cycle, so
+  the server has not read [DISPLAY]DISPLAY from LinuxCNC's INI file; it
+  decides once the machine is no longer in cycle. ...`.
+- `GetServerInfo` reports `always` meanwhile: that is how the server reads.
+- Once a status read shows the machine out of cycle, the server reads the
+  INI file and decides as usual, with the usual INFO line. It looks every 2
+  seconds (not a deadline); a paused program counts as in cycle, so this can
+  last as long as the pause.
+- Until then a GUI that reads the error messages itself can miss some of
+  its popups. `always` is chosen because the other way round is worse: on a
+  machine with nobody reading the queue, the 26th message stalls LinuxCNC's
+  task and stops sent then take effect seconds late. Start the server with
+  `--error-channel on-demand` on a machine with a GUI to avoid this.
+
 Measured on the simulator, with the server in its default mode:
 
 | Machine | Without a `StreamErrors` client | Result |
@@ -1457,6 +1486,52 @@ With an `always` reader on a machine with a GUI, by contrast, the GUI
 received 19 of 100 messages. Also measured: with a `StreamErrors` client
 open, `on-demand` had no stall in 100 errors, and `always` had none under a
 flood of about 300 messages per second (sends waited at most 75 ms).
+
+#### What the server reads from the INI file
+
+The server reads LinuxCNC's INI file (the one LinuxCNC's status names) in one
+pass per connection to LinuxCNC: `[DISPLAY]DISPLAY` for `auto` and the
+values `GetMachineConfig` reports (kinematics, coordinates, velocities,
+accelerations, home sequences and display hints). It keeps them for as long
+as that connection lasts; LinuxCNC reads its INI file once when it starts,
+so they do not change while it runs. Once they are read `GetMachineConfig`
+opens no file.
+
+- The read is made when the server connects, unless the status read then
+  shows the machine **in cycle**. In cycle means: the machine is on (out of
+  E-stop and powered) and busy, which is the interpreter not idle (a program
+  running or paused, an MDI command), or motion not in position, or the
+  trajectory velocity not zero (a jog), or a joint homing. A machine in
+  E-stop or off is not in cycle; a task state the server does not know
+  counts as in cycle.
+- When the machine was in cycle at the connect, the read waits until a status
+  read shows it is not. The server started from the command line (or with
+  `create_server`) looks every 2 seconds, which is not a deadline, and a
+  `GetMachineConfig` call checks too and can be what makes the read. A paused
+  program counts as in cycle, so the wait can last as long as the pause.
+  Until the read,
+  `GetMachineConfig` is refused (see the
+  [API reference](api-reference.md#getmachineconfig)) and `auto` reads as
+  `always` (above).
+- The log line `Reading LinuxCNC's INI file <path> (<n> values)` marks each
+  read.
+- **This is best effort, not a guarantee.** The server decides from the last
+  status it has; a cycle that starts in the moment between that status and
+  the read (a jog from the GUI, a command just sent) is not excluded. A read
+  that runs freezes every RPC, stops included, for as long as the file system
+  takes, because LinuxCNC's reader holds Python's interpreter lock. Keep the
+  INI file on local storage, not on a network mount.
+- If the joints or axes in the status change under the same INI file name,
+  `GetMachineConfig` reports `ini_readable` false (and the server logs it
+  once) rather than report the values it did not read as 0.
+- An INI file the server cannot read is not read again until the next
+  connection: `GetMachineConfig` reports `ini_readable` false meanwhile.
+  After fixing its permissions, restart the server.
+- The explicit `--error-channel` modes do not use `[DISPLAY]DISPLAY`; the
+  server still reads the other values at the connect, for `GetMachineConfig`.
+- Separately, the server reads `NML_FILE` from the INI file with an ordinary
+  file read, when it starts and when it connects, in cycle or not. Such a
+  read holds up only the thread that makes it, not stops.
 
 #### Which to use
 
