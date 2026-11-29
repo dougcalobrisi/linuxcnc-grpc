@@ -64,8 +64,13 @@ of this without re-measuring):
   connected. Otherwise it runs the thread `linuxcnc-connection-waiter`: probe at once, then
   after 1, 2, 4 s, then every `MAX_WAIT_FOR_LINUXCNC_INTERVAL` (5 s); connect when the probe
   passes; then **the thread ends**.
-- **Nothing reconnects once connected, by decision; the instance watch only stops.**
-  `_connected` only ever goes from False to True. A watcher that reconnects (probe every 2 s,
+- **No background thread reconnects, by decision; the instance watch only stops.**
+  `_connected` only ever goes from False to True. The one reconnect is 1.0's RPC-side
+  `_reconnect` (below): GetStatus and StreamStatus call it when a status read raises
+  `linuxcnc.error` other than the read timeout (a timed-out read is `StatusUnreadable` and
+  replaces the status object instead). It is rare, and it gives up once LinuxCNC has been
+  declared gone; if no gone check has fired it can reach a LinuxCNC that started again
+  (`connection_replaced(new_linuxcnc)`). A watcher that reconnects (probe every 2 s,
   declare the connection lost after two failures, reconnect when the echo serial went
   backwards) is deliberately not part of the server: changing the connection from a
   background thread while RPC threads use it is hard to get right (a late probe result that
@@ -210,8 +215,9 @@ of this without re-measuring):
      (`nml_file.source_nml_file_path`), not from the private copy (same keys, but the log line
      names the file). No
      `/proc` (not Linux): check skipped, triggers 1 and 2 still work. Checked right after
-     every connect (`_connect`), before every command (inside the command lock, before the
-     last `_reason_not_to_send`), and by the instance watch.
+     every connect (`_connect`), before every command that is not a stop (inside the command
+     lock, before the last `_reason_not_to_send`; a stop only reads the gone flag, see "Stops
+     first"), and by the instance watch.
 - **The instance watch** (`start_watching_linuxcnc_instance`, thread
   `linuxcnc-instance-watch`, started by `create_server` after the waiting thread, never by
   the constructor): every `LINUXCNC_INSTANCE_CHECK_INTERVAL` (2 s), once connected, the
@@ -301,13 +307,14 @@ of this without re-measuring):
   process that never failed in-process can reconnect after a LinuxCNC restart.
 - `_connect_if_unchanged_since(snapshot)` is how the waiting thread and `_reconnect()`
   connect: the probe runs without the lock, so each takes `_connection_snapshot()`
-  (`_connected`, `_connection_generation`) first, and the connect happens only if that is
-  still current and `close()` has not been called, checked in the same command-lock hold
-  (every connect takes the command lock, so no other connect can come between). It waits for
-  a command in progress, which takes seconds with a task that does not answer; the wait
-  gives up when `close()` is called.
+  (`_connected`, `_connection_generation`) first. The snapshot and the stop flag are
+  compared under the state lock before anything is built, and again in `_publish_connection`
+  with the state lock held and the turn taken; connects run one at a time
+  (`_connect_serializer`). Publishing waits for a command in progress to give back the turn
+  (seconds with a task that does not answer); that wait gives up when `close()` is called.
 - `_reconnect(failed_connection)` is 1.0's RPC-side reconnect (GetStatus/StreamStatus call it
-  when a held `poll()` raises `linuxcnc.error`, which per the above rarely if ever happens).
+  when a held `poll()` raises `linuxcnc.error` other than the read timeout, which per the
+  above rarely if ever happens).
   It keeps its backoff loop but asks the probe before every connect. The callers take the
   snapshot in the lock hold of the poll that failed, so a reconnect for an old failure
   cannot replace a connection another RPC made since. Failing leaves `_connected` as it was.
@@ -350,8 +357,9 @@ of this without re-measuring):
   StreamStatus has no second poll: after a reconnect its loop polls again in the same inner
   `try`. With real gRPC `context.abort` raises
   a bare `Exception`, so an `except Exception` may only sit on a `try` whose body contains no
-  abort (direct or through `_abort_if_disconnected`): GetStatus, WaitComplete and
-  GetMachineConfig have it on their one `try`; ResolveFile has it on the inner `try` around
+  abort (direct or through `_abort_if_disconnected`): WaitComplete and GetMachineConfig have
+  it on their one `try`, GetStatus on both of its `try`s (the outer one and the inner one
+  around the poll after a reconnect; neither body contains an abort); ResolveFile has it on the inner `try` around
   the poll only (the outer one contains aborts and keeps catching just `ValueError` and
   `OSError`), with `except OSError: raise` before it so an `OSError` keeps its old message
   (StreamStatus's inner `try` has the same clause); StreamStatus records the failure in the inner `try`, breaks, and aborts after
@@ -470,8 +478,8 @@ only assigns: the three channels, `_latest_dispatch_record = None`, an empty
 echo serial behind the newest good read taken *before the new channel's first poll* means a
 LinuxCNC that started again; compared with a later one it could look backwards only because
 the old channel read on, `test_a_read_on_the_old_channel_during_the_connect_does_not_end_the_hold`),
-the newest good read, the INI settings read beforehand (`_read_ini_settings`, outside every
-lock, or None when the new status shows the machine in cycle) and the auto error mode decided
+the newest good read, the INI settings read beforehand (`_read_ini_for_a_connect`, through `_admitted_ini_read`
+and `_read_ini_values`, outside every lock, or None when the new status shows the machine in cycle) and the auto error mode decided
 from them (`_auto_error_mode_for`), `_connection_generation += 1`, and the health listener
 (`_set_connected`). A stop waits for a connect only for that. A failed attempt changes nothing and ends the helper it started; a successful one
 ends the previous helper. A connect that cannot publish (closed, gone, snapshot changed) ends

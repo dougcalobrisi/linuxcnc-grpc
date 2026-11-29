@@ -21,7 +21,8 @@ returns with the old data and leaves the object invalid; a new object holds zero
 succeeds; the error channel returns the -1 tuple), so every rule has a test: the timed-out read
 not served, two polls before trust, zeros never served, no reconnect and nothing reset, waits
 keeping their command, the stream skipping, the rate limit and the semaphore gate, the gone
-detection untouched, the fake error dropped, the fallback and the child processes' file. The
+detection untouched, the fake error dropped, the NML file's `P xemc default`/`P default default` fallback lines and
+the private NML file the child processes use. The
 service module's timings are patched small there (`FAKE_*`); `test_the_documented_values`
 pins the real ones. The e2e side is described under "A task stopped while it holds a
 buffer".
@@ -36,7 +37,9 @@ shared a port silently, and a test reached the other run's mock while it was sto
 start the mock with `--port 0` too and dial the port from its `READY:<port>` line; a mock
 that ends without that line is a failure in each (Rust used to treat it as success and dial
 a fixed port). The mock mirrors the server's stop rules for indexes (a stop is checked
-against LinuxCNC's fixed arrays) and answers a refused stop `STOP_NOT_WRITTEN`.
+against LinuxCNC's fixed arrays, `LINUXCNC_JOINT_SLOT_COUNT`/`LINUXCNC_SPINDLE_SLOT_COUNT`) and
+refuses a stop with a bad index like any refused command: `RCS_ERROR` with its
+`command_rejection_message` text, `not_sent` true.
 
 **Tests and helper processes**: an autouse fixture in `tests/conftest.py` (`helper_stand_in`)
 puts `tests/helper_stand_in/` first on `PYTHONPATH` for every test, so any helper a test starts

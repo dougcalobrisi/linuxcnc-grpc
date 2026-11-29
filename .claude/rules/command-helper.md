@@ -8,8 +8,7 @@ paths:
 ---
 
 **Command helper process (`command_helper.py`, `command_helper_process.py`)**. Measured on
-the LinuxCNC 2.9.4 simulator (the local container runs Debian's `linuxcnc-uspace` 2.9.4
-package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the task process
+the LinuxCNC 2.9.4 simulator (Debian's `linuxcnc-uspace` 2.9.4 package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the task process
 `milltask` frozen by `SIGSTOP`. Do not change anything here without measuring again.
 - **What LinuxCNC does.** A `linuxcnc.command()` method writes its message to the command
   queue (one FIFO for all clients; the write assigns the serial) and then waits for the task
@@ -96,8 +95,8 @@ package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the t
   release raises after clearing the holder; the detached helper is still ended).
   A helper that ends before it writes anything (`CommandHelperEndedSilently`: killed or crashed
   while starting) is started once more (`HELPER_START_ATTEMPTS` = 2), with its exit status in
-  the log; one that answers `ready: false` or does not answer in time is not. Seen only on the
-  macOS test machine, about once in ten parallel full test runs, always next to gRPC's "Other
+  the log; one that answers `ready: false` or does not answer in time is not. Seen only on
+  macOS, about once in ten parallel full test runs, always next to gRPC's "Other
   threads are currently calling into gRPC, skipping fork() handlers" (subprocess forks there);
   the cause is not known. Not seen on Linux: 500 helper starts in a row on the 2.9
   simulator, none ended silently (median 9.9 ms, max 14.8 ms). `TestHelperThatEndsWhileStarting`.
@@ -185,8 +184,8 @@ package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the t
   taken sits in a `try/finally` ending in `release_if_owned()`. With the turn held:
   `_preparation_still_holds`, then `_send_holding_the_turn` does `begin_command()` (starts
   nothing), the cached echo (`_newest_echo`), the serial read, the shared memory check (two
-  small /proc reads), `_reason_not_to_send` and the stop counter as the last step, the
-  handler, then the serial comparison and `_record_dispatch`; the turn is given back and then
+  small /proc reads; not for a stop), `_reason_not_to_send` and the stop counter as the last step, the
+  handler, then `_linuxcnc_took_a_message` and `_record_dispatch`; the turn is given back and then
   `_task_has_echoed` reads the status. Handler validation uses the bounds read before the turn
   (`_turn_preparation`), so the only checks that wait for the turn are the ones that need no
   read. Every waiting command holds a command pool thread (see "Stops first", workers).

@@ -38,8 +38,8 @@ change anything here without measuring again.
   'unrecognized error -1')` after the timeout and raises `Error buffer invalid` afterwards. A
   command sent while the status semaphore is held goes out and its echo wait (peeks of the
   status) took 10 to 14 s in the helper, `acknowledged` unset; with the command semaphore
-  held the write times out after 10 s, `RCS_ERROR` with `not_sent` true. What 1.1 before
-  this did with it: the whole server stood still 10 s per read; then `err=5` was taken for a
+  held the write times out after 10 s, `RCS_ERROR` with `not_sent` true. Without the rules
+  below (1.0, and the development versions before them), the whole server stood still 10 s per read; then `err=5` was taken for a
   lost connection and `_reconnect` reset the dispatch records and issued serials and
   restarted the helper: a WaitComplete in progress answered `RCS_ERROR` with that text while
   the move went on, a targeted wait started afterwards was refused, an untargeted one
@@ -153,7 +153,7 @@ change anything here without measuring again.
     short-lived reader can hold the semaphore at GETVAL and be exited and reaped by the
     GETPID/kill (`test_a_holder_that_let_go_before_the_second_look_is_not_gone`). Then
     `_declare_linuxcnc_gone` (health NOT_SERVING, `linuxcnc-gone`, `on_unrecoverable`,
-    `serve()` exits 1; stops still go out through a fresh helper). GETPID gives 0 for a
+    `serve()` raises `UnrecoverableConnectionError`, the CLI exits 1; stops still go out through a fresh helper). GETPID gives 0 for a
     process outside this PID namespace (a server in a container sharing IPC but not PIDs):
     `semaphore_holder` returns None, i.e. "cannot check".
   - The cap: `MAX_CHANNELS_PER_STALL` (100) counts only attempts made under the backoff
@@ -210,7 +210,7 @@ change anything here without measuring again.
   true, the other RPCs at most 16 ms, and the next send 30 ms with `acknowledged` true.
   Holds of 15 s, longer
   than the stock 10 s timeout (3 idle hits, 3 during a 32 s move, the error buffer), side by
-  side: the server before this change answered GetStatus up to 16.5 s and GetServerInfo and
+  side: a server without these rules answered GetStatus up to 16.5 s and GetServerInfo and
   health up to 9.96 s late, a send took 15.5 s, it tried to reconnect 27 times, every wait in
   progress answered `RCS_ERROR`, a targeted wait started after the hold was refused, an
   untargeted one answered `RCS_DONE` mid-move in 3 of 3 moves, and the fake error was

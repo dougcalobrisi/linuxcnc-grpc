@@ -13,8 +13,7 @@ paths:
 
 **Stops first (`command_scheduler.py`, `_send_stop`, `_send_holding_the_turn(for_a_stop=True)`,
 `_wait_out_the_hold`, `call_budget.py`)**. Measured on the LinuxCNC 2.9.4 simulator, task frozen
-by `SIGSTOP` where it says so; raw output and scripts are kept with the measurements, not in the
-repository. Do not change any rule here without measuring again.
+by `SIGSTOP` where it says so; raw output and scripts are not in the repository. Do not change any rule here without measuring again.
 - **Measured facts it rests on.** A command call writes its message to LinuxCNC's FIFO
   command queue (one for all NML clients; the write assigns the serial) and then waits up to
   5.0 s for the task to echo it, returning as soon as the echo arrives. Nothing overtakes the
@@ -314,6 +313,13 @@ repository. Do not change any rule here without measuring again.
   6 s by a measuring hook, 14 jog starts held in their preparation, three E-stops 0.2 s apart,
   3 runs): the E-stops were written 2-57 ms after they were sent and all answered within 0.6 s,
   `acknowledged` unset; the jog starts were refused as overtaken.
+  One holder of that lock is the command ahead of the stop: it gives the turn back and then
+  makes its own blocking `acknowledged` read, at the moment the stop's call goes out. A test
+  that asserts a stop's `acknowledged` true must keep the two reads apart: hold the stop's own
+  call until the command ahead has answered (`answer_the_command_ahead_before_the_stop` and
+  `BlockingInProcessCommand.pass_the_block_to` in `tests/test_stop_priority.py`), and release
+  stops behind each other one at a time. Without that it fails about once in a few hundred runs
+  under load, with `acknowledged` unset.
 - **A dispatch the status cannot judge has an unknown outcome.** `_record_dispatch` with
   `accept_for_targeted_waits` false (another LinuxCNC's status, or LinuxCNC gone) also sets
   `_latest_outcome_unknown = WAIT_OUTCOME_NOT_JUDGED_MESSAGE`, in the success and the partial
@@ -344,7 +350,7 @@ repository. Do not change any rule here without measuring again.
   - **A stop sender thread with early answers** (stops accepted by the RPC, written by one
     sender thread, the RPC answered within a second with a progress value). Stops accepted but
     not yet written needed owners, recovery when the sender died, and a final publication of
-    each outcome, and three rounds of fixes could not make that sound: a stop could disappear
+    each outcome, and repeated fixes could not make that sound: a stop could disappear
     before its hand-over and hold for ever, recovery could report `not_sent` after another
     sender had written the same stop, and a partial recovery could give WaitComplete a false
     `RCS_DONE`.

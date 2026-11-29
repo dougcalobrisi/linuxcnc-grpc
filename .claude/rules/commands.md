@@ -123,8 +123,10 @@ under the dispatch lock, `SendCommand` (for a stop too) calls `_record_dispatch`
   record.
 - A dispatch that failed before sending anything does not replace the record. A handler that
   fails *after* sending a message (the multi-message handlers: coolant, set_limit,
-  override_config, program_options, program open) does: `SendCommand` compares `command.serial` before and
-  after, and records the message that went out, because LinuxCNC is now working on it.
+  override_config, program_options, program open) does: `SendCommand` asks
+  `_linuxcnc_took_a_message` (through the helper `messages_taken > 0`, in-process
+  `command.serial` before and after) and records the message that went out, because LinuxCNC
+  is now working on it.
 
 **LinuxCNC version**: the server needs LinuxCNC 2.9 or newer.
 - What refuses 2.8: the HAL service. `HalServiceServicer()` raises `RuntimeError(

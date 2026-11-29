@@ -9,8 +9,8 @@ and "Stops first" below for why):
 - `_lock`, the state lock (an RLock), guards `_stat`, `_error_channel`, the connection state
   (`_connected` is read lock-free by `_abort_if_disconnected`; it only goes False to True) and
   the replacement state of the status and error channels. It is held across a status read:
-  two polls, at most one read timeout (`STATUS_READ_TIMEOUT`, 0.1 s by default, up to 60 s
-  with `--status-read-timeout`) when LinuxCNC's task holds the status buffer. Never across a
+  two polls, at most one read timeout (`STATUS_READ_TIMEOUT`, 0.1 s by default, 0.01 to 3600 s
+  or `off` with `--status-read-timeout`) when LinuxCNC's task holds the status buffer. Never across a
   send. **Nothing on a stop's way to the writer takes it** (see "Stops first").
 - `_dispatch_lock` (an RLock) guards what WaitComplete follows: `_latest_dispatch_record`,
   `_issued_linuxcnc_serials`, `_outstanding_dispatch`, `_latest_outcome_unknown`. Never held
@@ -54,11 +54,12 @@ and "Stops first" below for why):
   by decision: the gate decides from a status already read, so a cycle that starts between
   that status and the read (a GUI jog, a command just handed off, the next of several MDI
   lines) is not excluded, and any read that runs stops the whole process, stops included, for
-  as long as the file system takes. We do not parse the INI file ourselves, nor read it in a
-  child process, by decision: a parser of our own must match `IniFile::Find` exactly (first
+  as long as the file system takes. We do not parse the INI file's settings ourselves, nor read
+  it in a child process, by decision (the one exception is the `NML_FILE` lookup, a minimal
+  scan of `[LINUXCNC]`/`[EMC]`, see "INI settings"): a parser of our own must match `IniFile::Find` exactly (first
   match, comments, whitespace, continuation), and a mismatch would report a different machine
-  configuration than LinuxCNC runs with; the owner chose reading rarely and not in cycle, and
-  documenting the gap (keep the INI on local storage).
+  configuration than LinuxCNC runs with. So the server reads rarely and not in cycle, and
+  documents the gap (keep the INI on local storage).
 - Streaming RPCs (`StreamStatus`, `StreamErrors`) hold the state lock only during poll/map
   operations, releasing it before waiting and `yield` to avoid blocking other threads.
 

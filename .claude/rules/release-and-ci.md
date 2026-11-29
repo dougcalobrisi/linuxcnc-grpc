@@ -107,9 +107,9 @@ The CI workflow uses aggressive caching to minimize build times:
 | Cache | Key | Jobs |
 |-------|-----|------|
 | protoc binary | `protoc-{VERSION}-linux-x86_64-sha256-{PROTOC_SHA256}` | proto-check, test-rust, examples-rust |
-| pip packages | `pyproject.toml` hash | All jobs with Python |
+| uv cache | `astral-sh/setup-uv` with `enable-cache: true` (setup-uv's default key) | All jobs with Python |
 | npm packages | `package-lock.json` hash | test-node, examples-node |
-| Go modules | Built-in (setup-go@v5) | test-go, examples-go |
+| Go modules | Built-in (`actions/setup-go`, `cache: true`) | test-go, examples-go |
 | Cargo (Rust) | `Swatinem/rust-cache` with `shared-key: rust-ci` | test-rust, examples-rust |
 | Cargo bin plugins | `cargo-bin-proto-plugins-{OS}-prost-{VERSION}-tonic-{VERSION}-v2` | proto-check |
 

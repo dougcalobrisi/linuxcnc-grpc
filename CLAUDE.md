@@ -16,6 +16,7 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── hal.proto
 │   └── websocket.proto        # WebSocket bridge frames (Python and Node only)
 ├── src/linuxcnc_grpc/         # Python package (PyPI: linuxcnc-grpc)
+│   ├── __init__.py            # __version__ (sync-versions.sh writes it), GRPC_ENABLE_FORK_SUPPORT=false
 │   ├── _generated/            # Re-exports from linuxcnc_pb (backwards compatibility)
 │   ├── server.py              # CLI, create_server, health wiring
 │   ├── linuxcnc_service.py    # LinuxCNCService RPCs, waiting for LinuxCNC
@@ -39,15 +40,19 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── node/                  # npm package (linuxcnc-grpc)
 │   │   ├── package.json
 │   │   ├── src/*.ts           # Generated TypeScript
-│   │   └── src/browser/       # Message-only codegen + WebSocket client (`linuxcnc-grpc/browser`)
+│   │   ├── src/browser/       # Message-only codegen + WebSocket client (`linuxcnc-grpc/browser`)
+│   │   └── src/__tests__/     # client.test.ts (against the mock), int64.test.ts, websocket*.test.ts (browser client)
 │   └── rust/                  # Rust crate (linuxcnc-grpc)
 │       ├── Cargo.toml
 │       ├── proto/             # Proto files (copied for crate packaging)
-│       └── src/               # Rust source (uses tonic for codegen)
+│       ├── src/               # Rust source (uses tonic for codegen)
+│       └── tests/             # integration_test.rs (against the mock)
 ├── client.go                  # Go gRPC client wrapper
 ├── client_test.go             # Go client tests
 ├── scripts/                   # Build, publish, and utility scripts
+│   ├── common.sh              # Shared helper functions sourced by the other scripts
 │   ├── generate-protos.sh     # Generate proto code for all languages
+│   ├── generate-package-readmes.sh  # Package READMEs for npm/crates.io from README.md
 │   ├── build-*.sh             # Build scripts per language
 │   ├── publish-*.sh           # Publish scripts per registry
 │   ├── sync-versions.sh       # Version management
@@ -68,7 +73,9 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── test_command_scheduler.py  # The command scheduler on its own
 │   ├── test_call_budget.py    # The worker budget, the long-lived call cap, the command pool router
 │   ├── test_status_stall.py   # Status/error buffer held by a stopped task: NML copy, replacement, RPCs
-│   ├── fixtures/linuxcnc_stock.nml  # LinuxCNC 2.9.4's stock NML file, unchanged
+│   ├── test_examples_syntax.py  # The Python examples compile
+│   ├── command_stand_in.py    # linuxcnc.command() stand-in for handler call assertions
+│   ├── fixtures/              # hal_status.json, linuxcnc_status.json (client tests), linuxcnc_stock.nml (LinuxCNC 2.9.4's stock NML file, unchanged)
 │   ├── helper_stand_in/       # Stand-in linuxcnc module for the helper processes tests start
 │   ├── test_file_read_resolve.py  # ReadFile, ResolveFile
 │   ├── test_machine_config.py # GetMachineConfig
@@ -81,18 +88,17 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 ├── docs/                      # Hugo documentation site
 │   ├── hugo.toml              # Hugo configuration
 │   ├── README.md              # Docs development guide
-│   ├── content/               # Markdown documentation pages
-│   │   ├── _index.md          # Documentation index
-│   │   ├── getting-started.md # Installation and quickstart
-│   │   ├── server-setup.md    # Install and start the server
-│   │   ├── server.md          # Server configuration
-│   │   ├── api-reference.md   # Complete API documentation
-│   │   ├── examples.md        # Examples guide
-│   │   ├── tutorial.md        # Step-by-step tutorial
-│   │   ├── e2e-testing.md     # E2E testing guide
-│   │   ├── websocket.md       # WebSocket bridge: flags, frames, clients, security
-│   │   └── using-with-claude.md  # The linuxcnc-mcp server built on this API
-│   └── static/                # Static assets
+│   └── content/               # Markdown documentation pages
+│       ├── _index.md          # Documentation index
+│       ├── getting-started.md # Installation and quickstart
+│       ├── server-setup.md    # Install and start the server
+│       ├── server.md          # Server configuration
+│       ├── api-reference.md   # Complete API documentation
+│       ├── examples.md        # Examples guide
+│       ├── tutorial.md        # Step-by-step tutorial
+│       ├── e2e-testing.md     # E2E testing guide
+│       ├── websocket.md       # WebSocket bridge: flags, frames, clients, security
+│       └── using-with-claude.md  # The linuxcnc-mcp server built on this API
 └── examples/                  # Multi-language client examples
     ├── python/                # Python examples
     ├── go/                    # Go examples (in cmd/ subdirectories)
@@ -230,14 +236,18 @@ make proto-all     # All languages
 
 **Go prerequisites:**
 ```bash
-go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.9
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
 ```
+Use the versions pinned in `ci.yml` (proto-check); another version changes the generated Go
+code and fails the proto check.
 
 **Rust prerequisites:**
 ```bash
-cargo install protoc-gen-prost protoc-gen-tonic
+cargo install --locked protoc-gen-prost --version 0.5.0
+cargo install --locked protoc-gen-tonic --version 0.5.0
 ```
+The versions are `PROTOC_GEN_PROST_VERSION` and `PROTOC_GEN_TONIC_VERSION` in `ci.yml`.
 
 **Node.js/TypeScript prerequisites:**
 ```bash
@@ -291,9 +301,11 @@ use linuxcnc_grpc::linuxcnc::linux_cnc_service_client::LinuxCncServiceClient;
 ## Changelog
 
 `CHANGELOG.md` at the repo root is the release notes. Every user-visible change adds an entry
-under `## Unreleased` in the same commit as the change (sections: Added, Changed, Upgrade
-notes, Deprecated, Fixed, Documentation, and where needed Known issues and Maintainer
-tooling). The version bump commit renames `## Unreleased` to
+under `## Unreleased` in the same commit as the change (sections, in this order: Highlights,
+Added, Changed, Upgrade notes, Deprecated, Fixed, and where needed Known issues, then
+Documentation and, where needed, Maintainer tooling). Highlights is a short list of one-line
+items, what a user gets; every entry describes a difference from the previous release, never
+from a development state in between. The version bump commit renames `## Unreleased` to
 the version. The WebSocket bridge ships after 1.1.0, so its entries are in a
 `## 1.2.0` section of their own above `## Unreleased`; they stay there when `## Unreleased`
 becomes 1.1.0. The protos carry no version of their own (packages are plain `linuxcnc` and
