@@ -128,7 +128,7 @@ client.getStatus(GetStatusRequest.create(), (err, status) => {
 
 ```toml
 [dependencies]
-linuxcnc-grpc = "1.0"
+linuxcnc-grpc = "1.1"
 tokio = { version = "1", features = ["full"] }
 tonic = "0.12"
 ```
