@@ -64,6 +64,8 @@ import {
   WatchRequest,
 } from './hal';
 import { ClientFrame } from './websocket';
+import { callOnlyStopsThings, SEND_COMMAND_METHOD } from './stop-commands';
+import { StrictWireReader, WIRE_TYPE_LENGTH_DELIMITED, WIRE_TYPE_VARINT } from './wire-reader';
 
 /** The WebSocket subprotocol the bridge speaks. */
 export const WEBSOCKET_SUBPROTOCOL = 'linuxcnc-grpc.v1';
@@ -109,9 +111,24 @@ const PROTOCOL_ERROR_CLOSE_CODE = 4000;
 const SEND_FAILED_CLOSE_CODE = 4001;
 const NORMAL_CLOSE_CODE = 1000;
 
-// WebSocket.readyState values.
-const SOCKET_CONNECTING = 0;
+// WebSocket.readyState value.
 const SOCKET_OPEN = 1;
+
+/**
+ * The client hands a frame to the socket only while the socket's
+ * `bufferedAmount` is below this many bytes (256 KiB); otherwise the frame
+ * waits in the client's own outgoing queue, where a cancel or a stop can
+ * still go ahead of it. Once handed to the socket, a frame is sent in turn:
+ * nothing can overtake it there.
+ */
+export const OUTGOING_BUFFER_THRESHOLD_BYTES = 256 * 1024;
+
+/**
+ * How often, in milliseconds, the client looks at `bufferedAmount` again
+ * while frames wait in its outgoing queue. A WebSocket has no event for its
+ * buffer draining, so the client polls, and only while frames wait.
+ */
+export const OUTGOING_QUEUE_POLL_INTERVAL_MS = 10;
 
 /** A failed call: the gRPC status code and details the server (or the client) gave. */
 export class WebSocketRpcError extends Error {
@@ -150,6 +167,11 @@ function grpcStatusName(code: number): string {
 export interface WebSocketLike {
   binaryType: string;
   readonly readyState: number;
+  /**
+   * Bytes handed to send() and not yet sent. Without it (an adapter that
+   * has none) the client hands every frame to send() at once.
+   */
+  readonly bufferedAmount?: number;
   send(data: Uint8Array): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: 'open' | 'message' | 'close' | 'error', listener: (event: any) => void): void;
@@ -187,8 +209,9 @@ export interface CallOptions {
   timeoutMs?: number;
   /**
    * Cancels the call. The call then fails with CANCELLED at once. A call
-   * cancelled before the connection is open is never sent; one already sent
-   * may have been carried out all the same, since the server hands a
+   * cancelled while its start frame still waits in the client (before the
+   * connection is open, or in the outgoing queue) is never sent; one already
+   * sent may have been carried out all the same, since the server hands a
    * LinuxCNCService.SendCommand on as soon as it arrives, and other calls
    * when it has room for them.
    */
@@ -238,6 +261,33 @@ interface CallHandle {
 
 function cancelledError(): WebSocketRpcError {
   return new WebSocketRpcError(GrpcStatusCode.CANCELLED, 'The call was cancelled by the client');
+}
+
+function overtakenByAStopError(): WebSocketRpcError {
+  return new WebSocketRpcError(
+    GrpcStatusCode.ABORTED,
+    'A stop made after this command went ahead of it in the client, so this command was not sent'
+  );
+}
+
+/** Listens to a call whose caller has given up on it: the caller reports the outcome itself. */
+const IGNORING_LISTENER: CallListener = {
+  onHeaders: () => {},
+  onMessage: () => {},
+  onEnd: () => {},
+};
+
+/** A frame waiting in the client's outgoing queue. */
+interface OutgoingFrame {
+  callId: number;
+  frameBytes: Uint8Array;
+  /** A start frame; a cancel frame otherwise. */
+  isStart: boolean;
+  /**
+   * The start of a LinuxCNCService.SendCommand that is not a stop: a stop
+   * that goes ahead of it takes it out of the queue (see startCall).
+   */
+  isCommandAStopWouldOvertake: boolean;
 }
 
 /** Returns an error for a timeoutMs that CallStart.timeout_ms cannot carry, or undefined. */
@@ -308,121 +358,6 @@ const SERVER_FRAME_KIND_FIELDS: Record<number, 'headers' | 'message' | 'end'> = 
 const CALL_END_STATUS_CODE_FIELD = 1;
 const CALL_END_STATUS_MESSAGE_FIELD = 2;
 const CALL_END_REASON_FIELD = 3;
-
-const WIRE_TYPE_VARINT = 0;
-const WIRE_TYPE_FIXED64 = 1;
-const WIRE_TYPE_LENGTH_DELIMITED = 2;
-const WIRE_TYPE_START_GROUP = 3;
-const WIRE_TYPE_END_GROUP = 4;
-const WIRE_TYPE_FIXED32 = 5;
-const MAX_VARINT_BYTES = 10;
-const MAX_LENGTH = 0x7fffffff;
-const MAX_GROUP_DEPTH = 100;
-
-/**
- * A strict reader of the protobuf wire format, for the frames the server
- * sends. It throws on what protobuf parsers refuse: a truncated or overlong
- * varint, a tag above 32 bits, field number 0, wire type 6 or 7, an end-group
- * tag outside its group or with another field number, a length beyond the
- * data or above 2^31-1, and (in parseCallEndOccurrence) invalid UTF-8.
- */
-class StrictWireReader {
-  private position = 0;
-
-  constructor(private readonly bytes: Uint8Array) {}
-
-  get atEnd(): boolean {
-    return this.position >= this.bytes.length;
-  }
-
-  /** The low 32 bits of a varint, and whether any bit above them was set. */
-  varint(): { low32: number; fitsIn32Bits: boolean } {
-    let low32 = 0;
-    let fitsIn32Bits = true;
-    for (let byteIndex = 0; byteIndex < MAX_VARINT_BYTES; byteIndex++) {
-      if (this.position >= this.bytes.length) {
-        throw new Error('truncated varint');
-      }
-      const byte = this.bytes[this.position++];
-      const payload = byte & 0x7f;
-      if (byteIndex < 4) {
-        low32 |= payload << (7 * byteIndex);
-      } else if (byteIndex === 4) {
-        low32 |= (payload & 0x0f) << 28;
-        fitsIn32Bits = fitsIn32Bits && payload <= 0x0f;
-      } else if (payload !== 0) {
-        fitsIn32Bits = false;
-      }
-      if ((byte & 0x80) === 0) {
-        return { low32: low32 >>> 0, fitsIn32Bits };
-      }
-    }
-    throw new Error('varint longer than 10 bytes');
-  }
-
-  tag(): { fieldNumber: number; wireType: number } {
-    const { low32, fitsIn32Bits } = this.varint();
-    const fieldNumber = low32 >>> 3;
-    const wireType = low32 & 7;
-    if (!fitsIn32Bits || fieldNumber === 0 || wireType > WIRE_TYPE_FIXED32) {
-      throw new Error(`invalid tag ${fitsIn32Bits ? low32 : '(above 32 bits)'}`);
-    }
-    return { fieldNumber, wireType };
-  }
-
-  lengthDelimited(): Uint8Array {
-    const { low32: length, fitsIn32Bits } = this.varint();
-    if (!fitsIn32Bits || length > MAX_LENGTH || length > this.bytes.length - this.position) {
-      throw new Error('length beyond the end of the data');
-    }
-    const fieldBytes = this.bytes.subarray(this.position, this.position + length);
-    this.position += length;
-    return fieldBytes;
-  }
-
-  /** Skips a field whose tag was just read. An end-group tag is never valid here. */
-  skipField(fieldNumber: number, wireType: number, groupDepth = 0): void {
-    switch (wireType) {
-      case WIRE_TYPE_VARINT:
-        this.varint();
-        return;
-      case WIRE_TYPE_FIXED64:
-        this.skipBytes(8);
-        return;
-      case WIRE_TYPE_FIXED32:
-        this.skipBytes(4);
-        return;
-      case WIRE_TYPE_LENGTH_DELIMITED:
-        this.lengthDelimited();
-        return;
-      case WIRE_TYPE_START_GROUP:
-        if (groupDepth >= MAX_GROUP_DEPTH) {
-          throw new Error('groups nested too deeply');
-        }
-        for (;;) {
-          const innerTag = this.tag();
-          if (innerTag.wireType === WIRE_TYPE_END_GROUP) {
-            if (innerTag.fieldNumber !== fieldNumber) {
-              throw new Error(
-                `end-group tag of field ${innerTag.fieldNumber} closes the group of field ${fieldNumber}`
-              );
-            }
-            return;
-          }
-          this.skipField(innerTag.fieldNumber, innerTag.wireType, groupDepth + 1);
-        }
-      default:
-        throw new Error(`end-group tag of field ${fieldNumber} outside a group`);
-    }
-  }
-
-  private skipBytes(count: number): void {
-    if (count > this.bytes.length - this.position) {
-      throw new Error('truncated fixed-size field');
-    }
-    this.position += count;
-  }
-}
 
 const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -758,6 +693,19 @@ export interface HalServiceWebSocketMethods {
  * before it is open are sent once it is, unless they are cancelled first
  * (then they are never sent).
  *
+ * Outgoing frames wait in the client's own queue before the connection is
+ * open, and while the socket has OUTGOING_BUFFER_THRESHOLD_BYTES or more
+ * waiting to be sent (after a large UploadFile, for example). Cancel frames
+ * and the starts of linuxcnc.sendCommand calls that only stop something
+ * (E-stop, machine off, jog stop, spindle off, program abort or pause: the
+ * server's list) go ahead of the other waiting frames; each kind keeps its
+ * own order. A stop that goes ahead of a waiting linuxcnc.sendCommand that
+ * is not a stop takes that command out of the queue and fails it with
+ * ABORTED, unsent, as the server refuses what a stop overtakes there;
+ * nothing else is taken out. A frame already handed to the socket cannot be
+ * overtaken, so a stop can still wait behind one large frame on a slow link
+ * (use a second client for stops while uploading large files).
+ *
  * The client does not reconnect. When the connection closes, for any
  * reason, every running call fails with UNAVAILABLE, and so does every call
  * made afterwards; construct a new client to connect again.
@@ -782,11 +730,17 @@ export class LinuxCNCWebSocketClient {
   private readonly socket: WebSocketLike;
   private readonly activeCalls = new Map<number, CallListener>();
   /**
-   * Start frames of calls made while the socket is connecting, by call id,
-   * in the order the calls were made. A call cancelled before the socket
-   * opens is taken out, so it is never sent.
+   * The outgoing queue: frames not yet handed to the socket, because it is
+   * still connecting or has OUTGOING_BUFFER_THRESHOLD_BYTES or more waiting.
+   * Cancels and the starts of stops, oldest first; they go first.
    */
-  private readonly startFramesWaitingForOpen = new Map<number, Uint8Array>();
+  private readonly priorityOutgoingFrames: OutgoingFrame[] = [];
+  /** Every other waiting frame, oldest first. */
+  private readonly otherOutgoingFrames: OutgoingFrame[] = [];
+  /** Whether sendQueuedFrames is running (further up the stack, when a send() calls back into the client). */
+  private sendingQueuedFrames = false;
+  /** Set while frames wait for the socket's buffer to drain. */
+  private outgoingQueuePollTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly defaultMaxBufferedStreamMessages: number;
   private nextCallId = 1;
   private connectionError: WebSocketRpcError | undefined;
@@ -1037,17 +991,24 @@ export class LinuxCNCWebSocketClient {
   }
 
   /**
-   * Sends the start frame of a new call (or holds it until the socket is
-   * open) and routes the call's frames to the listener. Once the start frame
-   * has been written, the call id stays taken until the server's `end` for
-   * it arrives or the connection goes away, also when the caller has given
-   * up on the call, so a late frame can never be taken for another call's.
+   * Queues the start frame of a new call, sends what the queue lets through
+   * now, and routes the call's frames to the listener. Once the start frame
+   * has been handed to the socket, the call id stays taken until the
+   * server's `end` for it arrives or the connection goes away, also when the
+   * caller has given up on the call, so a late frame can never be taken for
+   * another call's.
    *
-   * The handle's cancel sends a cancel frame for a call whose start was
-   * written. For a call whose start is still held it sends nothing: the
-   * start is dropped and the call id is free again, so the server never
-   * hears of the call. Either way the listener is not called; the caller
-   * reports the cancellation itself.
+   * The start of a stop goes in the priority lane, and takes every waiting
+   * SendCommand start that is not a stop out of the queue: those calls fail
+   * with ABORTED and their ids are free again. Otherwise the stop would
+   * reach the server before a command made ahead of it, and the server,
+   * seeing that command arrive after the stop, would carry it out.
+   *
+   * The handle's cancel queues a cancel frame (in the priority lane) for a
+   * call whose start was handed to the socket. For a call whose start still
+   * waits in the queue it sends nothing: the start is taken out and the call
+   * id is free again, so the server never hears of the call. Either way the
+   * listener is not called; the caller reports the cancellation itself.
    */
   private startCall(
     method: string,
@@ -1068,17 +1029,24 @@ export class LinuxCNCWebSocketClient {
       callId,
       start: { method, request: requestBytes, timeoutMs },
     }).finish();
-    if (this.socket.readyState === SOCKET_CONNECTING) {
-      this.startFramesWaitingForOpen.set(callId, startFrameBytes);
-    } else {
-      const sendFailure = this.sendFrame(startFrameBytes);
-      if (sendFailure !== undefined) {
-        // This call fails with the rest, before control returns to the
-        // caller, so a cancel right after cannot replace its outcome. Both
-        // callers (runUnary, ServerStream) cope with onEnd during startCall.
-        this.failSend(sendFailure);
-        return { cancel: () => {} };
-      }
+    const isStop = callOnlyStopsThings(method, requestBytes);
+    if (isStop) {
+      this.withdrawCommandsOvertakenByAStop();
+    }
+    const startFrame: OutgoingFrame = {
+      callId,
+      frameBytes: startFrameBytes,
+      isStart: true,
+      isCommandAStopWouldOvertake: method === SEND_COMMAND_METHOD && !isStop,
+    };
+    (isStop ? this.priorityOutgoingFrames : this.otherOutgoingFrames).push(startFrame);
+    this.sendQueuedFrames();
+    if (this.connectionError !== undefined) {
+      // A send() threw, for this start or one queued before it. This call
+      // failed with the rest before control returns to the caller, so a
+      // cancel right after cannot replace its outcome. Both callers
+      // (runUnary, ServerStream) cope with onEnd during startCall.
+      return { cancel: () => {} };
     }
 
     let cancelHandled = false;
@@ -1088,20 +1056,125 @@ export class LinuxCNCWebSocketClient {
           return;
         }
         cancelHandled = true;
-        if (this.startFramesWaitingForOpen.delete(callId)) {
+        if (this.withdrawQueuedStart(callId)) {
           // Never sent: nothing for the server to cancel, and no frame for this id can come.
           this.activeCalls.delete(callId);
           return;
         }
-        const sendFailure = this.sendFrame(ClientFrame.encode({ callId, cancel: {} }).finish());
-        if (sendFailure !== undefined) {
-          // The caller reports the cancellation itself; the listener is not
-          // called. The connection is ending, so the id rule holds.
-          this.activeCalls.delete(callId);
-          this.failSend(sendFailure);
-        }
+        // The id stays taken until the server's end. The caller reports the
+        // cancellation itself, so nothing that follows (the end, or a send()
+        // that throws and ends the connection) may reach its listener.
+        this.activeCalls.set(callId, IGNORING_LISTENER);
+        this.priorityOutgoingFrames.push({
+          callId,
+          frameBytes: ClientFrame.encode({ callId, cancel: {} }).finish(),
+          isStart: false,
+          isCommandAStopWouldOvertake: false,
+        });
+        this.sendQueuedFrames();
       },
     };
+  }
+
+  /** Takes a call's start frame out of the outgoing queue; false if it is not there (it was sent). */
+  private withdrawQueuedStart(callId: number): boolean {
+    for (const lane of [this.priorityOutgoingFrames, this.otherOutgoingFrames]) {
+      const frameIndex = lane.findIndex((queuedFrame) => queuedFrame.isStart && queuedFrame.callId === callId);
+      if (frameIndex >= 0) {
+        lane.splice(frameIndex, 1);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Takes every waiting SendCommand start that is not a stop out of the
+   * queue, for a stop about to go ahead of them, and fails those calls with
+   * ABORTED. They were never sent, so their ids are free again.
+   */
+  private withdrawCommandsOvertakenByAStop(): void {
+    const overtakenCallIds: number[] = [];
+    for (let frameIndex = this.otherOutgoingFrames.length - 1; frameIndex >= 0; frameIndex--) {
+      const queuedFrame = this.otherOutgoingFrames[frameIndex];
+      if (queuedFrame.isCommandAStopWouldOvertake) {
+        this.otherOutgoingFrames.splice(frameIndex, 1);
+        overtakenCallIds.unshift(queuedFrame.callId);
+      }
+    }
+    for (const overtakenCallId of overtakenCallIds) {
+      const listener = this.activeCalls.get(overtakenCallId);
+      this.activeCalls.delete(overtakenCallId);
+      listener?.onEnd(overtakenByAStopError());
+    }
+  }
+
+  /**
+   * Hands queued frames to the socket, priority lane first, while it is
+   * open and its bufferedAmount is below OUTGOING_BUFFER_THRESHOLD_BYTES
+   * (checked before each frame, so a frame larger than that still goes once
+   * the buffer is low). Each frame is taken out of the live queue just
+   * before its send(), so a send() that calls back into the client (a
+   * cancel, a new call) finds the queue as it is; a call back in while this
+   * runs only queues, and this loop sends in turn.
+   *
+   * Before the open nothing is sent (handleOpen calls this). On a closing
+   * socket nothing is sent either; the close event fails the calls and
+   * empties the queue.
+   */
+  private sendQueuedFrames(): void {
+    if (this.sendingQueuedFrames) {
+      return;
+    }
+    this.sendingQueuedFrames = true;
+    try {
+      for (;;) {
+        if (this.connectionError !== undefined || this.socket.readyState !== SOCKET_OPEN) {
+          return;
+        }
+        const lane = this.priorityOutgoingFrames.length > 0 ? this.priorityOutgoingFrames : this.otherOutgoingFrames;
+        if (lane.length === 0) {
+          this.stopOutgoingQueuePoll();
+          return;
+        }
+        if (!this.socketBufferHasRoom()) {
+          this.startOutgoingQueuePoll();
+          return;
+        }
+        const nextFrame = lane.shift() as OutgoingFrame;
+        const sendFailure = this.sendFrame(nextFrame.frameBytes);
+        if (sendFailure !== undefined) {
+          // Nothing after it is sent; opened() and every call fail with it.
+          this.failSend(sendFailure);
+          return;
+        }
+      }
+    } finally {
+      this.sendingQueuedFrames = false;
+    }
+  }
+
+  /** Whether the socket's own buffer is below the threshold; always, for a socket without bufferedAmount. */
+  private socketBufferHasRoom(): boolean {
+    const bufferedAmount = this.socket.bufferedAmount;
+    return !(typeof bufferedAmount === 'number' && bufferedAmount >= OUTGOING_BUFFER_THRESHOLD_BYTES);
+  }
+
+  private startOutgoingQueuePoll(): void {
+    if (this.outgoingQueuePollTimer !== undefined) {
+      return;
+    }
+    this.outgoingQueuePollTimer = setTimeout(() => {
+      this.outgoingQueuePollTimer = undefined;
+      this.sendQueuedFrames();
+    }, OUTGOING_QUEUE_POLL_INTERVAL_MS);
+  }
+
+  private stopOutgoingQueuePoll(): void {
+    if (this.outgoingQueuePollTimer !== undefined) {
+      clearTimeout(this.outgoingQueuePollTimer);
+      this.outgoingQueuePollTimer = undefined;
+    }
   }
 
   /** The next uint32 not used by a call in flight. */
@@ -1116,18 +1189,12 @@ export class LinuxCNCWebSocketClient {
   }
 
   /**
-   * Writes a frame on an open socket. Only start frames are ever held for
-   * the open (see startCall), so a frame here is dropped unless the socket
-   * is open: closing or closed, the close event fails the call; connecting,
-   * the frame is a cancel or start of a call that startCall handles itself.
+   * Hands a frame to the open socket (only sendQueuedFrames calls it).
    *
    * Returns the UNAVAILABLE error to end the connection with if the socket's
    * send() threw, otherwise undefined. The caller passes it to failSend.
    */
   private sendFrame(frameBytes: Uint8Array): WebSocketRpcError | undefined {
-    if (this.socket.readyState !== SOCKET_OPEN) {
-      return undefined;
-    }
     try {
       this.socket.send(frameBytes);
       return undefined;
@@ -1148,17 +1215,13 @@ export class LinuxCNCWebSocketClient {
     if (this.connectionError !== undefined) {
       return;
     }
-    const heldStartFrames = [...this.startFramesWaitingForOpen.values()];
-    this.startFramesWaitingForOpen.clear();
-    for (const startFrameBytes of heldStartFrames) {
-      const sendFailure = this.sendFrame(startFrameBytes);
-      if (sendFailure !== undefined) {
-        // Nothing after it is sent; opened() and every call fail with it.
-        this.failSend(sendFailure);
-        return;
-      }
+    // The frames queued while connecting, each taken out of the live queue
+    // just before its send (see sendQueuedFrames). If a send() throws,
+    // opened() and every call fail with it instead.
+    this.sendQueuedFrames();
+    if (this.connectionError === undefined) {
+      this.resolveOpened();
     }
-    this.resolveOpened();
   }
 
   private handleMessage(data: unknown): void {
@@ -1219,7 +1282,10 @@ export class LinuxCNCWebSocketClient {
       return;
     }
     this.connectionError = error;
-    this.startFramesWaitingForOpen.clear();
+    // What still waits is never sent; its calls fail below with the rest.
+    this.priorityOutgoingFrames.length = 0;
+    this.otherOutgoingFrames.length = 0;
+    this.stopOutgoingQueuePoll();
     if (closeCode !== undefined) {
       try {
         this.socket.close(closeCode, closeReason);

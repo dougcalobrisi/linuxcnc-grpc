@@ -3,6 +3,9 @@ The one list of commands that can only stop something.
 
 Imported by the LinuxCNC servicer and by the WebSocket bridge, so it imports
 neither `linuxcnc` nor the services.
+
+The browser client has a copy in TypeScript, read from the encoded request
+(packages/node/src/browser/stop-commands.ts): change the two together.
 """
 
 from linuxcnc_pb import linuxcnc_pb2

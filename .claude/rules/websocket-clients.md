@@ -171,9 +171,46 @@ paths:
   (`code` number, `details`, `reason`: `CallEnd.reason`, `''` by default and for errors the
   client makes itself). A call stays in `activeCalls`, and so keeps its id, until the
   server's `end` or the connection closes, whatever the caller did (abort, cancel, leaving
-  the loop, buffer overflow, a message it could not decode); only a start still held for the
-  open is dropped and frees its id at once. Start frames of calls made while the socket
-  connects are held by call id and sent on open. Unread stream messages are bounded:
+  the loop, buffer overflow, a message it could not decode); only a start still in the
+  outgoing queue is dropped and frees its id at once. After a cancel the call's listener is
+  replaced by `IGNORING_LISTENER` (the caller reports the outcome itself).
+  - **Outgoing queue** (#41: a stop must not wait behind a large upload in the browser's
+    buffer). Every frame goes through `priorityOutgoingFrames` (cancels, starts of stops) or
+    `otherOutgoingFrames`, each FIFO, and `sendQueuedFrames` hands them to `socket.send` while
+    the socket is open and `bufferedAmount` is below `OUTGOING_BUFFER_THRESHOLD_BYTES`
+    (256 KiB, exported), checked before each frame (so a frame larger than that still goes).
+    Otherwise it polls with a `setTimeout` chain every `OUTGOING_QUEUE_POLL_INTERVAL_MS`
+    (10 ms; browsers have no drain event), only while frames wait: the timer is cleared when
+    the queue empties and in `shutDown`, which also empties the queue (its calls fail with
+    the rest). No `bufferedAmount` (`typeof` not number): every frame goes at once, as
+    before. Before the open everything waits (this replaced `startFramesWaitingForOpen`);
+    `handleOpen` calls `sendQueuedFrames`. Each frame is `shift()`ed from the live queue
+    just before its `send()`, and a reentrant call into the client while it runs only
+    queues (`sendingQueuedFrames`), so a call that a `send()` (or a listener it fires)
+    cancels is still found queued and never sent (#9: `a held call cancelled from inside
+    send() on open is never sent`, `a call cancelled from inside send() while the queue
+    drains is never sent`).
+  - **Stops** (`stop-commands.ts`, not exported from `index.ts`): `callOnlyStopsThings`
+    is the same list as `only_stops_things` in `stop_commands.py` (keep them the same),
+    judged from the encoded request with `StrictWireReader` (`wire-reader.ts`) as protobuf
+    reads it: the last `command` member on the wire, repeated occurrences merged, a
+    mismatched wire type skipped, the same for `ProgramCommand`'s oneof; bytes that do not
+    parse are not a stop. It parses only the top level and the member it judges, so a
+    malformed earlier member or invalid UTF-8 (a decode error, so no stop, in Python) can
+    still read as a stop here; only hand-built `callUnary` bytes can do that. Tests:
+    the cases of `tests/test_connection.py` plus hand-built bytes checked against
+    `linuxcnc_pb2` (`websocket-send-and-decode.test.ts`).
+  - **A stop takes out the commands it overtakes** (decided beyond the issue): queuing a
+    stop's start removes every waiting non-stop `LinuxCNCService/SendCommand` start
+    (`withdrawCommandsOvertakenByAStop`) and fails it with `ABORTED` "... so this command
+    was not sent", id freed. Sent after the stop, the server would carry it out after the
+    stop (its "what a stop overtakes is refused" counts from arrival), so a jog start could
+    outlive its jog stop. HAL commands and other calls are not taken out, only overtaken.
+  - **The bound**: a frame already handed to the socket cannot be overtaken; a stop can
+    wait behind one `UploadFile` frame (up to 11,535,360 bytes) on a slow link. The docs
+    advise a second client for stops. Tests: `describe('the outgoing queue')` in
+    `websocket-client.test.ts` (`BufferingFakeWebSocket`, fake timers, `vi.getTimerCount()`).
+  Unread stream messages are bounded:
   `DEFAULT_MAX_BUFFERED_STREAM_MESSAGES` (1024), the client option `maxBufferedStreamMessages`
   or the call option `maxBufferedMessages`. One more cancels the call and fails the stream
   with `RESOURCE_EXHAUSTED` after the kept messages. No reconnect: after a close every call
@@ -185,8 +222,8 @@ paths:
   call whose start failed fails with the others inside `startCall`, before the method
   returns, so a cancel or abort right after cannot turn it into `CANCELLED`; `runUnary`
   registers no abort listener for a call already settled there, and no method throws. The
-  call whose cancel failed is taken out of `activeCalls` first and not told (its caller
-  reports `CANCELLED` or `RESOURCE_EXHAUSTED`).
+  call whose cancel failed is not told: its listener is already `IGNORING_LISTENER` (its
+  caller reports `CANCELLED` or `RESOURCE_EXHAUSTED`).
   `ServerFrame`s are read by `decodeServerFrame` in `client.ts`, not the generated
   `ServerFrame.decode`: the last `kind` member on the wire wins and repeated `end` members
   merge field by field, as in Python; the generated decoder keeps every member and replaces

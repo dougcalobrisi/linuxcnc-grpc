@@ -58,6 +58,6 @@ All generated code is **committed** so users don't need protoc:
 - **Rust**: Generated at build time via `build.rs` (proto files in `packages/rust/proto/`)
 - **Node.js**: `packages/node/src/linuxcnc.ts`, `packages/node/src/hal.ts` (with the gRPC
   service code), and `packages/node/src/browser/linuxcnc.ts`, `hal.ts`, `websocket.ts` (messages
-  only, for `linuxcnc-grpc/browser`). `browser/client.ts` and `browser/index.ts` are written by
-  hand.
+  only, for `linuxcnc-grpc/browser`). `browser/client.ts`, `browser/index.ts`,
+  `browser/stop-commands.ts` and `browser/wire-reader.ts` are written by hand.
 - **Python** also gets `websocket_pb2.py` (no `_grpc` file: `websocket.proto` has no service).

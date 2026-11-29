@@ -9,13 +9,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   GetStatusRequest,
   HalSystemStatus,
+  JogType,
+  LinuxCNCCommand,
   LinuxCNCStatus,
   TaskMode,
+  TaskState,
 } from '../browser';
 import {
   DEFAULT_MAX_BUFFERED_STREAM_MESSAGES,
   GrpcStatusCode,
   LinuxCNCWebSocketClient,
+  OUTGOING_BUFFER_THRESHOLD_BYTES,
+  OUTGOING_QUEUE_POLL_INTERVAL_MS,
   WEBSOCKET_SUBPROTOCOL,
   WebSocketLike,
   WebSocketRpcError,
@@ -33,6 +38,8 @@ class FakeWebSocket implements WebSocketLike {
   readyState = 0;
   readonly sentFrames: ClientFrame[] = [];
   readonly closeCalls: Array<{ code?: number; reason?: string }> = [];
+  /** Runs inside send(), after the frame is recorded, as a reentrant adapter or listener could. */
+  duringSend: ((sentFrame: ClientFrame) => void) | undefined;
   private readonly listenersByType = new Map<string, SocketEventListener[]>();
 
   constructor(
@@ -52,7 +59,9 @@ class FakeWebSocket implements WebSocketLike {
     if (this.readyState !== 1) {
       throw new Error('InvalidStateError: send() while not open');
     }
-    this.sentFrames.push(ClientFrame.decode(data));
+    const sentFrame = ClientFrame.decode(data);
+    this.sentFrames.push(sentFrame);
+    this.duringSend?.(sentFrame);
   }
 
   close(code?: number, reason?: string): void {
@@ -513,6 +522,33 @@ describe('calls cancelled before the connection is open', () => {
     ]);
   });
 
+  it('a held call cancelled from inside send() on open is never sent', async () => {
+    const { client, socket } = connectingClient();
+    const firstCall = client.linuxcnc.getStatus();
+    const abortController = new AbortController();
+    const cancelledCall = client.linuxcnc.sendCommand(
+      { mdi: { command: 'G0 X10' } },
+      { signal: abortController.signal }
+    );
+    // The flush at open sends the first start; the adapter cancels the second meanwhile.
+    socket.duringSend = (sentFrame) => {
+      if (sentFrame.callId === 1) {
+        abortController.abort();
+      }
+    };
+    socket.acceptConnection();
+    await client.opened();
+    await expectRpcError(cancelledCall, GrpcStatusCode.CANCELLED);
+    expect(socket.sentFrames.map((frame) => [frame.callId, frame.start !== undefined ? 'start' : 'cancel'])).toEqual([
+      [1, 'start'],
+    ]);
+    const activeCallIds = [...(client as unknown as { activeCalls: Map<number, unknown> }).activeCalls.keys()];
+    expect(activeCallIds).toEqual([1]);
+    socket.deliverFrame({ callId: 1, message: encodedStatus(TaskMode.MODE_AUTO) });
+    socket.deliverFrame({ callId: 1, end: { statusCode: 0 } });
+    await firstCall;
+  });
+
   it('close() while connecting sends nothing, even if the socket opens late', async () => {
     const { client, socket } = connectingClient();
     const statusCall = client.linuxcnc.getStatus();
@@ -812,5 +848,253 @@ describe('the connection going away', () => {
     const error = await expectRpcError(statusCall, GrpcStatusCode.UNAVAILABLE);
     expect(error.details).toMatch(/could not be decoded/);
     expect(socket.closeCalls).toEqual([{ code: 4000, reason: 'protocol error' }]);
+  });
+});
+
+/** A FakeWebSocket with a bufferedAmount: send() adds the frame's size, as a browser does; a test lowers it. */
+class BufferingFakeWebSocket extends FakeWebSocket {
+  bufferedAmount = 0;
+
+  override send(data: Uint8Array): void {
+    super.send(data);
+    this.bufferedAmount += data.byteLength;
+  }
+}
+
+describe('the outgoing queue', () => {
+  const SEND_COMMAND = '/linuxcnc.LinuxCNCService/SendCommand';
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** An open client whose socket has a bufferedAmount, with fake timers. */
+  async function bufferingClient(): Promise<{ client: LinuxCNCWebSocketClient; socket: BufferingFakeWebSocket }> {
+    vi.useFakeTimers();
+    const client = new LinuxCNCWebSocketClient('ws://bridge.test', { WebSocket: BufferingFakeWebSocket });
+    const socket = FakeWebSocket.createdSockets[FakeWebSocket.createdSockets.length - 1] as BufferingFakeWebSocket;
+    socket.acceptConnection();
+    await client.opened();
+    return { client, socket };
+  }
+
+  /** Starts an upload larger than the threshold; the socket's buffer is then over it. */
+  function startLargeUpload(client: LinuxCNCWebSocketClient): Promise<unknown> {
+    const upload = client.linuxcnc.uploadFile({
+      filename: 'large.ngc',
+      content: 'G0 X0\n'.repeat(Math.ceil((OUTGOING_BUFFER_THRESHOLD_BYTES + 1024) / 6)),
+    });
+    upload.catch(() => {});
+    return upload;
+  }
+
+  function describeSent(socket: FakeWebSocket): string[] {
+    return socket.sentFrames.map((frame) => {
+      if (frame.cancel !== undefined) {
+        return `cancel ${frame.callId}`;
+      }
+      const method = frame.start?.method ?? '';
+      if (method !== SEND_COMMAND) {
+        return method.slice(method.lastIndexOf('/') + 1);
+      }
+      const command = LinuxCNCCommand.decode(frame.start?.request ?? new Uint8Array());
+      return command.jog !== undefined
+        ? `jog ${command.jog.type === JogType.JOG_STOP ? 'stop' : 'start'}`
+        : command.state !== undefined
+          ? 'estop'
+          : 'other command';
+    });
+  }
+
+  it('is 256 KiB', () => {
+    expect(OUTGOING_BUFFER_THRESHOLD_BYTES).toBe(256 * 1024);
+  });
+
+  it('a stop goes ahead of what waits, and takes out the commands it overtakes, unsent', async () => {
+    const { client, socket } = await bufferingClient();
+    startLargeUpload(client);
+    expect(socket.bufferedAmount).toBeGreaterThanOrEqual(OUTGOING_BUFFER_THRESHOLD_BYTES);
+    const statusCall = client.linuxcnc.getStatus();
+    statusCall.catch(() => {});
+    const jogStart = client.linuxcnc.sendCommand({ jog: { type: JogType.JOG_CONTINUOUS, index: 0, velocity: 1 } });
+    const halCommand = client.hal.sendCommand({});
+    halCommand.catch(() => {});
+    const jogStop = client.linuxcnc.sendCommand({ jog: { type: JogType.JOG_STOP, index: 0 } });
+    jogStop.catch(() => {});
+    expect(describeSent(socket)).toEqual(['UploadFile']);
+
+    // The jog start was never sent: the server would have run it after the stop.
+    const overtaken = await expectRpcError(jogStart, GrpcStatusCode.ABORTED);
+    expect(overtaken.details).toMatch(/not sent/);
+    const activeCallIds = [...(client as unknown as { activeCalls: Map<number, unknown> }).activeCalls.keys()];
+    expect(activeCallIds.sort()).toEqual([1, 2, 4, 5]);
+
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
+    expect(describeSent(socket)).toEqual(['UploadFile', 'jog stop', 'GetStatus', 'SendCommand']);
+    expect(socket.sentFrames.map((frame) => frame.callId)).toEqual([1, 5, 2, 4]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a cancel goes ahead of what waits', async () => {
+    const { client, socket } = await bufferingClient();
+    const statusStream = client.linuxcnc.streamStatus();
+    startLargeUpload(client);
+    const statusCall = client.linuxcnc.getStatus();
+    statusCall.catch(() => {});
+    statusStream.cancel();
+    expect(describeSent(socket)).toEqual(['StreamStatus', 'UploadFile']);
+
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
+    expect(describeSent(socket)).toEqual(['StreamStatus', 'UploadFile', 'cancel 1', 'GetStatus']);
+  });
+
+  it('a call cancelled while its start waits is never sent, and its id is free again', async () => {
+    const { client, socket } = await bufferingClient();
+    startLargeUpload(client);
+    const abortController = new AbortController();
+    const statusCall = client.linuxcnc.getStatus({}, { signal: abortController.signal });
+    abortController.abort();
+    await expectRpcError(statusCall, GrpcStatusCode.CANCELLED);
+    expect(vi.getTimerCount()).toBe(1);
+
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
+    expect(describeSent(socket)).toEqual(['UploadFile']);
+    expect(vi.getTimerCount()).toBe(0);
+    const activeCallIds = [...(client as unknown as { activeCalls: Map<number, unknown> }).activeCalls.keys()];
+    expect(activeCallIds).toEqual([1]);
+  });
+
+  it('keeps the order among stops and among the other frames, and takes out nothing but commands', async () => {
+    const { client, socket } = await bufferingClient();
+    startLargeUpload(client);
+    for (const call of [
+      client.linuxcnc.getStatus(),
+      client.linuxcnc.waitComplete(),
+      client.linuxcnc.sendCommand({ jog: { type: JogType.JOG_STOP, index: 0 } }),
+      client.linuxcnc.listFiles(),
+      client.linuxcnc.sendCommand({ state: { state: TaskState.STATE_ESTOP } }),
+      client.hal.getSystemStatus(),
+    ]) {
+      call.catch(() => {});
+    }
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
+    expect(describeSent(socket)).toEqual([
+      'UploadFile',
+      'jog stop',
+      'estop',
+      'GetStatus',
+      'WaitComplete',
+      'ListFiles',
+      'GetSystemStatus',
+    ]);
+  });
+
+  it('waits while bufferedAmount stays at the threshold, and polls only while frames wait', async () => {
+    const { client, socket } = await bufferingClient();
+    startLargeUpload(client);
+    client.linuxcnc.getStatus().catch(() => {});
+    client.linuxcnc.listFiles().catch(() => {});
+    socket.bufferedAmount = OUTGOING_BUFFER_THRESHOLD_BYTES;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS * 5);
+    expect(describeSent(socket)).toEqual(['UploadFile']);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Below the threshold one frame goes; it raises bufferedAmount over it again.
+    socket.bufferedAmount = OUTGOING_BUFFER_THRESHOLD_BYTES - 1;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
+    expect(describeSent(socket)).toEqual(['UploadFile', 'GetStatus']);
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
+    expect(describeSent(socket)).toEqual(['UploadFile', 'GetStatus', 'ListFiles']);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // With room, a call is sent at once, with no timer.
+    client.linuxcnc.getServerInfo().catch(() => {});
+    expect(describeSent(socket)).toHaveLength(4);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a stop with nothing waiting goes at once and takes out nothing', async () => {
+    const { client, socket } = await bufferingClient();
+    client.linuxcnc.sendCommand({ jog: { type: JogType.JOG_CONTINUOUS, index: 0, velocity: 1 } }).catch(() => {});
+    client.linuxcnc.sendCommand({ jog: { type: JogType.JOG_STOP, index: 0 } }).catch(() => {});
+    expect(describeSent(socket)).toEqual(['jog start', 'jog stop']);
+  });
+
+  it('while connecting, a stop goes first and takes out the commands held before it', async () => {
+    const { client, socket } = connectingClient();
+    const statusCall = client.linuxcnc.getStatus();
+    const mdiCall = client.linuxcnc.sendCommand({ mdi: { command: 'G0 X10' } });
+    const estopCall = client.linuxcnc.sendCommand({ state: { state: TaskState.STATE_ESTOP } });
+    await expectRpcError(mdiCall, GrpcStatusCode.ABORTED);
+    socket.acceptConnection();
+    await client.opened();
+    expect(describeSent(socket)).toEqual(['estop', 'GetStatus']);
+    statusCall.catch(() => {});
+    estopCall.catch(() => {});
+  });
+
+  it('when the connection closes, what waits is dropped, its calls fail and the timer stops', async () => {
+    const { client, socket } = await bufferingClient();
+    const upload = startLargeUpload(client);
+    const statusCall = client.linuxcnc.getStatus();
+    const jogStop = client.linuxcnc.sendCommand({ jog: { type: JogType.JOG_STOP, index: 0 } });
+    const statusStream = client.linuxcnc.streamStatus();
+    expect(vi.getTimerCount()).toBe(1);
+
+    socket.closeFromServer(1006);
+    await expectRpcError(statusCall, GrpcStatusCode.UNAVAILABLE);
+    await expectRpcError(jogStop, GrpcStatusCode.UNAVAILABLE);
+    await expectRpcError(upload, GrpcStatusCode.UNAVAILABLE);
+    await expectRpcError(statusStream[Symbol.asyncIterator]().next(), GrpcStatusCode.UNAVAILABLE);
+    expect(vi.getTimerCount()).toBe(0);
+    socket.readyState = 1;
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS * 3);
+    expect(describeSent(socket)).toEqual(['UploadFile']);
+  });
+
+  it('close() drops what waits and stops the timer', async () => {
+    const { client, socket } = await bufferingClient();
+    startLargeUpload(client);
+    const statusCall = client.linuxcnc.getStatus();
+    client.close();
+    await expectRpcError(statusCall, GrpcStatusCode.UNAVAILABLE);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(describeSent(socket)).toEqual(['UploadFile']);
+  });
+
+  it('an adapter without bufferedAmount gets every frame at once, as before', async () => {
+    vi.useFakeTimers();
+    const { client, socket } = connectedClient();
+    startLargeUpload(client);
+    client.linuxcnc.getStatus().catch(() => {});
+    client.linuxcnc.sendCommand({ mdi: { command: 'G0 X1' } }).catch(() => {});
+    client.linuxcnc.sendCommand({ jog: { type: JogType.JOG_STOP, index: 0 } }).catch(() => {});
+    expect(describeSent(socket)).toEqual(['UploadFile', 'GetStatus', 'other command', 'jog stop']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a call cancelled from inside send() while the queue drains is never sent', async () => {
+    const { client, socket } = await bufferingClient();
+    startLargeUpload(client);
+    const statusCall = client.linuxcnc.getStatus();
+    statusCall.catch(() => {});
+    const abortController = new AbortController();
+    const listCall = client.linuxcnc.listFiles({}, { signal: abortController.signal });
+    listCall.catch(() => {});
+    socket.duringSend = (sentFrame) => {
+      if (sentFrame.start?.method === '/linuxcnc.LinuxCNCService/GetStatus') {
+        abortController.abort();
+      }
+    };
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
+    await expectRpcError(listCall, GrpcStatusCode.CANCELLED);
+    expect(describeSent(socket)).toEqual(['UploadFile', 'GetStatus']);
   });
 });

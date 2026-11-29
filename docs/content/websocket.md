@@ -815,7 +815,8 @@ not exported.
   is `CallEnd.reason` (`'not-connected'`, `'linuxcnc-gone'`, or `''`, see
   [above](#why-linuxcnc-is-unavailable-callendreason)). Its `message` is
   `"<status name>: <details>"`.
-- Aborting a call rejects it with `CANCELLED` at once and sends a `cancel`.
+- Aborting a call rejects it with `CANCELLED` at once and sends a `cancel`
+  (nothing, if its `start` was still waiting in the client).
   A call that was already sent may have been carried out all the same. The
   client keeps the call's `call_id` until the server's `end` arrives, so it
   never starts a call with an id that is in use.
@@ -834,7 +835,8 @@ not exported.
   `maxBufferedStreamMessages` (both whole numbers of at least 1).
 - `client.opened()` resolves when the connection is open and rejects with
   `UNAVAILABLE` if it closes first. Calls made before that are sent once it
-  is open, and a call cancelled before then is never sent. `client.close()`
+  is open (in the order the outgoing queue below gives), and a call
+  cancelled before then is never sent. `client.close()`
   closes the connection with code 1000, and `client.isClosed` tells whether
   it is closed.
 - The client does not reconnect. When the connection closes, every running
@@ -845,8 +847,37 @@ not exported.
   `client.linuxcnc.sendCommand` it has received, and other unary calls if
   it gets to them within 5 seconds (see
   [When the connection ends](#when-the-connection-ends)).
+- The client hands a frame to the WebSocket only while the socket's
+  `bufferedAmount` is below `OUTGOING_BUFFER_THRESHOLD_BYTES` (256 KiB).
+  Otherwise the frame waits in the client's own outgoing queue, and so does
+  every frame made before the connection is open. The client checks
+  `bufferedAmount` again every `OUTGOING_QUEUE_POLL_INTERVAL_MS` (10 ms)
+  while frames wait, because a WebSocket has no event for its buffer
+  draining. It stops checking when the queue is empty or the connection
+  closes.
+  - A `cancel`, and the `start` of a `client.linuxcnc.sendCommand` that
+    only stops something, go ahead of the other waiting frames. The stops
+    are E-stop, machine off, jog stop, spindle off, and program abort or
+    pause: the server's list. Stops and cancels keep their order among
+    themselves, and so do the other frames.
+  - A stop that goes ahead of a waiting `client.linuxcnc.sendCommand` that
+    is not a stop takes that command out of the queue. Its call fails with
+    `ABORTED` ("... so this command was not sent"). Sent behind the stop,
+    the server would have carried it out after the stop, as it does with
+    any command that arrives after a stop (a jog start would keep moving).
+    No other call is taken out.
+  - A call cancelled while its `start` waits is never sent.
+  - When the connection closes, nothing still waiting is sent, and its calls
+    fail with `UNAVAILABLE` like the others.
+  - A WebSocket adapter without `bufferedAmount` gets every frame at once.
+  - **The bound:** a frame already handed to the WebSocket cannot be
+    overtaken. An `uploadFile` of a large file is one frame of up to
+    11,535,360 bytes (see [Limits](#limits)), and a stop made while the browser is still sending it waits
+    until it has gone, which on a slow link can take seconds. When a page
+    uploads large files over a slow link, open a second
+    `LinuxCNCWebSocketClient` and send its stops on that one.
 - If the WebSocket's `send()` throws (for a call's `start`, for a `cancel`,
-  or for the calls held until the open), the client ends the connection:
+  or for the frames that waited for the open), the client ends the connection:
   it sends nothing more, closes the socket with code 4001, and fails
   `opened()` (if it had not resolved) and every call with `UNAVAILABLE`
   ("Sending on the WebSocket connection failed: ..."). A call being
