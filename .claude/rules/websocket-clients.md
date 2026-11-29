@@ -79,7 +79,12 @@ paths:
     `ValueError`, a non-number (a bool included) `TypeError`, otherwise rounded up to whole
     ms and clamped at `MAX_TIMEOUT_MILLISECONDS` (2^32 - 1, 49.7 days); the local deadlines
     are computed from the number sent, so a huge timeout never makes a wait no thread can
-    do (`TestLargeTimeout`). With a timeout the call is given up locally
+    do (`TestLargeTimeout`). `wait_for_headers(timeout)` and the constructor's `open_timeout`
+    (checked before anything is built) go through the same rules, `_checked_timeout_seconds`
+    (seconds, `None` for no limit, clamped at the same maximum), and `_wait_on` refuses a
+    NaN `until`: `min()` with NaN hides the call deadline, and `Condition.wait(nan)` returns
+    at once, so such a wait would spin for ever (`TestOpenTimeoutChecked`,
+    `TestWaitForHeadersDeadline`). With a timeout the call is given up locally
     `LOCAL_DEADLINE_MARGIN_SECONDS` (1.0) after it (`DEADLINE_EXCEEDED`, and the call is
     handed to the canceller, as `_abandon_call` does; `_give_up_locally` sends nothing in the
     caller's thread, `TestLocalDeadlineDuringAClosingHandshake`), so the server's own
@@ -126,6 +131,15 @@ paths:
     same moment is dropped too), also for a stream that had already ended (an overflowed
     one). An overflowed stream that is still being read keeps its backlog: overflow sets
     `abandoned`, not `reader_gone`. `TestDroppedStreamMemory`.
+  - **A stream message that does not decode** (`WebSocketStream._fail_undecodable_message`)
+    ends the stream as the browser client does: `_abandon_call` with `INTERNAL` "Could not
+    decode a response message: ..." (unread messages let go, the cancel queued for the
+    canceller), that error is raised and the next `__next__` raises `StopIteration`. The id
+    stays taken until the server's `end`. A call whose `end` already arrived (OK or not)
+    still raises `INTERNAL`, since the browser decodes on arrival; `_send_cancel` sends
+    nothing for it. `TestUndecodableStreamMessage`. A unary response that does not decode raises
+    the same `INTERNAL` error once the call ended OK (nothing to cancel then;
+    `test_undecodable_unary_response_fails_with_internal`).
   - **A unary call must end OK with exactly one message**, as in the browser client.
     `_PendingCall(is_unary=True)` counts every message in `response_message_count` as it
     arrives, keeps the first and drops the rest, and never overflows; `call_unary` raises

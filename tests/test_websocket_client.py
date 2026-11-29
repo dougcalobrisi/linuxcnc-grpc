@@ -929,6 +929,66 @@ class TestWaitForHeadersDeadline:
             assert stream.wait_for_headers(0.1) is False
             assert server.kinds_received() == ["start"]
 
+    @pytest.mark.parametrize(
+        ("bad_timeout", "expected_error"),
+        [
+            (float("nan"), ValueError),
+            (-1, ValueError),
+            (-0.5, ValueError),
+            (-(10**1000), ValueError),
+            (True, TypeError),
+            ("1", TypeError),
+        ],
+    )
+    def test_wait_for_headers_refuses_a_timeout_a_call_would_refuse(
+        self, scripted_server, bad_timeout, expected_error
+    ):
+        """
+        NaN would hide the call's deadline and make the wait spin for ever;
+        the others are refused by a call's timeout too.
+        """
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test, timeout=30)
+
+            outcome_kind, headers_error = outcome_within(
+                PROMPT_SECONDS, lambda: stream.wait_for_headers(bad_timeout)
+            )
+
+            assert outcome_kind == "raised"
+            assert type(headers_error) is expected_error
+            # The stream itself is untouched.
+            assert not stream._pending_call.is_over
+            assert stream.wait_for_headers(0.05) is False
+
+    def test_wait_for_headers_with_a_nan_timeout_still_ends_at_the_call_deadline(
+        self, scripted_server, monkeypatch
+    ):
+        """The NaN refused before any wait, not after the call deadline was hidden."""
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 0.2)
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test, timeout=0.2)
+            with pytest.raises(ValueError):
+                stream.wait_for_headers(float("nan"))
+
+            outcome_kind, headers_error = outcome_within(
+                PROMPT_SECONDS, lambda: stream.wait_for_headers(None)
+            )
+            assert outcome_kind == "raised"
+            assert headers_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+
+    def test_wait_on_refuses_to_wait_until_nan(self):
+        condition = threading.Condition()
+
+        def wait_until_nan():
+            with condition:
+                return websocket_client._wait_on(condition, lambda: False, float("nan"))
+
+        outcome_kind, wait_error = outcome_within(PROMPT_SECONDS, wait_until_nan)
+        assert outcome_kind == "raised"
+        assert isinstance(wait_error, ValueError)
+
     def test_two_waiters_at_the_timeout_wait_on_until_the_local_deadline(
         self, scripted_server, monkeypatch
     ):
@@ -1133,6 +1193,160 @@ class TestLargeTimeout:
             assert call_error.code is grpc.StatusCode.UNAVAILABLE
 
 
+    def test_wait_for_headers_with_an_integer_beyond_a_float_waits_until_the_connection_ends(
+        self, scripted_server
+    ):
+        """An int too large for a float counts as the longest timeout, not an OverflowError."""
+        server = scripted_server(reads_and_never_answers)
+        websocket_client_under_test = WebSocketClient(server.url)
+        try:
+            stream = start_status_stream(websocket_client_under_test)
+            waiting_for_headers = BackgroundCall(lambda: stream.wait_for_headers(10**1000))
+            time.sleep(0.3)
+            assert waiting_for_headers.is_running(), waiting_for_headers.outcome
+        finally:
+            websocket_client_under_test.close()
+
+        outcome_kind, call_error = waiting_for_headers.result_within(STEP_TIMEOUT_SECONDS)
+        assert outcome_kind == "raised"
+        assert isinstance(call_error, WebSocketRpcError)
+        assert call_error.code is grpc.StatusCode.UNAVAILABLE
+
+    def test_huge_open_timeout_opens_the_connection(self, scripted_server):
+        server = scripted_server(reads_and_never_answers)
+        for open_timeout in (10**1000, HUGE_TIMEOUT_SECONDS, float("inf"), None):
+            with WebSocketClient(server.url, open_timeout=open_timeout) as websocket_client_under_test:
+                stream = start_status_stream(websocket_client_under_test)
+                assert stream.wait_for_headers(0.05) is False
+
+
+class TestOpenTimeoutChecked:
+    @pytest.mark.parametrize(
+        ("bad_open_timeout", "expected_error"),
+        [
+            (float("nan"), ValueError),
+            (-1, ValueError),
+            (-(10**1000), ValueError),
+            (True, TypeError),
+            ("10", TypeError),
+        ],
+    )
+    def test_bad_open_timeout_is_refused_before_anything_is_built(
+        self, no_threads_left_behind, monkeypatch, bad_open_timeout, expected_error
+    ):
+        def connect_that_must_not_run(*connect_arguments, **connect_options):
+            raise AssertionError("a connection was begun")
+
+        monkeypatch.setattr(websocket_client, "connect_websocket", connect_that_must_not_run)
+        with pytest.raises(expected_error) as open_error:
+            WebSocketClient("ws://127.0.0.1:9", open_timeout=bad_open_timeout)
+        assert "open_timeout" in str(open_error.value)
+        assert client_thread_names() == []
+
+
+# A field 1 that says 5 bytes follow, with 2 there: no message parses it.
+UNDECODABLE_MESSAGE_BYTES = b"\x0a\x05ab"
+
+
+def answers_with_an_undecodable_message(end_the_call):
+    """
+    Answers the first `start` with headers, a message that does not parse
+    and a good one; with `end_the_call`, ends the call OK too. Then reads
+    frames until the client leaves.
+    """
+    def handler(scripted_server, websocket):
+        start_frame = scripted_server.read_client_frame(websocket)
+        call_id = start_frame.call_id
+        send_server_frame(websocket, call_id=call_id, headers=websocket_pb2.CallHeaders())
+        send_server_frame(websocket, call_id=call_id, message=UNDECODABLE_MESSAGE_BYTES)
+        send_server_frame(
+            websocket,
+            call_id=call_id,
+            message=linuxcnc_pb2.LinuxCNCStatus().SerializeToString(),
+        )
+        if end_the_call:
+            send_server_frame(websocket, call_id=call_id, end=end_of_call())
+        reads_and_never_answers(scripted_server, websocket)
+
+    return handler
+
+
+class TestUndecodableStreamMessage:
+    def test_undecodable_message_fails_the_stream_with_internal_and_cancels_it(
+        self, scripted_server
+    ):
+        server = scripted_server(answers_with_an_undecodable_message(end_the_call=False))
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test)
+            assert stream.wait_for_headers(STEP_TIMEOUT_SECONDS) is True
+            pending_call = stream._pending_call
+            # Both messages are with the client before the first is read.
+            assert wait_until(lambda: len(pending_call._buffered_messages) == 2)
+
+            with pytest.raises(WebSocketRpcError) as stream_error:
+                next(stream)
+
+            assert stream_error.value.code is grpc.StatusCode.INTERNAL
+            assert stream_error.value.details.startswith("Could not decode a response message: ")
+            assert wait_until(lambda: server.kinds_received() == ["start", "cancel"])
+            assert server.frames_received[1].call_id == pending_call.call_id
+            # The good message after it is let go, and the iteration is over.
+            assert len(pending_call._buffered_messages) == 0
+            with pytest.raises(StopIteration):
+                next(stream)
+            # The id stays taken until the server's `end`.
+            assert websocket_client_under_test._pending_calls_by_id[pending_call.call_id] is (
+                pending_call
+            )
+            send_server_frame(
+                server.connection,
+                call_id=pending_call.call_id,
+                end=end_of_call(grpc.StatusCode.CANCELLED),
+            )
+            assert wait_until(lambda: websocket_client_under_test._pending_calls_by_id == {})
+            with pytest.raises(StopIteration):
+                next(stream)
+
+    def test_undecodable_unary_response_fails_with_internal(self, scripted_server):
+        def answers_with_one_undecodable_message(scripted_server, websocket):
+            call_id = scripted_server.read_client_frame(websocket).call_id
+            send_server_frame(websocket, call_id=call_id, headers=websocket_pb2.CallHeaders())
+            send_server_frame(websocket, call_id=call_id, message=UNDECODABLE_MESSAGE_BYTES)
+            send_server_frame(websocket, call_id=call_id, end=end_of_call())
+            reads_and_never_answers(scripted_server, websocket)
+
+        server = scripted_server(answers_with_one_undecodable_message)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            with pytest.raises(WebSocketRpcError) as call_error:
+                get_status_through(websocket_client_under_test, timeout=STEP_TIMEOUT_SECONDS)
+
+            assert call_error.value.code is grpc.StatusCode.INTERNAL
+            assert call_error.value.details.startswith("Could not decode a response message: ")
+            assert websocket_client_under_test._pending_calls_by_id == {}
+            # The call had ended: no cancel goes out for it, and the client works on.
+            time.sleep(0.2)
+            assert server.kinds_received() == ["start"]
+
+    def test_undecodable_message_of_a_call_that_ended_ok_still_fails_it(
+        self, scripted_server
+    ):
+        """The browser decodes on arrival, so the end cannot hide the error there either."""
+        server = scripted_server(answers_with_an_undecodable_message(end_the_call=True))
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test)
+            assert wait_until(lambda: stream._pending_call.is_over)
+
+            with pytest.raises(WebSocketRpcError) as stream_error:
+                next(stream)
+
+            assert stream_error.value.code is grpc.StatusCode.INTERNAL
+            with pytest.raises(StopIteration):
+                next(stream)
+            # The call had ended: no cancel goes out for it.
+            time.sleep(0.2)
+            assert server.kinds_received() == ["start"]
+
+
 class TestCloseFallback:
     def test_close_shuts_the_socket_down_when_the_closing_handshake_does_not_return(
         self, scripted_server, monkeypatch
@@ -1205,6 +1419,27 @@ class TestTimeoutToMilliseconds:
     def test_negative_integer_beyond_the_range_of_a_float_is_refused(self):
         with pytest.raises(ValueError):
             websocket_client.timeout_to_milliseconds(-(10**1000))
+
+    @pytest.mark.parametrize("bad_timeout", [True, False, "1", b"1", [1]])
+    def test_what_is_not_a_number_is_refused_with_type_error(self, bad_timeout):
+        with pytest.raises(TypeError):
+            websocket_client.timeout_to_milliseconds(bad_timeout)
+
+    @pytest.mark.parametrize(
+        ("timeout", "expected_seconds"),
+        [
+            (None, None),
+            (float("inf"), None),
+            (0, 0),
+            (2.5, 2.5),
+            (10**1000, websocket_client.MAX_TIMEOUT_MILLISECONDS / 1000.0),
+            (1e300, websocket_client.MAX_TIMEOUT_MILLISECONDS / 1000.0),
+        ],
+    )
+    def test_checked_timeout_seconds_follows_the_call_timeout_rules(
+        self, timeout, expected_seconds
+    ):
+        assert websocket_client._checked_timeout_seconds(timeout) == expected_seconds
 
     @pytest.mark.parametrize(
         ("timeout", "expected_milliseconds"),

@@ -650,7 +650,9 @@ needs the `websocket` extra.
   variable at it.
   - `origin` sets the `Origin` header, which is needed only to be treated as
     a web page by a server with an origin list.
-  - `open_timeout` is in seconds.
+  - `open_timeout` is in seconds, checked as a call's `timeout` is (below):
+    `None` or infinity waits without a limit, and a bad value raises before
+    anything is opened.
   - `max_message_bytes` is the largest message accepted from the server and
     the largest the client sends. The default is the bridge's own limit.
   - `proxy=True` uses the proxy the environment configures for the address
@@ -720,7 +722,9 @@ needs the `websocket` extra.
 - `wait_for_headers(timeout=None)` returns `True` once the `headers` frame
   has arrived, and `False` if `timeout` seconds pass first or the stream
   ended normally without headers. If the stream failed before any headers it
-  raises that error. The wait also ends at the call's own deadline (its
+  raises that error. `timeout` follows the rules of a call's `timeout`:
+  `None` or infinity waits without a limit, a negative number or NaN raises
+  `ValueError` and anything else that is not a number `TypeError`. The wait also ends at the call's own deadline (its
   timeout plus one second): the call then fails with `DEADLINE_EXCEEDED` and
   is cancelled, as iterating it would. For `StreamErrors`, `True` means the
   subscription is in place.
@@ -728,6 +732,11 @@ needs the `websocket` extra.
   (`max_buffered_stream_messages` for the client, `max_buffered_messages` for
   one call). When one more arrives, the call is cancelled and the iteration
   raises `RESOURCE_EXHAUSTED` after the responses it kept.
+- A stream response that does not decode as the response type cancels the
+  call: the iteration raises `INTERNAL` ("Could not decode a response
+  message: ...") and then ends, and the responses after it are let go, as in
+  the browser client. A unary response that does not decode raises the same
+  `INTERNAL` error.
 - A unary call that ends OK with no response message, or with more than
   one, fails with `INTERNAL` ("A unary call ended with N response messages
   instead of one"), as in the browser client. The bridge never sends more

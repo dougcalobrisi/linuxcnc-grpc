@@ -120,6 +120,39 @@ class WebSocketRpcError(Exception):
         return (type(self), (self.code, self.details, self.reason))
 
 
+def _checked_timeout_seconds(timeout, argument_name: str = "timeout"):
+    """
+    `timeout` in seconds, checked: None for no limit, else at most
+    `MAX_TIMEOUT_MILLISECONDS` / 1000 (49.7 days), an int or a float.
+
+    The rules of every timeout of the client: None and infinity mean no
+    limit, and a longer timeout counts as the longest. So a deadline made
+    from it is always one a thread can wait for.
+
+    Raises:
+        TypeError: `timeout` is not a number (a bool is not one).
+        ValueError: `timeout` is negative or NaN.
+    """
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError(f"{argument_name} must be a number of seconds or None, not {timeout!r}")
+    if isinstance(timeout, int):
+        # Before the float checks: an int beyond the range of a float makes
+        # them raise OverflowError. Comparing it with a float does not.
+        if timeout < 0:
+            # Without the value: the text of a huge int is refused too.
+            raise ValueError(f"{argument_name} must not be negative")
+        return min(timeout, MAX_TIMEOUT_MILLISECONDS / 1000.0)
+    if math.isnan(timeout):
+        raise ValueError(f"{argument_name} must be a number of seconds or None, not NaN")
+    if timeout < 0:
+        raise ValueError(f"{argument_name} must not be negative: {timeout!r}")
+    if math.isinf(timeout):
+        return None
+    return min(timeout, MAX_TIMEOUT_MILLISECONDS / 1000.0)
+
+
 def timeout_to_milliseconds(timeout) -> int | None:
     """
     The `timeout_ms` to send for a `timeout` in seconds, or None for no deadline.
@@ -129,28 +162,17 @@ def timeout_to_milliseconds(timeout) -> int | None:
     that (49.7 days).
 
     Raises:
+        TypeError: `timeout` is not a number (a bool is not one).
         ValueError: `timeout` is negative or not a number (NaN).
     """
-    if timeout is None:
+    timeout_seconds = _checked_timeout_seconds(timeout)
+    if timeout_seconds is None:
         return None
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        raise TypeError(f"timeout must be a number of seconds or None, not {timeout!r}")
-    if isinstance(timeout, int):
-        # Before the float checks: an int beyond the range of a float makes
-        # them raise OverflowError.
-        if timeout < 0:
-            # Without the value: the text of a huge int is refused too.
-            raise ValueError("timeout must not be negative")
-        return min(timeout * 1000, MAX_TIMEOUT_MILLISECONDS)
-    if math.isnan(timeout):
-        raise ValueError("timeout must be a number of seconds or None, not NaN")
-    if timeout < 0:
-        raise ValueError(f"timeout must not be negative: {timeout!r}")
-    if math.isinf(timeout):
-        return None
-    if timeout >= MAX_TIMEOUT_MILLISECONDS / 1000.0:
+    if isinstance(timeout_seconds, int):
+        return timeout_seconds * 1000
+    if timeout_seconds >= MAX_TIMEOUT_MILLISECONDS / 1000.0:
         return MAX_TIMEOUT_MILLISECONDS
-    return math.ceil(timeout * 1000)
+    return math.ceil(timeout_seconds * 1000)
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -198,6 +220,10 @@ def _wait_on(condition: threading.Condition, is_done, until: float | None) -> bo
     Each single wait is at most `threading.TIMEOUT_MAX`: a longer one raises
     OverflowError ("timestamp out of range for platform time_t").
     """
+    if until is not None and math.isnan(until):
+        # `seconds_left <= 0` would never be true, and `wait(nan)` returns
+        # at once: a wait that never ends, at full CPU.
+        raise ValueError("A wait cannot end at NaN")
     while not is_done():
         if until is None:
             condition.wait()
@@ -547,6 +573,10 @@ class WebSocketStream:
     Messages the caller has not read yet are kept up to a limit (see
     `WebSocketClient`). When one more arrives the call is cancelled, and
     iteration raises RESOURCE_EXHAUSTED after the messages that were kept.
+
+    A message that does not decode as the response type cancels the call:
+    iteration raises INTERNAL "Could not decode a response message: ..."
+    and then ends, and the messages after it are let go.
     """
 
     def __init__(self, client, pending_call: _PendingCall, response_type):
@@ -573,7 +603,10 @@ class WebSocketStream:
                 continue
             frame_kind, payload = received_frame
             if frame_kind == _FRAME_MESSAGE:
-                return self._response_type.FromString(payload)
+                try:
+                    return self._response_type.FromString(payload)
+                except DecodeError as decode_error:
+                    raise self._fail_undecodable_message(decode_error) from decode_error
             status_code, status_message, reason = payload
             with self._end_lock:
                 end_already_reported = self._end_reported
@@ -581,6 +614,21 @@ class WebSocketStream:
             if end_already_reported or status_code is grpc.StatusCode.OK:
                 raise StopIteration
             raise WebSocketRpcError(status_code, status_message, reason)
+
+    def _fail_undecodable_message(self, decode_error: DecodeError) -> WebSocketRpcError:
+        """
+        A response message does not decode: end the stream with INTERNAL, as
+        the browser client does, and have the server cancel it. Returns the
+        error to raise; the iteration ends after it.
+
+        The call id stays taken until the server's `end`, as for any call
+        given up (`WebSocketClient._abandon_call`).
+        """
+        details = f"Could not decode a response message: {decode_error}"
+        self._client._abandon_call(self._pending_call, details, grpc.StatusCode.INTERNAL)
+        with self._end_lock:
+            self._end_reported = True
+        return WebSocketRpcError(grpc.StatusCode.INTERNAL, details)
 
     def wait_for_headers(self, timeout: float | None = None) -> bool:
         """
@@ -600,8 +648,13 @@ class WebSocketStream:
                 headers (a stream that fails at once never sends them), or
                 its deadline passed. The same error is raised again when the
                 stream is iterated.
+            TypeError, ValueError: `timeout` is not a number of seconds, is
+                negative or is NaN, as for a call's timeout (see
+                `timeout_to_milliseconds`). None or infinity waits without a
+                limit, and one longer than 49.7 days counts as that.
         """
-        wait_ends_at = None if timeout is None else time.monotonic() + timeout
+        timeout_seconds = _checked_timeout_seconds(timeout)
+        wait_ends_at = None if timeout_seconds is None else time.monotonic() + timeout_seconds
         while True:
             call_deadline = self._pending_call.wait_deadline
             headers_or_final_status = self._pending_call.wait_for_headers(
@@ -641,7 +694,10 @@ class WebSocketClient:
         url: The bridge's address, e.g. "ws://192.168.1.50:8080".
         origin: Value for the `Origin` header. Not needed unless the server
             restricts origins and should treat this client as a web page.
-        open_timeout: Seconds to wait for the connection to open.
+        open_timeout: Seconds to wait for the connection to open. None or
+            infinity waits without a limit. Checked as a call's timeout is:
+            TypeError for what is not a number, ValueError for a negative
+            number or NaN.
         max_message_bytes: Largest message accepted from the server, and the
             largest this client sends: a request that would make a larger
             WebSocket message fails with RESOURCE_EXHAUSTED and is not sent.
@@ -667,6 +723,8 @@ class WebSocketClient:
         max_buffered_stream_messages: int | None = None,
         proxy: str | bool | None = True,
     ):
+        # Checked before anything is built, by the rules of a call's timeout.
+        open_timeout = _checked_timeout_seconds(open_timeout, "open_timeout")
         self._max_message_bytes = max_message_bytes
         if max_buffered_stream_messages is None:
             max_buffered_stream_messages = DEFAULT_MAX_BUFFERED_STREAM_MESSAGES
@@ -918,7 +976,15 @@ class WebSocketClient:
                         f"A unary call ended with {response_message_count} response "
                         f"messages instead of one",
                     )
-                return response_type.FromString(response_bytes)
+                try:
+                    return response_type.FromString(response_bytes)
+                except DecodeError as decode_error:
+                    # As for a stream and in the browser client. The call
+                    # has ended, so there is nothing to cancel.
+                    raise WebSocketRpcError(
+                        grpc.StatusCode.INTERNAL,
+                        f"Could not decode a response message: {decode_error}",
+                    ) from decode_error
         except BaseException:
             for sent_call in sent_calls:
                 if not sent_call.is_over:
@@ -1305,15 +1371,22 @@ class WebSocketClient:
         pending_call.abandoned = True
         self._calls_to_cancel.put(pending_call)
 
-    def _abandon_call(self, pending_call: _PendingCall, details: str) -> None:
+    def _abandon_call(
+        self,
+        pending_call: _PendingCall,
+        details: str,
+        status_code: grpc.StatusCode = grpc.StatusCode.CANCELLED,
+    ) -> None:
         """
-        The caller left a call that was sent (an interrupt, say): end it for
-        the caller with CANCELLED and have the canceller thread cancel it.
-        Takes no lock and sends nothing in the interrupted thread. Nobody
-        reads the call's messages any more, so they are let go.
+        The caller left a call that was sent (an interrupt, say, or a stream
+        message that does not decode): end it for the caller with
+        `status_code` and have the canceller thread cancel it. Takes no lock
+        and sends nothing in the caller's thread. Nobody reads the call's
+        messages any more, so they are let go. A call whose `end` already
+        arrived keeps that status, and no cancel goes out for it.
         """
         pending_call.let_go_of_unread_messages()
-        pending_call.finish(grpc.StatusCode.CANCELLED, details)
+        pending_call.finish(status_code, details)
         self._calls_to_cancel.put(pending_call)
 
     def _send_cancel(self, pending_call: _PendingCall, start_may_be_queued: bool = False) -> None:
