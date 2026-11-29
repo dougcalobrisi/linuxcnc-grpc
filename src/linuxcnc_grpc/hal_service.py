@@ -155,6 +155,13 @@ def watch_for_cancellation(context: grpc.ServicerContext) -> threading.Event:
     return cancelled
 
 
+# The service needs LinuxCNC 2.9 or newer (see HalServiceServicer.__init__).
+HAL_NOT_SUPPORTED_MESSAGE = (
+    "LinuxCNC 2.9 or newer is required: this LinuxCNC's hal module has no "
+    "get_info_pins, get_info_signals or get_info_params (LinuxCNC 2.8 and older)"
+)
+
+
 class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
     """
     gRPC servicer for HAL introspection operations.
@@ -189,6 +196,14 @@ class HalServiceServicer(hal_pb2_grpc.HalServiceServicer):
         # found gone so they end at once.
         self._stream_wake_events: set[threading.Event] = set()
         self._stream_wake_events_lock = threading.Lock()
+
+        # LinuxCNC 2.8's hal module has none of the get_info_* listings this
+        # service is built on; checked before a component is made, so a 2.8
+        # machine is told so instead of seeing an attribute error.
+        if not all(
+            hasattr(hal, listing) for listing in ("get_info_pins", "get_info_signals", "get_info_params")
+        ):
+            raise RuntimeError(HAL_NOT_SUPPORTED_MESSAGE)
 
         # Create a HAL component for introspection access
         # HAL requires a component to be created before calling get_info_* functions

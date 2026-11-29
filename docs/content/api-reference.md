@@ -119,7 +119,7 @@ rpc GetStatus(GetStatusRequest) returns (LinuxCNCStatus)
 | `tool` | ToolStatus | Tool table and current tool. `tool_table` leaves out empty slots; see [ToolEntry](#toolentry) for how to find the tool `pocket_prepped` refers to |
 | `io` | IOStatus | Digital/analog I/O state |
 | `gcode` | GCodeStatus | Active G-codes and M-codes |
-| `limits` | LimitStatus | Limit switch states. `limit_flags` and `homed` have one entry for each joint the machine has. `misc_error` carries LinuxCNC's misc error inputs; its length is that of LinuxCNC's own array, not the joint count, and it is empty on LinuxCNC 2.8 |
+| `limits` | LimitStatus | Limit switch states. `limit_flags` and `homed` have one entry for each joint the machine has. `misc_error` carries LinuxCNC's misc error inputs; its length is that of LinuxCNC's own array, not the joint count |
 | `errors` | ErrorMessage[] | The most recent messages the server has read from LinuxCNC's error channel (at most 20, oldest first). Filled all the time when the server reads in `always` mode (the default's choice on a machine without a listed GUI); with `on-demand` only with what was read while a `StreamErrors` client was connected; empty with `off`. See [StreamErrors](#streamerrors) and `GetServerInfo.error_channel_mode` |
 
 LinuxCNC's own status always has 16 joint entries and 8 spindle entries,
@@ -186,11 +186,11 @@ rpc SendCommand(LinuxCNCCommand) returns (CommandResponse)
 | Field | Type | Description |
 |-------|------|-------------|
 | `serial` | int32 | The request's `serial`, or one from the server's own counter if the request left it at 0 (the counter wraps to 1 after 2147483647). A label only: it is not LinuxCNC's serial (don't compare it with `echo_serial_number`) and `WaitComplete` ignores it |
-| `status` | RcsStatus | `RCS_DONE` if the command was dispatched. `RCS_ERROR` if the server rejected it, a LinuxCNC call failed, LinuxCNC did not take the command or the server's command helper process was lost with it; a command made of several LinuxCNC messages may then be partly sent (see [`RCS_ERROR` from `SendCommand`](server.md#rcs_error-from-sendcommand)) |
+| `status` | RcsStatus | `RCS_DONE` if the command was dispatched (a stop is answered the same way, once its LinuxCNC call has returned). `RCS_ERROR` if the server rejected it, refused it because of a stop (see [Stops](#stops)), a LinuxCNC call failed, LinuxCNC did not take the command or the server's command helper process was lost with it; a command made of several LinuxCNC messages may then be partly sent (see [`RCS_ERROR` from `SendCommand`](server.md#rcs_error-from-sendcommand)) |
 | `error_message` | string | Error details if status is RCS_ERROR |
-| `linuxcnc_serial` | optional int32 | LinuxCNC's own serial for the command. Set when the command was dispatched. It identifies the command LinuxCNC was given; it is not proof that the task received it or finished it. Pass it to [WaitComplete](#waitcomplete), or compare it with `task.echo_serial_number` in the status, to follow the command and confirm it (see [Command and Error Semantics](server.md#linuxcnc_serial-identifies-the-command-to-linuxcnc)). For a command sent as several LinuxCNC messages it is the serial of the last one LinuxCNC took. Unset whenever `status` is `RCS_ERROR` (also when part of the command was sent), or if the LinuxCNC bindings on the server don't expose the serial (they do in 2.8, 2.9 and master) |
-| `acknowledged` | optional bool | Whether LinuxCNC's task had taken the command when the send returned. `true`: the task had echoed `linuxcnc_serial`. `false`: the command was written to LinuxCNC's command queue, but the task had not echoed it after LinuxCNC's own wait of about 5 seconds, so the task is not answering; the command is not withdrawn and runs when the task runs again, unless that LinuxCNC is shut down or restarted meanwhile. Unset when nothing was dispatched, when the bindings on the server don't expose the serial, when the server's status poll right after the send failed, when the server's status turned out to belong to another LinuxCNC than the one that took the command (the server then stops, see [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)), and from a 1.0 server. It does not change `status`. For a command sent as several LinuxCNC messages it describes the last one. See [A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond) |
-| `not_sent` | bool | With `RCS_ERROR`: `true` when the server is certain nothing was written to LinuxCNC for this request (it rejected the request, dropped it while it waited its turn, could not start its command helper, or LinuxCNC took none of its messages), so sending it again cannot run it twice. `false` means the server cannot rule out that something was written (a failure during a send, a command of several messages that failed part-way, the command helper lost with the command), and is what a 1.0 server always sends |
+| `linuxcnc_serial` | optional int32 | LinuxCNC's own serial for the command. Set when the command was dispatched. It identifies the command LinuxCNC was given; it is not proof that the task received it or finished it. Pass it to [WaitComplete](#waitcomplete), or compare it with `task.echo_serial_number` in the status, to follow the command and confirm it (see [Command and Error Semantics](server.md#linuxcnc_serial-identifies-the-command-to-linuxcnc)). For a command sent as several LinuxCNC messages it is the serial of the last one LinuxCNC took. Unset whenever `status` is `RCS_ERROR` (also when part of the command was sent) |
+| `acknowledged` | optional bool | What a good status read made after the send returned showed. `true`: the task had echoed `linuxcnc_serial`. `false`: the command was written to LinuxCNC's command queue, but the task had not echoed it (LinuxCNC's own wait of about 5 seconds ran out), so the task is not answering; the command is not withdrawn and runs when the task runs again, unless that LinuxCNC is shut down or restarted meanwhile. Unset when nothing was dispatched, when no good status read was made after the send (the status could not be read), when the server reconnected to LinuxCNC between the send and the read, when the server's status turned out to belong to another LinuxCNC than the one that took the command (the server then stops, see [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)), and from a 1.0 server. It does not change `status`. For a command sent as several LinuxCNC messages it describes the last one. See [A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond) |
+| `not_sent` | bool | With `RCS_ERROR`: `true` when the server is certain nothing was written to LinuxCNC for this request (it rejected the request, dropped it while it waited its turn, refused it because of a stop or because too many commands were waiting, could not start its command helper, the connection or helper kept changing while it waited, or LinuxCNC took none of its messages), so sending it again cannot run it twice. `false` means the server cannot rule out that something was written (a failure during a send, a command of several messages that failed part-way or was cut short by a stop, the command helper lost with the command, or a reply from it without a usable serial), and is what a 1.0 server always sends |
 
 **Example (Python):**
 
@@ -206,15 +206,17 @@ if response.status == linuxcnc_pb2.RCS_ERROR:
 ```
 
 > **`RCS_DONE` from `SendCommand` means "dispatched", not "finished".** The
-> command has been handed to LinuxCNC and may still be executing. Use
+> command has been handed to LinuxCNC and may still be executing; this holds
+> for a stop too. Use
 > [WaitComplete](#waitcomplete) or watch the status to find out when it is
 > done. See [Command and Error Semantics](server.md#command-and-error-semantics).
 
-The server sends one command at a time. While it shuts down, commands still
+The server sends one command at a time: a waiting stop first, the other
+commands in the order they arrived. While it shuts down, commands still
 waiting their turn are answered `RCS_ERROR` with `not_sent` true, without
-being sent, except those that only stop something (E-stop, machine off,
-program abort and pause, jog stop, spindle off), which are always sent. The
-same applies to a command whose client has gone away before its turn.
+being sent, except stops (E-stop, machine off, program abort and pause, jog
+stop, spindle off), which are always sent. The same applies to a command
+whose client has gone away before its turn.
 
 If LinuxCNC's task does not answer, each command waits up to 5 seconds per
 LinuxCNC message, returns `RCS_DONE` with `acknowledged` false, and the
@@ -246,6 +248,58 @@ Measured on the LinuxCNC 2.9.3 and 2.9.4 simulators:
   line, an unknown M code) were never attributed to another command (0 of
   220). Read the error messages ([StreamErrors](#streamerrors) or
   `status.errors`) and the status to know what went wrong.
+
+#### Stops
+
+A stop is `state` `STATE_ESTOP` or `STATE_OFF`, `program` `abort` or `pause`,
+`jog` `JOG_STOP`, or `spindle` `SPINDLE_CMD_OFF`. The server sends stops
+first and refuses what a stop overtakes; the full rules, with measurements,
+are in [Stops go first](server.md#stops-go-first).
+
+- **A stop takes the next turn**, ahead of every command still waiting; E-stop
+  and machine off ahead of the other stops, but an E-stop or machine off goes
+  ahead of a stop accepted before it only once, so a stop waits for at most
+  one E-stop or machine off that came after it. It waits for the message
+  being written when it arrived (until that LinuxCNC call returns: at the
+  task's echo, or after about 5 s while the task does not answer; twice for
+  program open). A stop's index is checked only against LinuxCNC's fixed
+  arrays (joints 0 to 15, axes 0 to 8, spindles 0 to 7), never against a
+  status read; one for a joint or spindle the machine does not have goes to
+  LinuxCNC. Nothing on its way waits for a status read.
+- **A stop is written by its own `SendCommand` and answered like any
+  command**, once its LinuxCNC call has returned: `RCS_DONE`,
+  `linuxcnc_serial`, `acknowledged` true at the task's echo, false when
+  LinuxCNC gave up waiting for it after about 5 s (written, not taken yet).
+  Behind a command the task does not answer that is about 10 s. A client
+  whose deadline is shorter gets `DEADLINE_EXCEEDED`, and the stop is written
+  all the same; once a stop waits for its turn, nothing its client does
+  withdraws it. While the whole server process is stalled by a status read of
+  a buffer LinuxCNC's task holds (up to the status read timeout, 0.1 s by
+  default; see [Stops go first](server.md#stops-go-first)), or `SendCommand`
+  calls are queued in the server's command pool ahead of it (see
+  [Thread Pool](server.md#thread-pool)), it starts later.
+- **Other commands can be refused because of a stop, from any client.** The
+  answer is `RCS_ERROR`, with `not_sent` true unless the table says otherwise:
+
+| `error_message` | When |
+|---|---|
+| `A stop was issued; the command was not sent` | The command was waiting for its turn (or held, below) when a stop arrived, or a stop arrived just before the command's first message was handed to the command helper |
+| `A stop was issued; the rest of the command was not sent` | A stop arrived between two messages of `coolant`, `set_limit`, `override_config` or `program_options`; part was sent, so `not_sent` is false |
+| `A stop has not been taken by LinuxCNC yet; the command was not sent` | A stop had been written and no status read had shown it taken: the command arrived then and the stop was still not taken 1 s later (the command reads the status itself while it waits); or the oldest such stop had been written more than 1 s before the command arrived (then at once, after one status read) |
+| `A stop was lost with its helper process and may still be in LinuxCNC's queue; the command was not sent. Sending a stop again clears this` | The server's command helper died while writing a stop; refused until a stop sent later has been taken |
+| `Too many commands are waiting; the command was not sent` | More commands that are not stops were in progress than the server allows: all but two threads of its `SendCommand` pool (14 with the default 32 worker threads), so that two are left for stops |
+
+The streams (`StreamStatus`, `StreamErrors`, the HAL streams) and
+`WaitComplete` have a share of the general worker threads (26 at once with
+the default 32): one more is refused with `RESOURCE_EXHAUSTED` before it
+starts. Stops are never counted or refused for this. A client that floods
+`SendCommand` faster than the server refuses the calls can still delay a stop
+(see [Thread Pool](server.md#thread-pool)).
+
+Read the status before sending a refused command again: the machine may have
+stopped in the meantime. While stops keep arriving faster than LinuxCNC takes
+them, every waiting command is overtaken and refused in turn, so a client
+that streams stops starves the other clients' commands.
 
 #### Values the server rejects
 
@@ -428,7 +482,25 @@ answer is `RCS_EXEC`, as for any timeout.
 A wait without `linuxcnc_serial` that arrives while a command is still being
 sent (its `SendCommand` waiting for a task that does not respond, say) waits
 for that command: once its send is over the rules below apply to it, and
-while it lasts the answer at the timeout is `RCS_EXEC`.
+while it lasts the answer at the timeout is `RCS_EXEC`. A stop being sent is
+such a command like any other.
+
+If the latest command's outcome is not known, an untargeted wait answers
+`RCS_ERROR` and never reports on the command before it: when that command was
+lost with the server's command helper process (`The latest command sent
+through this server was lost with the command helper process; its outcome is
+not known`; a stop lost that way, and a command whose helper replied without
+a usable serial, too). After a reconnect while a stop
+still holds the other commands, the server does not know the latest command
+any more and answers `The connection to LinuxCNC changed; the latest
+command's outcome is not known`.
+This applies to a wait that was waiting for that command and to one made
+afterwards, until a later command has been dispatched and recorded, or the
+server reconnects to a LinuxCNC that started again. A later stop that was
+refused or not written does not end it. This marker and the hold on other
+commands (`stops_not_taken`) are separate: a stop written later ends the
+marker when it is recorded, and the hold only once it has been shown taken. A
+wait with `linuxcnc_serial` is not affected.
 
 While the status cannot be read (a task stopped while it held the status
 buffer; see the `status-unreadable` reason above), a wait neither answers
@@ -1081,6 +1153,8 @@ rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfo)
 | `linuxcnc_version` | string | LinuxCNC's version as its Python module on the server's machine reports it, for example `2.9.4`; empty if the module does not say |
 | `error_channel_mode` | string | When the server reads LinuxCNC's error channel now: `on-demand` (only while a `StreamErrors` client is connected, so without one `status.errors` holds only what earlier streams read), `always` or `off`. A server started with `auto`, the default, reports `auto` until it has connected to LinuxCNC and then the mode it chose. See [Error messages and the GUI](server.md#error-messages-and-the-gui) |
 
+| `stops_not_taken` | int32 | How many stops the server wrote that no good status read has shown taken (their send returned with `acknowledged` false or unset), plus each stop lost with the command helper (counting 1 until a stop written after it has been taken). 0 when every one has been shown taken. While it is above 0, commands that are not stops are held and then refused (see [Stops](#stops)). A reconnect to the same LinuxCNC keeps it; one to a LinuxCNC that started again (its echo serial went backwards) clears it. 0 from a server that does not send stops first |
+
 **Behavior:**
 
 - **It works while LinuxCNC is down.** A server that is
@@ -1090,7 +1164,9 @@ rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfo)
 - **It is cheap and never waits behind a command.** The server answers from
   values it already holds: it does not ask LinuxCNC anything and does not
   wait for a `SendCommand` that is in progress, so it is safe to call often
-  and with a short deadline.
+  and with a short deadline. `stops_not_taken` is kept up to date by the
+  server as stops are written and as it reads the status, and read here
+  without a lock.
 - **A 1.0 server answers `UNIMPLEMENTED`.** This RPC was added in 1.1. A
   client that gets `UNIMPLEMENTED` is talking to a 1.0 server and should not
   use the other RPCs and fields added since (`ReadFile`, `ResolveFile`,

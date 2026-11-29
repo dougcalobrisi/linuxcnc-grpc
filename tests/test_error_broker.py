@@ -22,6 +22,7 @@ from linuxcnc_grpc.error_broker import (
     auto_mode_for_display,
     display_program_name,
 )
+from command_stand_in import serial_counting_command
 
 OPERATOR_ERROR_KIND = 11
 OPERATOR_TEXT_KIND = 12
@@ -415,7 +416,7 @@ def make_service(mock_linuxcnc_module, mock_linuxcnc_stat):
 
     def _make_service(error_channel, error_channel_mode=ERROR_CHANNEL_ON_DEMAND):
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = error_channel
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
             sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
@@ -820,7 +821,7 @@ class TestServerStopsTheErrorReader:
         mock_linuxcnc_module.OPERATOR_ERROR = OPERATOR_ERROR_KIND
         mock_linuxcnc_module.OPERATOR_TEXT = OPERATOR_TEXT_KIND
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = error_channel
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module, "hal": MagicMock()}):
             for module_name in SERVER_MODULE_NAMES:
@@ -1200,7 +1201,7 @@ class TestAutoModeOnConnect:
         set_display(mock_linuxcnc_module, HEADLESS_DISPLAY)
         channel = FakeErrorChannel()
         mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-        mock_linuxcnc_module.command.return_value = MagicMock()
+        mock_linuxcnc_module.command.return_value = serial_counting_command()
         mock_linuxcnc_module.error_channel.return_value = channel
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
             sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)

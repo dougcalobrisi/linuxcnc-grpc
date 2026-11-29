@@ -13,7 +13,8 @@ With --disconnected the mock answers as a real server that has not
 connected to LinuxCNC yet: the RPCs that need LinuxCNC fail with
 UNAVAILABLE, the same text and the same trailing metadata.
 
-The server prints "READY:<port>" to stdout when ready to accept connections.
+The server prints "READY:<port>" to stdout when ready to accept connections;
+with --port 0 it binds a free port and prints that one.
 """
 
 import argparse
@@ -164,6 +165,8 @@ MOCK_LINUXCNC_VERSION = "2.9.0-mock"
 # "always".
 MOCK_ERROR_CHANNEL_MODE_CONNECTED = "always"
 MOCK_ERROR_CHANNEL_MODE_NOT_CONNECTED = "auto"
+# The mock's LinuxCNC takes every command at once, so a stop is answered
+# like any command (acknowledged) and stops_not_taken is always 0.
 
 # The small program the mock's ReadFile and ResolveFile know about.
 MOCK_NC_FILES_DIR = "/mock/nc_files"
@@ -249,30 +252,57 @@ MOCK_JOINT_COUNT = 3
 MOCK_SPINDLE_COUNT = 1
 # LinuxCNC's axis array always has nine slots (XYZABCUVW), whatever the machine has.
 LINUXCNC_AXIS_SLOT_COUNT = 9
+# The binding's fixed array sizes, which the real server checks a stop's
+# index against instead of the machine's counts (it reads no status for a
+# stop): 16 joints, 8 spindles.
+LINUXCNC_JOINT_SLOT_COUNT = 16
+LINUXCNC_SPINDLE_SLOT_COUNT = 8
 
 
-def _joint_or_axis_index_error(index, is_joint):
+def _joint_or_axis_index_error(index, is_joint, for_a_stop=False):
     """
     The real server's message for a joint or axis index it refuses, or None.
 
-    A joint must be one the machine has. An axis only has to be one of
-    LinuxCNC's nine slots: the real server sends a jog for an axis the
-    machine does not have, and so does the mock.
+    A joint must be one the machine has, except for a jog stop, which is
+    checked against LinuxCNC's sixteen joint slots. An axis only has to be
+    one of LinuxCNC's nine slots: the real server sends a jog for an axis
+    the machine does not have, and so does the mock.
     """
     if index == -1 and not is_joint:
         return "axis index -1 is not valid"
-    index_count = MOCK_JOINT_COUNT if is_joint else LINUXCNC_AXIS_SLOT_COUNT
+    joint_count = LINUXCNC_JOINT_SLOT_COUNT if for_a_stop else MOCK_JOINT_COUNT
+    index_count = joint_count if is_joint else LINUXCNC_AXIS_SLOT_COUNT
     if index < 0 or index >= index_count:
         label = "joint" if is_joint else "axis"
         return f"{label} index {index} out of range (0..{index_count - 1})"
     return None
 
 
-def _spindle_index_error(index):
-    """The real server's message for a spindle that does not exist, or None."""
-    if index < 0 or index >= MOCK_SPINDLE_COUNT:
-        return f"spindle index {index} out of range (0..{MOCK_SPINDLE_COUNT - 1})"
+def _spindle_index_error(index, for_a_stop=False):
+    """
+    The real server's message for a spindle that does not exist, or None.
+    A spindle off is checked against LinuxCNC's eight spindle slots.
+    """
+    spindle_count = LINUXCNC_SPINDLE_SLOT_COUNT if for_a_stop else MOCK_SPINDLE_COUNT
+    if index < 0 or index >= spindle_count:
+        return f"spindle index {index} out of range (0..{spindle_count - 1})"
     return None
+
+
+def only_stops_things(request):
+    """The real server's _only_stops_things: the commands that are stops."""
+    command_type = request.WhichOneof("command")
+    if command_type == "state":
+        return request.state.state in (linuxcnc_pb2.STATE_ESTOP, linuxcnc_pb2.STATE_OFF)
+    if command_type == "jog":
+        return request.jog.type == linuxcnc_pb2.JOG_STOP
+    if command_type == "spindle":
+        return request.spindle.command == linuxcnc_pb2.SPINDLE_CMD_OFF
+    if command_type == "program":
+        program_command = request.program.WhichOneof("command")
+        if program_command in ("abort", "pause"):
+            return getattr(request.program, program_command)
+    return False
 
 
 def command_rejection_message(request):
@@ -296,7 +326,9 @@ def command_rejection_message(request):
             increment_error = _finite_error("jog increment", jog.increment)
             if increment_error:
                 return increment_error
-        index_error = _joint_or_axis_index_error(jog.index, jog.is_joint)
+        index_error = _joint_or_axis_index_error(
+            jog.index, jog.is_joint, for_a_stop=jog.type == linuxcnc_pb2.JOG_STOP
+        )
         if index_error:
             return index_error
         if jog.type not in (
@@ -318,7 +350,9 @@ def command_rejection_message(request):
             speed_error = _finite_and_not_negative_error("spindle speed", spindle.speed)
             if speed_error:
                 return speed_error
-        index_error = _spindle_index_error(spindle.spindle)
+        index_error = _spindle_index_error(
+            spindle.spindle, for_a_stop=spindle.command == linuxcnc_pb2.SPINDLE_CMD_OFF
+        )
         if index_error:
             return index_error
         if spindle.command not in (
@@ -430,19 +464,21 @@ class MockLinuxCNCServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         serial = request.serial if request.serial else command_serial
         logger.info(f"Received command serial={serial}: {request.WhichOneof('command')}")
         if rejection_message is not None:
-            return linuxcnc_pb2.CommandResponse(
+            response = linuxcnc_pb2.CommandResponse(
                 serial=serial,
                 status=linuxcnc_pb2.RCS_ERROR,
                 error_message=rejection_message,
                 not_sent=True,
             )
-        return linuxcnc_pb2.CommandResponse(
+            return response
+        response = linuxcnc_pb2.CommandResponse(
             serial=serial,
             status=linuxcnc_pb2.RCS_DONE,
             error_message="",
             linuxcnc_serial=linuxcnc_serial,
             acknowledged=True,
         )
+        return response
 
     def WaitComplete(self, request, context):
         """
@@ -579,6 +615,7 @@ class MockLinuxCNCServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 MOCK_ERROR_CHANNEL_MODE_CONNECTED if self._linuxcnc_connected
                 else MOCK_ERROR_CHANNEL_MODE_NOT_CONNECTED
             ),
+            stops_not_taken=0,
         )
 
     def GetMachineConfig(self, request, context):
@@ -1053,7 +1090,13 @@ def create_server(
     linuxcnc_connected: bool = True,
 ):
     """Create and configure the mock gRPC server."""
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=max_workers))
+    # SO_REUSEPORT off: gRPC turns it on by default, and two mocks started on
+    # one port (two test runs at once) would then share it silently, each
+    # client reaching whichever mock the kernel picks.
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=max_workers),
+        options=[("grpc.so_reuseport", 0)],
+    )
 
     # Register services
     linuxcnc_pb2_grpc.add_LinuxCNCServiceServicer_to_server(
@@ -1065,9 +1108,11 @@ def create_server(
 
     # Bind to port
     address = f"{host}:{port}"
-    server.add_insecure_port(address)
+    bound_port = server.add_insecure_port(address)
+    if bound_port == 0:
+        raise RuntimeError(f"Mock server could not bind {address}")
 
-    return server, address
+    return server, f"{host}:{bound_port}"
 
 
 def main():
@@ -1100,7 +1145,8 @@ def main():
     server.start()
 
     # Print ready signal for test runners
-    print(f"READY:{args.port}", flush=True)
+    # The port actually bound: --port 0 picks a free one.
+    print(f"READY:{address.rsplit(':', 1)[1]}", flush=True)
     logger.info(f"Mock server listening on {address}")
 
     # Wait for termination

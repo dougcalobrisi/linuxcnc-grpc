@@ -44,9 +44,10 @@ const halFixture = JSON.parse(
   fs.readFileSync(path.join(fixturesPath, 'hal_status.json'), 'utf-8')
 );
 
-// Test configuration
-const MOCK_SERVER_PORT = 50097;
-const MOCK_SERVER_ADDRESS = `localhost:${MOCK_SERVER_PORT}`;
+// Test configuration. The mock server binds a free port (port 0) and names
+// it in its READY line, so runs of this suite at the same time cannot meet
+// each other's mock.
+let mockServerAddress = '';
 const MOCK_SERVER_SCRIPT = path.join(__dirname, '../../../../tests/mock_server.py');
 
 let mockServer: ChildProcess;
@@ -68,18 +69,21 @@ function promisify<TReq, TRes>(
 
 beforeAll(async () => {
   // Start mock server
-  mockServer = spawn('python3', [MOCK_SERVER_SCRIPT, '--port', String(MOCK_SERVER_PORT)], {
+  mockServer = spawn('python3', [MOCK_SERVER_SCRIPT, '--port', '0'], {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  // Wait for ready signal
-  await new Promise<void>((resolve, reject) => {
+  // Wait for the READY:<port> line
+  mockServerAddress = await new Promise<string>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('Mock server startup timeout')), 10000);
+    let printedSoFar = '';
 
     mockServer.stdout?.on('data', (data: Buffer) => {
-      if (data.toString().includes('READY:')) {
+      printedSoFar += data.toString();
+      const ready = /READY:(\d+)/.exec(printedSoFar);
+      if (ready) {
         clearTimeout(timeout);
-        resolve();
+        resolve(`localhost:${ready[1]}`);
       }
     });
 
@@ -87,12 +91,17 @@ beforeAll(async () => {
       clearTimeout(timeout);
       reject(err);
     });
+
+    mockServer.on('exit', (code) => {
+      clearTimeout(timeout);
+      reject(new Error(`Mock server ended (exit code ${code}) without a READY:<port> line`));
+    });
   });
 
   // Create clients
   const credentials = grpc.credentials.createInsecure();
-  linuxcncClient = new LinuxCNCServiceClient(MOCK_SERVER_ADDRESS, credentials);
-  halClient = new HalServiceClient(MOCK_SERVER_ADDRESS, credentials);
+  linuxcncClient = new LinuxCNCServiceClient(mockServerAddress, credentials);
+  halClient = new HalServiceClient(mockServerAddress, credentials);
 });
 
 afterAll(() => {
@@ -187,6 +196,19 @@ describe('LinuxCNCService', () => {
     expect(response.notSent).toBe(false);
   });
 
+  it('SendCommand answers a stop like any command', async () => {
+    const sendCommand = promisify<LinuxCNCCommand, any>(
+      linuxcncClient.sendCommand.bind(linuxcncClient)
+    );
+
+    const response = await sendCommand(
+      LinuxCNCCommand.create({ state: { state: TaskState.STATE_ESTOP } })
+    );
+    expect(response.status).toBe(RcsStatus.RCS_DONE);
+    // The mock's LinuxCNC takes every command at once.
+    expect(response.acknowledged).toBe(true);
+  });
+
   it('SendCommand marks a refused command as not sent', async () => {
     const sendCommand = promisify<LinuxCNCCommand, any>(
       linuxcncClient.sendCommand.bind(linuxcncClient)
@@ -248,6 +270,7 @@ describe('LinuxCNCService', () => {
     expect(serverInfo.linuxcncConnected).toBe(true);
     expect(serverInfo.linuxcncVersion).toBe('2.9.0-mock');
     expect(serverInfo.errorChannelMode).toBe('always');
+    expect(serverInfo.stopsNotTaken).toBe(0);
   });
 
   it('StreamStatus returns multiple updates', async () => {

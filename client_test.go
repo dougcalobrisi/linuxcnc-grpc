@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,7 +29,9 @@ type TestFixtures struct {
 
 var (
 	mockServer *exec.Cmd
-	serverAddr = "localhost:50098"
+	// Set from the mock server's READY line: it binds a free port (port 0),
+	// so runs of this suite at the same time cannot meet each other's mock.
+	serverAddr string
 	fixtures   TestFixtures
 )
 
@@ -76,7 +79,7 @@ func loadFixtures() error {
 }
 
 func startMockServer() error {
-	mockServer = exec.Command("python3", "tests/mock_server.py", "--port", "50098")
+	mockServer = exec.Command("python3", "tests/mock_server.py", "--port", "0")
 	mockServer.Stderr = os.Stderr
 
 	stdout, err := mockServer.StdoutPipe()
@@ -94,12 +97,24 @@ func startMockServer() error {
 	for time.Now().Before(deadline) && scanner.Scan() {
 		line := scanner.Text()
 		if strings.HasPrefix(line, "READY:") {
+			port := strings.TrimSpace(strings.TrimPrefix(line, "READY:"))
+			if port == "" {
+				break
+			}
+			serverAddr = "localhost:" + port
+			// Keep reading what the mock prints, so a full pipe never
+			// blocks it.
+			go func() {
+				for scanner.Scan() {
+				}
+			}()
 			return nil
 		}
 	}
 
 	mockServer.Process.Kill()
-	return exec.ErrNotFound
+	mockServer.Wait()
+	return errors.New("the mock server ended or timed out without a READY:<port> line")
 }
 
 func stopMockServer() {
@@ -268,6 +283,27 @@ func TestSendCommandReportsAcknowledged(t *testing.T) {
 	}
 	if resp.GetNotSent() {
 		t.Errorf("an accepted command must not be marked not_sent")
+	}
+}
+
+func TestSendCommandAnswersAStopLikeAnyCommand(t *testing.T) {
+	client, conn := newLinuxCNCClient(t)
+	defer conn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.SendCommand(ctx, &LinuxCNCCommand{
+		Command: &LinuxCNCCommand_State{State: &StateCommand{State: TaskState_STATE_ESTOP}},
+	})
+	if err != nil {
+		t.Fatalf("SendCommand failed: %v", err)
+	}
+	if resp.Status != RcsStatus_RCS_DONE {
+		t.Errorf("expected RCS_DONE, got %v", resp.Status)
+	}
+	if !resp.GetAcknowledged() {
+		t.Errorf("expected the mock's LinuxCNC to have taken the stop")
 	}
 }
 
@@ -865,5 +901,8 @@ func TestClientGetServerInfo(t *testing.T) {
 	}
 	if serverInfo.ErrorChannelMode != "always" {
 		t.Errorf("expected error channel mode always, got %q", serverInfo.ErrorChannelMode)
+	}
+	if serverInfo.StopsNotTaken != 0 {
+		t.Errorf("expected no stops not taken, got %d", serverInfo.StopsNotTaken)
 	}
 }

@@ -7,12 +7,24 @@ and then waits, for up to 5 seconds and without releasing the interpreter
 lock, until LinuxCNC's task has echoed it. Here that wait happens in a
 process of its own, so it cannot stall the server's threads.
 
-Argument: ``--nml-file <path>`` names the server's private copy of LinuxCNC's
-NML file (see nml_file), which ``linuxcnc.nmlfile`` is set to before any
-channel is opened. In it, process xemc's status reads wait at most 0.1 s
-for the status buffer, so the wait for the task's echo after a write takes
-LinuxCNC's 5 s also when the task stopped while holding that buffer
-(measured: 5.1 s; with the stock file 10 to 14 s).
+Arguments: ``--nml-file <path>`` names the server's private copy of
+LinuxCNC's NML file (see nml_file), which ``linuxcnc.nmlfile`` is set to
+before any channel is opened. In it, process xemc's status reads wait at
+most 0.1 s for the status buffer, so the wait for the task's echo after a
+write takes LinuxCNC's 5 s also when the task stopped while holding that
+buffer (measured: 5.1 s; with the stock file 10 to 14 s).
+
+``--without-status-check``: report ready as soon as the command channel is
+open, without the status poll that normally proves the connection. The
+server starts a helper this way for a stop, which must not wait for a
+status read (the task may hold the status buffer). Creating the command
+channel does not check that LinuxCNC runs: measured on the 2.9 simulator
+with LinuxCNC shut down, the helper was ready in 28 ms, left no shared
+memory or semaphore behind, and the E-stop it was given returned without
+an error and with ``command.serial`` unchanged, which the server reports as
+not written (the write was not taken). With LinuxCNC's task and server
+killed (their shared memory left in place) the write was taken into the
+dead queue and the call returned after LinuxCNC's 5 s wait.
 
 Protocol: one JSON object per line.
 
@@ -21,6 +33,9 @@ Protocol: one JSON object per line.
   (the process then exits with status 1). ``serial`` is ``command.serial``,
   or null when the bindings do not have it.
 * Request, on stdin: ``{"id": 7, "method": "mode", "args": [3]}``.
+* Started: ``{"id": 7, "started": true}``, written (and flushed) as soon
+  as the request has been read and before the call into LinuxCNC begins.
+  A helper killed before this line reached the pipe never began the call.
 * Reply: ``{"id": 7, "ok": true, "serial": 43}``, or ``"ok": false`` with
   ``error_type``, ``is_linuxcnc_error`` and ``error``. ``serial`` is read
   after the call either way.
@@ -97,9 +112,10 @@ def main() -> None:
         # can never connect later, so this one ends and is replaced. The
         # stat object is kept for the life of the process, which ends with
         # os._exit: destroying it could remove a semaphore LinuxCNC needs
-        # (see the module docstring).
-        connection_check_status = linuxcnc.stat()
-        connection_check_status.poll()
+        # (see the module docstring). Left out for a stop (see above).
+        if WITHOUT_STATUS_CHECK_OPTION not in sys.argv[1:]:
+            connection_check_status = linuxcnc.stat()
+            connection_check_status.poll()
         command = linuxcnc.command()
     except BaseException as connect_error:
         send_reply(
@@ -118,6 +134,9 @@ def main() -> None:
             _exit_without_destroying_channels(0)
         request = json.loads(request_line)
         method_name = request["method"]
+        # Before the call: the server bounds the wait for this line, and
+        # knows, if it does not come, that LinuxCNC was given nothing.
+        send_reply({"id": request["id"], "started": True})
         try:
             if method_name.startswith("_"):
                 raise AttributeError(f"not a command method: {method_name}")
@@ -136,6 +155,7 @@ def main() -> None:
 
 
 NML_FILE_OPTION = "--nml-file"
+WITHOUT_STATUS_CHECK_OPTION = "--without-status-check"
 
 
 def _nml_file_argument(arguments: list[str]) -> str | None:

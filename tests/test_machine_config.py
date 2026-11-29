@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import grpc
 import pytest
+from command_stand_in import serial_counting_command
 
 
 # A three-axis mill, as in LinuxCNC's sim/axis sample configuration.
@@ -593,7 +594,7 @@ class TestGetMachineConfigRpc:
 
         def _make_service(nc_files_dir):
             mock_linuxcnc_module.stat.return_value = mock_linuxcnc_stat
-            mock_linuxcnc_module.command.return_value = MagicMock()
+            mock_linuxcnc_module.command.return_value = serial_counting_command()
             mock_linuxcnc_module.error_channel.return_value = MagicMock()
             with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
                 sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)

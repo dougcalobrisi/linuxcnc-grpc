@@ -17,10 +17,16 @@ to steer and observe the helper:
   ``print_to_stdout`` (write noise to descriptor 1, then succeed),
   ``block`` (see below) and ``no_serial`` (only under ``"command"``: the
   command object has no ``serial`` attribute, like old bindings). Under
-  ``"stat.poll"`` also ``fails_after_the_first_poll``: the first poll in the
-  process succeeds and every later one raises SystemError, which is what
-  LinuxCNC's module does when its first poll came before the tool table
-  memory existed.
+  ``"command"`` also ``raise_linuxcnc_error``: creating the command object
+  raises (LinuxCNC's module does not do that when LinuxCNC is down, measured;
+  the stand-in offers it for a broken channel). Under ``"stat.poll"`` also
+  ``fails_after_the_first_poll``: the first poll in the process succeeds
+  and every later one raises SystemError, which is what LinuxCNC's module
+  does when its first poll came before the tool table memory existed; and
+  ``hang``: the poll never returns, as a read of a status buffer whose
+  semaphore is held would not with a long read timeout.
+* ``polls.log``: one line with the process id for every stat poll, so a
+  test can see whether a helper checked the status before it was ready.
 * ``calls.log``: one JSON line ``[process id, method, arguments]`` per call.
 * ``destroyed.log``: one line with the process id and "stat" or "command"
   whenever such an object is destroyed. The real ones' destructors can
@@ -38,6 +44,7 @@ to steer and observe the helper:
 
 import json
 import os
+import time
 
 CONTROL_DIRECTORY = os.environ["STAND_IN_LINUXCNC_DIRECTORY"]
 FIRST_SERIAL = 101
@@ -94,7 +101,12 @@ class stat:
     def poll(self):
         global _polls_in_this_process
         _polls_in_this_process += 1
+        with open(os.path.join(CONTROL_DIRECTORY, "polls.log"), "a") as poll_log:
+            poll_log.write(f"{os.getpid()}\n")
         behaviour = _behaviour_of("stat.poll")
+        if behaviour == "hang":
+            while True:
+                time.sleep(3600)
         if behaviour == "raise_linuxcnc_error":
             raise error("emcStatusBuffer invalid err=3")
         if behaviour == "fails_after_the_first_poll" and _polls_in_this_process > 1:
@@ -104,6 +116,8 @@ class stat:
 class command:
     def __init__(self):
         _log_nml_file("command")
+        if _behaviour_of("command") == "raise_linuxcnc_error":
+            raise error("new RCS_CMD_CHANNEL failed")
         if _behaviour_of("command") != "no_serial":
             self.serial = 0
 

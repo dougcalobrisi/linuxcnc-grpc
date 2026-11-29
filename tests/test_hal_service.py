@@ -100,6 +100,23 @@ class TestGetSystemStatus:
             assert "axis.x" in [component.name for component in response.components]
             assert "could not be grouped into a component" in caplog.text
 
+    @pytest.mark.parametrize(
+        "missing_listing", ["get_info_pins", "get_info_signals", "get_info_params"]
+    )
+    def test_a_hal_module_without_the_listings_is_refused(self, mock_hal_module, missing_listing):
+        """LinuxCNC 2.8's hal module has none of them: refused with a message saying so."""
+        delattr(mock_hal_module, missing_listing)
+        with patch.dict(sys.modules, {"hal": mock_hal_module}):
+            sys.modules.pop("linuxcnc_grpc.hal_service", None)
+            from linuxcnc_grpc.hal_service import HAL_NOT_SUPPORTED_MESSAGE, HalServiceServicer
+
+            with pytest.raises(RuntimeError) as refused:
+                HalServiceServicer()
+
+        assert str(refused.value) == HAL_NOT_SUPPORTED_MESSAGE
+        assert "2.9 or newer" in HAL_NOT_SUPPORTED_MESSAGE
+        mock_hal_module.component.assert_not_called()
+
     def test_exception_handling(self, mock_hal_module, mock_grpc_context):
         """Sets error code on exception."""
         with patch.dict(sys.modules, {"hal": mock_hal_module}):

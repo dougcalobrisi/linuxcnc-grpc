@@ -23,6 +23,8 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── health_service.py      # grpc.health.v1 servicer (Check, capped Watch)
 │   ├── command_helper.py      # HelperCommandChannel: commands sent by a child process
 │   ├── command_helper_process.py  # The child process (run as a script, owns linuxcnc.command())
+│   ├── command_scheduler.py   # Whose message goes to LinuxCNC next: stops first, the hold after a stop
+│   ├── call_budget.py         # SendCommand's own thread pool, the command limit, the stream cap
 │   ├── linuxcnc_instance.py   # /proc readers: is the LinuxCNC this process attached to still there?
 │   ├── nml_file.py            # The one NML file parser; the private copy with short read timeouts
 │   └── hal_service.py, hal_mapper.py  # HalService
@@ -55,6 +57,9 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── test_health_service.py # Health Check/Watch, watcher cap, the Watch storm
 │   ├── health_watch_storm.py  # Child process for the storm test (not collected)
 │   ├── test_command_helper.py # Command helper, the two locks, acknowledged, not_sent, reason metadata, LinuxCNC gone
+│   ├── test_stop_priority.py  # Stops first in the servicer: refusals, the hold, answers, no status read on a stop's way
+│   ├── test_command_scheduler.py  # The command scheduler on its own
+│   ├── test_call_budget.py    # The worker budget, the long-lived call cap, the command pool router
 │   ├── test_linuxcnc_instance.py  # The /proc readers, with made-up /proc content
 │   ├── test_status_stall.py   # Status/error buffer held by a stopped task: NML copy, replacement, RPCs
 │   ├── fixtures/linuxcnc_stock.nml  # LinuxCNC 2.9.4's stock NML file, unchanged
@@ -184,27 +189,53 @@ All packages use consistent naming across registries:
 
 ## Server Architecture Notes
 
-**Thread Safety**: `LinuxCNCServiceServicer` has two `threading.RLock`s (see "Command
-helper process" below for why):
-- `_lock`, the state lock, guards `_stat`, `_error_channel`, the dispatch records
-  (`_latest_dispatch_record`, `_issued_linuxcnc_serials`), the connection state
-  (`_connected`, `_connection_generation`) and the replacement state of the status and error
-  channels (`_status_replacement`, `_error_channel_replacement`). It is only ever held
-  briefly: one status read (two polls; at most one `STATUS_READ_TIMEOUT`, 0.1 s, when
-  LinuxCNC's task holds the status buffer: after a poll that timed out the next raises at
-  once), one bookkeeping step. Never across a send to LinuxCNC.
-- `_command_lock` is held by `SendCommand` for one whole command (every message of it) and by
-  every connect, so commands go to LinuxCNC one at a time and the command channel
-  (`_command_channel`) is never replaced under a command. It is the only lock a blocked send
-  holds.
-- Order: command lock first, then state lock, never the reverse. Nothing that holds the state
-  lock may call `_connect`/`_reconnect` (GetStatus and StreamStatus call `_reconnect` after
-  their `with self._lock` block has ended).
+**Thread Safety**: `LinuxCNCServiceServicer` has these locks (see "Command helper process"
+and "Stops first" below for why):
+- `_lock`, the state lock (an RLock), guards `_stat`, `_error_channel`, the connection state
+  (`_connected` is read lock-free by `_abort_if_disconnected`; it only goes False to True) and
+  the replacement state of the status and error channels. It is held across a status read:
+  two polls, at most one read timeout (`STATUS_READ_TIMEOUT`, 0.1 s by default, up to 60 s
+  with `--status-read-timeout`) when LinuxCNC's task holds the status buffer. Never across a
+  send. **Nothing on a stop's way to the writer takes it** (see "Stops first").
+- `_dispatch_lock` (an RLock) guards what WaitComplete follows: `_latest_dispatch_record`,
+  `_issued_linuxcnc_serials`, `_outstanding_dispatch`, `_latest_outcome_unknown`. Never held
+  across a read or a send. `_connection_generation` is incremented inside it (with the state
+  lock and the turn held too).
+- `_command_lock` is the turn to write to LinuxCNC, given out by a `CommandScheduler`
+  (`command_scheduler.py`, see "Stops first"): stops first, other commands in ticket order,
+  connects behind stops and ahead of commands. It is held for one whole command (every message
+  of it) and, only to publish (assignments, the hold decision, the health listener), by a
+  connect, so commands go to
+  LinuxCNC one at a time and the command channel (`_command_channel`) is never replaced under a
+  command. **No holder of the turn reads the status, takes the state lock or starts a command
+  helper**: what a command that is not a stop needs of them it does before it waits for the
+  turn (`_prepare_before_the_turn`, see "Stops first").
+- `_response_serial_lock` (the response serial counter), `_connect_serializer` (one connect at
+  a time), `_gone_lock` (sets `_linuxcnc_gone_reason` once).
+- The scheduler's own mutex (a condition) is the innermost lock: `_poll_status` reports the
+  echo serial to it with the state lock held, `_send_holding_the_turn` records a stop in the
+  hold with the turn held, and nothing under it takes a servicer lock (the give-up callback
+  only reads flags and asks `context.is_active()`).
+- Order: turn, state lock, dispatch lock, scheduler mutex. A connect needs the turn and the
+  state lock together; it takes the state lock first and then only *tries* for the turn
+  (`acquire(blocking=False)`), giving the state lock back and waiting
+  (`wait_until_turn_may_be_free`) when the turn is taken, so it never waits for the turn
+  holding the state lock. A holder of the turn that finds LinuxCNC gone does not wait for the
+  state lock either (`_declare_linuxcnc_gone(holding_the_turn=True)` only sets the reason under
+  `_gone_lock`; the listener, waking the streams and ending the error delivery are all done by
+  the reporting thread under the state lock). Nothing that holds the
+  state lock may call `_connect`/`_reconnect` (GetStatus and StreamStatus call `_reconnect`
+  after their `with self._lock` block has ended).
+- **LinuxCNC's binding holds the interpreter lock while a status read waits** for the status
+  buffer, so for that time no thread of the server runs at all, whatever locks it takes.
+  Measured with `--status-read-timeout 10` during a natural hit: `GetServerInfo` (no lock)
+  took 9.5 s; an E-stop's handler started when the read ended. At the default 0.1 s this is
+  the whole cost of a hit to a stop (see "Stops first").
 - Streaming RPCs (`StreamStatus`, `StreamErrors`) hold the state lock only during poll/map
   operations, releasing it before waiting and `yield` to avoid blocking other threads.
 
 **Streaming waits**: no stream sleeps through its interval. Each stream occupies a worker
-thread (10 by default), and a client that asked for a huge interval and went away used to
+thread (32 by default, 10 when this was measured), and a client that asked for a huge interval and went away used to
 hold its thread for the whole interval; ten such calls blocked every RPC.
 - `LinuxCNCService.StreamStatus` creates a `threading.Event`, registers it with
   `context.add_callback(event.set)` (gRPC runs the callback when the RPC ends for any reason:
@@ -261,9 +292,11 @@ hold its thread for the whole interval; ten such calls blocked every RPC.
   sends the status when it differs from the last one it sent, so an unchanged status is not
   sent again, changes faster than the watcher looks arrive as the newest one, and a change
   undone before it looks is not sent at all.
-- Watcher cap: `health_watcher_limit(max_workers)` = `min(4, max_workers // 2)` (4 with
-  the default 10, 0 with one worker), computed in `create_server`, because each watcher holds
-  a worker thread and at least one worker must stay free: with one worker a single watcher
+- Watcher cap: `create_server` gives the health servicer `worker_budget(max_workers).health_watchers`
+  = `min(4, (max_workers - 2) // 2)` (4 from 10 workers on, 1 with 4, 0 with 3 or fewer; see
+  "Stops first", the worker budget); `health_watcher_limit(max_workers)` (`min(4,
+  max_workers // 2)`) is only the default of a `HealthServicer` built directly. Each watcher
+  holds a worker thread and workers must stay free: with one worker a single watcher
   would hold it, and Check, every machine RPC and any further Watch (which would never reach
   the cap check) would queue behind it. A limit of 0 refuses every Watch; negative is a
   `ValueError`. Over the cap Watch ends at once with **`UNIMPLEMENTED`** ("...limit ...
@@ -297,7 +330,7 @@ the 2.9 simulator: forward, increase, decrease, constant, reverse and off all be
 source says):
 - Forward/reverse: `spindle(direction, speed, spindle)` or, only when `wait_for_at_speed` is
   true, `spindle(direction, speed, spindle, True)`. Leaving the fourth argument out means
-  "don't wait", and LinuxCNC 2.8 takes no fourth argument.
+  "don't wait".
 - Off, increase, decrease, constant: `spindle(linuxcnc.SPINDLE_OFF, spindle)` and likewise
   `SPINDLE_INCREASE`, `SPINDLE_DECREASE`, `SPINDLE_CONSTANT`. The spindle number is the
   *second* argument. Writing `spindle(SPINDLE_OFF, 0, spindle)` (as 1.0 did) makes every one
@@ -325,7 +358,8 @@ program control goes through `ProgramCommand`. Keep them until 2.0 (removing a m
 a breaking change) and do not wire them in.
 
 **Command Response Semantics**: `SendCommand` returns `RCS_DONE` as soon as the handler
-has dispatched the command; that means "dispatched", not "finished". `CommandResponse.serial`
+has dispatched the command; that means "dispatched", not "finished". A stop is answered the
+same way, once its own call has returned (see "Stops first"). `CommandResponse.serial`
 is `request.serial` or, when that is 0, the servicer's own counter (`_next_serial`). It is
 never LinuxCNC's serial and must not be compared with `echo_serial_number`. Changing either
 of these is a breaking change. The counter wraps to 1 after `MAX_RESPONSE_SERIAL`
@@ -335,13 +369,14 @@ own `MAX_RESPONSE_SERIAL` (defined in `hal_service.py`, because importing
 
 **Command Identification (`linuxcnc_serial`)**: `CommandResponse.linuxcnc_serial`
 (`optional int32`, field 4) carries LinuxCNC's real serial for the command, the value
-`_record_dispatch` returns. It is set only on a successful dispatch with bindings that expose
-`command.serial`; rejected commands and the fallback path leave it unset (check with
-`HasField`). It identifies the command LinuxCNC was given; it does not prove the task received
+`_record_dispatch` returns. It is set only on a successful dispatch; rejected commands leave
+it unset (check with `HasField`). The server requires `command.serial` (see "LinuxCNC
+version"). It identifies the command LinuxCNC was given; it does not prove the task received
 it. `command.serial` is read after the handler returns. LinuxCNC's send normally blocks until
 the task echoes the serial, but if the task does not answer it gives up after about 5 seconds
-without raising, and the serial is still returned. One status poll right after the send says
-which of the two happened (`CommandResponse.acknowledged`, see "Command helper process");
+without raising, and the serial is still returned. One status read made after the send
+returned says which of the two happened (`CommandResponse.acknowledged`, see "Command helper
+process"; it is made after the turn has been given back, for a stop too);
 completion is confirmed with WaitComplete or the status. Multi-message handlers (coolant,
 set_limit, override_config, program_options, and program open, which the binding sends as a
 close followed by the open) report the serial of the last message LinuxCNC took.
@@ -374,14 +409,12 @@ this check after the handler and before `_record_dispatch`.
   accepted" with `not_sent` true. Resetting a baseline from the helper's ready message is not
   enough, because a helper can be started inside a call after the "before" value was read.
   In-process (`--in-process-commands`) there is one command object for the whole connection,
-  so before and after are still compared there. With no serial at all (2.8-style bindings
-  without `command.serial`) the answer is "unknown", never "nothing taken".
+  so before and after are still compared there.
 - The 5 second give-up above is a different case: the write succeeded, so the serial changed,
   and the command counts as dispatched.
 - First command after connecting: `_connect` makes a new `linuxcnc.command()`, whose `serial`
   starts at 0 (the object is zero-filled and `Command_init` does not set it). LinuxCNC's
-  serials come from the command buffer's write counter (`cms->write`, the same code in 2.8
-  and 2.9), which is past 0 after the first write of a LinuxCNC session, so a failed first
+  serials come from the command buffer's write counter (`cms->write`), which is past 0 after the first write of a LinuxCNC session, so a failed first
   write is refused and a successful one is not. In-process a false refusal needs a new serial
   equal to the previous one, which within one LinuxCNC session needs the 32-bit counter to
   wrap exactly onto it. Through the helper there is no such case any more (see the counting
@@ -392,24 +425,35 @@ this check after the handler and before `_record_dispatch`.
   another is taken is answered `RCS_DONE`, with the serial of the last message taken.
   `messages_taken` would tell them apart (it would be below the number of messages sent);
   not used for that.
-- Not detected in the fallback path (no `.serial`): there is nothing to compare.
 
-**Latest Dispatch Tracking**: after a handler succeeds, in the same command-lock hold and
-under the state lock, `SendCommand` calls `_record_dispatch`, which stores a `DispatchRecord` in
+**Latest Dispatch Tracking**: after a handler succeeds, in the same hold of the turn and
+under the dispatch lock, `SendCommand` (for a stop too) calls `_record_dispatch`, which stores a `DispatchRecord` in
 `_latest_dispatch_record`. Only the latest dispatch is kept; there is no per-serial map.
-- Normally the record holds LinuxCNC's real serial, read from `linuxcnc.command().serial`
-  (a read-only member in LinuxCNC 2.8, 2.9 and master). It is read with `getattr` and
-  accepted only if it is a real `int`.
-- If `.serial` is unavailable, the record instead holds `stat.echo_serial_number` sampled
-  *before* the handler ran (`_sample_echo_serial_for_fallback`). It has to be before:
-  LinuxCNC's send blocks until the echo serial catches up, so a later sample never advances.
+- The record holds LinuxCNC's real serial, read from `linuxcnc.command().serial` (a
+  read-only member; checked at connect, see "LinuxCNC version"). There is no other kind of
+  record.
 - A dispatch that failed before sending anything does not replace the record. A handler that
   fails *after* sending a message (the multi-message handlers: coolant, set_limit,
   override_config, program_options, program open) does: `SendCommand` compares `command.serial` before and
   after, and records the message that went out, because LinuxCNC is now working on it.
-- In the fallback path a failed pre-dispatch poll is not swallowed: the command is refused
-  with `RCS_ERROR` rather than dispatched without a record. A partial dispatch cannot be
-  detected in the fallback path.
+
+**LinuxCNC version**: the server needs LinuxCNC 2.9 or newer.
+- What refuses 2.8: the HAL service. `HalServiceServicer()` raises `RuntimeError(
+  HAL_NOT_SUPPORTED_MESSAGE)` at construction when the `hal` module lacks `get_info_pins`,
+  `get_info_signals` or `get_info_params` (2.8's has none of them), and `create_server` always
+  builds it, so the server does not start on 2.8. 1.0 needed them too (its constructor raised
+  "Failed to access HAL: module 'hal' has no attribute 'get_info_pins'").
+- `command.serial` is required as well, and checked where a command channel is made: a helper
+  whose ready message has no int `serial` is ended and raises `LinuxCNCNotSupported`
+  (`LINUXCNC_NOT_SUPPORTED_MESSAGE`), and `_connect` raises the same, before this process polls
+  anything, for an in-process `linuxcnc.command()` without one. With `require_linuxcnc` it is
+  raised at construction; otherwise `_connect_at_construction` and the waiting thread report it
+  through `_report_unrecoverable` (`serve()` then exits 1) and the servicer stays disconnected.
+  This is not what identifies 2.8: 2.8's bindings have `command.serial` (`Command_members` in
+  its `emcmodule.cc`). It guards against a module without a usable serial, which every
+  command-tracking rule here depends on.
+- The status mapper still reads a few attributes with `getattr` defaults (see "Status
+  mapper"); that is tolerance, not support.
 
 **Command helper process (`command_helper.py`, `command_helper_process.py`)**. Measured on
 the LinuxCNC 2.9.4 simulator (the local container runs Debian's `linuxcnc-uspace` 2.9.4
@@ -462,19 +506,64 @@ package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the t
   destroyed command object to `destroyed.log`; `TestChannelsAreNeverDestroyed` checks that it
   stays empty. The server waits for replies with `select.poll()` (not `select()`, which
   fails for a descriptor of 1024 or more), which releases the GIL.
-- **Lifecycle.** `_connect()` starts a new helper first, under the command lock and outside
-  the state lock, and ends it again if the connect fails; a successful connect ends the
-  previous one. The helper's own `stat.poll()` is its connection check, so "probe before
-  connect" (Starting without LinuxCNC) is kept: a helper that cannot connect costs only its
-  own process. `begin_command()` (inside the command lock, before the serial is read)
-  replaces a helper that died while idle; `restart_if_lost()` replaces one lost during a
-  command. It runs at the end of `_send_in_turn`, after the bookkeeping and **after the
-  command lock is released**, so a command queued behind the lost one (a stop, say) takes its
-  turn at once; that command's `begin_command()` takes the helper being started or starts
-  one itself, whichever comes first, under the channel's `_process_lock`. Each start reads the
-  new process's own serial, so the baseline is right either way. No probe is needed for
-  either, for the same reason. Bound: a command that needs a new helper waits for one start,
-  14 to 23 ms measured, at most `HELPER_START_TIMEOUT` (5 s) for a start that hangs.
+- **Lifecycle.** `_connect()` starts the new helper (with its status check) outside the turn
+  and the state lock, one connect at a time (`_connect_serializer`), and ends it again if the
+  connect fails; only publishing the new channels holds both, for assignments
+  (`_publish_connection`), and a successful connect then closes the previous channel. The
+  helper's own `stat.poll()` is its connection check, so "probe before connect" (Starting
+  without LinuxCNC) is kept: a helper that cannot connect costs only its own process.
+  **Only a stop starts a helper while it holds the turn**, and only in its call, once the
+  admission gate has said which helper it may use: `begin_command(for_a_stop=True)` starts
+  nothing; `_hand_over` asks the gate (`_decide_process_for_this_message`), then
+  `_process_ready_for_a_call` uses the running helper or starts one without the status check
+  (a fresh one when LinuxCNC is gone). A command that is not a stop calls
+  `restart_if_lost(raise_on_failure=True)` before it waits for the turn
+  (`_prepare_before_the_turn`; a start that fails refuses it, `not_sent` true, with the start
+  error); with the turn held, `begin_command()` and every call raise `CommandHelperNotRunning`
+  instead of starting one, and `_send_command_that_is_not_a_stop` gives the turn back and
+  prepares again (see "Stops first", preparation). After `close()` no helper with the status
+  check is started at all. At the end of `_send_holding_the_turn`, in a `finally` that runs
+  also when giving the turn back raises: after a command that is not a stop, a helper lost
+  with it is replaced by `restart_if_lost()`; after a stop, the helper detached for it (below)
+  is ended by `reap_detached_helper`. Both happen **after the turn is given back**, so a stop
+  queued behind takes its turn at once (and starts its own helper if none runs).
+  `restart_if_lost` starts the new process and ends a dead or spare one outside
+  `_process_lock`, and keeps the new one only if no call is in flight and no checked helper is
+  running by then. Each start reads the new process's own serial, so the baseline is right
+  either way. A start takes 14 to 23 ms measured, at most `HELPER_START_TIMEOUT` (5 s) for a
+  start that hangs (counted from after `Popen` returns); under the turn only a stop's start,
+  without the check, can cost that.
+- **A helper started for a stop is used for that stop only.** It skips the status check
+  (`--without-status-check`, `started_without_status_check`), so it may have opened its
+  channel while LinuxCNC was only partly up. `has_running_helper()`, `restart_if_lost()` and
+  `_process_ready_for_a_call()` treat it as not running for a command that is not a stop
+  (which then prepares a checked one). The stop's RPC takes it off the channel while it still
+  holds the turn (`detach_helper_started_for_a_stop`, if idle), so no later command, a stop
+  included, is given it, and ends it after the turn has passed (`reap_detached_helper`, in a
+  daemon thread). `TestAStopsOwnHelper`, `TestAStopsHelperWhenTheTurnReleaseFails` (the
+  release raises after clearing the holder; the detached helper is still ended).
+  A helper that ends before it writes anything (`CommandHelperEndedSilently`: killed or crashed
+  while starting) is started once more (`HELPER_START_ATTEMPTS` = 2), with its exit status in
+  the log; one that answers `ready: false` or does not answer in time is not. Seen only on the
+  macOS test machine, about once in ten parallel full test runs, always next to gRPC's "Other
+  threads are currently calling into gRPC, skipping fork() handlers" (subprocess forks there);
+  the cause is not known. Not seen on Linux: 500 helper starts in a row on the 2.9
+  simulator, none ended silently (median 9.9 ms, max 14.8 ms). `TestHelperThatEndsWhileStarting`.
+  **gRPC fork support is off** (`linuxcnc_grpc/__init__.py` sets `GRPC_ENABLE_FORK_SUPPORT=false`
+  by default, before anything imports grpc). With it on (grpcio's default), a child forked by a
+  process running a gRPC server starts about 17 gRPC threads in gRPC's fork handlers before it can
+  exec (measured, grpcio 1.76 and 1.85, Linux and macOS). One such child was seen stuck on an absl
+  spin lock there, never reaching exec, with the parent blocked in `subprocess.Popen` for good.
+  The helper and the reachability check exec at once and use no gRPC.
+  Limits: the variable is set in the process's environment, so an embedding program sees it, and
+  gRPC reads it when grpc is imported, so it has no effect if grpc was imported before this
+  package (set it there yourself). `python -m linuxcnc_grpc.server` imports the package before
+  anything imports grpc. `HELPER_START_TIMEOUT` starts after `Popen` returns, so it does not
+  bound a stall before exec. `TestNoGrpcForkHandlersInChildren` (package import and CLI path).
+- **Shutdown of the pools.** `create_server`'s stop waits for the transport's stop event at most
+  `SHUTDOWN_WAIT_TIMEOUT` (15 s) in a thread of its own and then shuts both pools down, also if
+  the event is still unset; a call handed to a pool after that gets a cancelled future and its
+  handler does not run.
   At construction with `require_linuxcnc=False`, a failed helper start after a passing probe
   leaves the servicer disconnected for the waiting thread (only the child tried); with
   `require_linuxcnc=True` it raises. The waiting thread gives up after
@@ -487,21 +576,22 @@ package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the t
   `create_server` has no servicer object to close.
   `HelperCommandChannel.close()` ends an idle helper (pipe closed, 0.5 s to exit, then kill);
   one in a call is left to finish and is ended by the thread waiting for its reply. After
-  `close()` a call that still arrives (a stop, or the rest of a command) starts a helper of its
-  own, ended after the call, so shutdown never cuts a command between its messages.
-  Measured: `SIGTERM` 1 s into a blocked single-message send, server exit 4.04 s later (gRPC's
-  grace waited for the RPC), no helper left; 1 s into a blocked coolant command, the client got
-  `UNAVAILABLE` at the end of the 5 s grace, a new helper sent flood after `close()`, and the
-  process exited 9.05 s after the signal (the gRPC worker thread is joined at exit), helper
-  gone 0.02 s before it.
+  `close()` only a stop's call starts a helper of its own (without the status check, ended
+  after the call); a command that is not a stop starts none (`CommandHelperNotRunning`), so
+  the rest of a command under way when `close()` came is not sent (`RCS_ERROR`, `not_sent`
+  false, the part that went out recorded): no helper with the status check is started after
+  shutdown began. Measured (when the rest of a command was still sent through a new helper):
+  `SIGTERM` 1 s into a blocked single-message send, server exit 4.04 s later (gRPC's grace
+  waited for the RPC), no helper left.
 - **Helper lost.** If the helper dies, the pipe breaks or no reply comes within
   `HELPER_REPLY_TIMEOUT` (30 s) after the request was written, the call raises
   `CommandHelperLost` with `COMMAND_MAY_HAVE_BEEN_SENT_MESSAGE` (never "not sent": the helper
   writes to LinuxCNC before it answers; measured, a helper killed 1 s into a blocked mode
   change, and the mode change ran after `SIGCONT`). Any exception while waiting counts as a
   loss. `SendCommand` answers `RCS_ERROR`, `not_sent` false, no `linuxcnc_serial`. If the
-  loss came during the command's first message it makes no dispatch record, so an untargeted
-  WaitComplete still reports the command before. If an earlier message of the command had
+  loss came during the command's first message it makes no dispatch record; an untargeted
+  WaitComplete then answers `RCS_ERROR` `WAIT_COMMAND_LOST_MESSAGE` (see WaitComplete,
+  "outcome unknown"), never `RCS_DONE` about the command before. If an earlier message of the command had
   been answered (coolant: mist answered, helper lost during flood), the channel's `serial` is
   that message's (it is updated only from a reply, and the replacement helper is started
   after the bookkeeping), so the partial-dispatch branch records it and adds it to
@@ -533,30 +623,35 @@ package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the t
   updates its own and counts the message in `messages_taken`. Replacing a helper therefore
   resets the baseline to the new process; the channel's value stays that of the last message
   LinuxCNC took. The servicer decides "taken or not" from `messages_taken`, never from the
-  channel's serial before and after (see "A command LinuxCNC did not take"). With bindings
-  that have no serial it is `None`, and the fallback record and 2.8 behaviour are unchanged.
-- **Locks.** See Thread Safety. A blocked send holds only the command lock. `_send_in_turn`
-  waits for it in `LOCK_ACQUIRE_SLICE` pieces and gives up (`not_sent`) when
-  `_reason_not_to_send` says so; inside it: `begin_command()`, the fallback echo sample
-  (state lock), the serial read, `_reason_not_to_send` as the last step, the handler, then the
-  serial comparison and `_record_dispatch` under the state lock, then `_task_has_echoed`.
-  Handler validation (`_validate_joint_index`, `_validate_spindle_index`) polls `stat` under
-  the state lock, inside the command lock. So a command waits its turn even when it is going
-  to be refused (a bad joint index waited 4.4 s behind a blocked send). Known and left so:
-  validating before the wait would mean splitting every handler into a check and a send
-  (validation and sending are interleaved, and some checks poll `stat`), or running each
-  handler twice against a recording stand-in, which logs every command twice. Every waiting
-  command holds a gRPC worker thread.
-- **`acknowledged`** (`optional bool`, field 5): after a successful dispatch with a serial,
-  one `stat.poll()` under the state lock and `_signed_serial_difference(echo, serial) >= 0`.
-  A failed poll leaves it unset and does not fail the command. False logs a warning. For a
+  channel's serial before and after (see "A command LinuxCNC did not take"). It is `None`
+  only before the first helper has started.
+- **Locks.** See Thread Safety. A blocked send holds only the command lock. A command that
+  is not a stop first prepares (`_prepare_before_the_turn`), then waits for its turn in
+  `CommandScheduler.wait_for_command_turn` (one ticket, looked at again at least every
+  `LOCK_ACQUIRE_SLICE`) and gives up (`not_sent`) when `_reason_not_to_send` says so or a stop
+  refuses it; a stop's turn is taken by its own RPC thread (`take_stop_turn`). Everything after the turn is
+  taken sits in a `try/finally` ending in `release_if_owned()`. With the turn held:
+  `_preparation_still_holds`, then `_send_holding_the_turn` does `begin_command()` (starts
+  nothing), the cached echo (`_newest_echo`), the serial read, the shared memory check (two
+  small /proc reads), `_reason_not_to_send` and the stop counter as the last step, the
+  handler, then the serial comparison and `_record_dispatch`; the turn is given back and then
+  `_task_has_echoed` reads the status. Handler validation uses the bounds read before the turn
+  (`_turn_preparation`), so the only checks that wait for the turn are the ones that need no
+  read. Every waiting command holds a command pool thread (see "Stops first", workers).
+- **`acknowledged`** (`optional bool`, field 5; for a stop see "Stops first"): after a
+  successful dispatch, one `stat.poll()` under the state lock, made after the turn has been
+  given back (`_task_has_echoed(serial, dispatch_generation)`, called by
+  `_send_command_that_is_not_a_stop`), and `_signed_serial_difference(echo, serial) >= 0`. A
+  failed poll leaves it unset and does not fail the command, and so does a connection that
+  changed since the send (the generation is compared in the lock hold of the read: another
+  connection's echo says nothing about the command). False logs a warning. For a
   multi-message command it is the last message. Measured: false after 5.01 s, true for healthy
   commands, true for `M999`.
-- **The status check (`_status_can_judge`).** Every command also polls the status once
-  *before* the handler (`_sample_echo_serial_before_dispatch`, under the state lock; it is the
-  fallback's sample too). On one LinuxCNC the echo serial read before a send is always behind
-  the serial the send gets: serials come from one counter for all clients (`cms->write` in
-  2.8 and 2.9; measured strictly increasing across channels and processes), the task echoes
+- **The status check (`_status_can_judge`).** Every command is checked against the newest
+  good status read before its handler (`_newest_echo`: the cached `_newest_good_read`, no read
+  of its own). On one LinuxCNC any echo serial read before a send is behind
+  the serial the send gets: serials come from one counter for all clients (`cms->write`;
+  measured strictly increasing across channels and processes), the task echoes
   them in the order they were written, and a command another client sends in between gets a
   serial between the two. If `_signed_serial_difference(echo_before, serial) >= 0` the status
   is not that of the LinuxCNC that took the command: `acknowledged` stays unset, an error
@@ -564,45 +659,54 @@ package; CI's e2e job builds LinuxCNC from source instead, see CI/CD) with the t
   (`accept_for_targeted_waits=False`), and LinuxCNC is declared gone (trigger 1 below).
   Measured with an embedding server across a restart: stale status echo 9, the new helper got
   serials 1, 2, 3 from the new LinuxCNC; before the check `acknowledged` was true and a
-  targeted WaitComplete answered `RCS_DONE` at once. A failed poll before the send gives no
-  sample, no check and does not stop the command (a stop must go out); only the fallback
-  path (no `command.serial`) still refuses on a failed sample, except for a stop: that is
-  sent without a baseline, leaves no dispatch record (an untargeted WaitComplete then
-  reports on the command before it, or `RCS_DONE` at once if there was none), and
-  `acknowledged` stays unset. Test fixtures must therefore
-  give an echo serial below the first serial a channel hands out (`FakeLinuxCNCCommand` sets
-  `first_serial - 1`; the `service_module` fixture in `test_command_helper.py` sets 100) and
-  move it with `echo_serials_on_successive_polls` where a test needs "behind, then past".
+  targeted WaitComplete answered `RCS_DONE` at once. An older read only makes the check weaker,
+  never gives a false result on one instance; no good read yet means no check. Declaring
+  LinuxCNC gone here only sets the reason (`holding_the_turn=True`). Test fixtures
+  must therefore give an echo serial below the first serial a channel hands out
+  (`FakeLinuxCNCCommand` sets `first_serial - 1`; the `service_module` fixture in
+  `test_command_helper.py` sets 100), make a good read with `read_status_once` where a test
+  needs "the status had already echoed N", and move it with
+  `echo_serials_on_successive_polls` for the read after the send.
 - **`not_sent`** (`bool`, field 6) is true exactly when nothing was written: unknown command
-  type; refused while waiting or at the last check (shutdown, client gone); `begin_command()`
-  or the fallback poll failed; the handler raised before reading `self._command` (the
+  type; refused while preparing, waiting or at the last check (shutdown, client gone, no helper
+  could be started, `PREPARATION_KEPT_FAILING_MESSAGE`); `begin_command()` failed; the handler
+  raised before reading `self._command` (the
   property sets `_handler_reached_command_channel`; that is how validation refusals are told
   apart); the helper got no request (`requests_handed_over == 0`, e.g. the write failed); the
-  serial is known and did not move (single or multi-message, raised or returned). False: a
-  loss, a partial multi-message dispatch, bindings without a serial after the channel was
-  reached, any other exception. `tests/test_command_helper.py::TestNotSent` has one test per
+  serial did not move (single or multi-message, raised or returned). False: a loss, a partial
+  multi-message dispatch (also one whose helper died between two messages: the rest is not
+  sent, `CommandHelperNotRunning`), any other exception. `tests/test_command_helper.py::TestNotSent` has one test per
   case.
-- **WaitComplete during a send (rule 0).** `_send_in_turn` marks the command outstanding
-  under the state lock right before the handler (`_begin_outstanding_dispatch`, a number from
-  `_dispatch_sequence`) and clears the mark after the record is made, on every path
+- **WaitComplete during a send (rule 0).** `_send_holding_the_turn` marks the command outstanding
+  under the dispatch lock right before the handler (`_begin_outstanding_dispatch`, a
+  `_DispatchInProgress` object) and finishes it after the record is made, on every path
   (`_finish_outstanding_dispatch`: success in the same lock hold as `_record_dispatch`, the
   not-taken refusal, a failed handler after the partial-dispatch record, and once more in
   the `finally`). An untargeted WaitComplete that finds the mark keeps polling, without
   reading the status, until the mark is gone, then takes the record that command left.
-  Policy for a command lost with its helper: the mark is cleared. A command lost before any of
-  its messages is known to have gone out leaves the previous record, so the wait reports on
-  the command before (outcome unknown; the SendCommand answer says "may have been sent"). If
-  an earlier message of it is known to have gone out, that message is recorded (Latest
-  Dispatch Tracking: a message known to have gone out is recorded, because LinuxCNC is now
-  working on it). Targeted waits ignore the mark. Measured: a 2 s untargeted wait
+  Policy for a command lost with its helper: the mark is cleared and the record is not
+  replaced (if an earlier message of it is known to have gone out, that message is recorded:
+  Latest Dispatch Tracking). Its outcome is unknown, so `_latest_outcome_unknown` is set
+  (`WAIT_COMMAND_LOST_MESSAGE`) and copied into the finished `_DispatchInProgress`: a wait
+  that had bound the command answers `RCS_ERROR` with that text, and so does a wait that starts
+  while the marker is set and nothing is outstanding. The marker ends only when a later command
+  is dispatched and recorded (`_record_dispatch`) or on a reconnect to a LinuxCNC that started
+  again; a later stop refused or not written leaves it. A stop lost with its helper sets it
+  too, like any command. So does a helper reply whose serial is not a signed 32-bit int
+  (`_int32_or_none`): after the hand-over the reply is the only evidence, so a missing or
+  malformed serial is `CommandHelperLost` (`COMMAND_MAY_HAVE_BEEN_SENT_MESSAGE`, `not_sent`
+  false), never "not sent" and never `None` in the bookkeeping (`TestMalformedReplySerial`).
+  This replaced the rule "the wait reports on the command before": that answered
+  `RCS_DONE` about a jog start after the E-stop behind it was lost. Targeted waits are
+  unchanged and never retarget by serial. Targeted waits ignore the mark. Measured: a 2 s untargeted wait
   during a blocked send answered `RCS_EXEC` after 2.0 s (1.0 / `--in-process-commands`:
   `RCS_EXEC` after 6.5 s, because the wait could not start before the send returned). The
   mark is set before the handler's validation, so a command refused there holds a wait for
   milliseconds only.
-- **Stops wait their turn.** An E-stop, abort or other stop sent through the server waits
-  behind a blocked command like any other command (it is only exempt from being dropped).
-  `_only_stops_things` is the one list of stop commands and `_reason_not_to_send` the one
-  place a command is refused before it is sent; keep it that way.
+- **Stops go first** (see "Stops first"). `_only_stops_things` is the one list of stop
+  commands. `_reason_not_to_send` is the one place a command is refused for shutdown, a gone
+  client or a gone LinuxCNC; the refusals because of a stop are the scheduler's (waiting) and
+  the counter checks in `_send_holding_the_turn` and `_command`; keep it that way.
 - **Trailing metadata on not-connected.** `_abort_not_connected` sets
   `REASON_METADATA_KEY` / `REASON_NOT_CONNECTED` (`linuxcnc-grpc-reason: not-connected`)
   with `context.set_trailing_metadata` *before* `context.abort` (abort sends what the context
@@ -832,6 +936,378 @@ change anything here without measuring again.
   a few seconds) and checks the RPCs during and after it; `TestE2EUnresponsiveTask` now
   freezes the task only at a moment it holds no buffer (`stop_task_holding_nothing`), since a
   stop on the status buffer made its `GetStatus` probe fail in 1.5 to 2 % of runs.
+
+**Stops first (`command_scheduler.py`, `_send_stop`, `_send_holding_the_turn(for_a_stop=True)`,
+`_wait_out_the_hold`, `call_budget.py`)**. Measured on the LinuxCNC 2.9.4 simulator, task frozen
+by `SIGSTOP` where it says so; raw output and scripts are kept with the measurements, not in the
+repository. Do not change any rule here without measuring again.
+- **Measured facts it rests on.** A command call writes its message to LinuxCNC's FIFO
+  command queue (one for all NML clients; the write assigns the serial) and then waits up to
+  5.0 s for the task to echo it, returning as soon as the echo arrives. Nothing overtakes the
+  queue; a task that does not run acts on nothing. The serial is known only when the call
+  returns. With the old RLock a stop waited behind every command that got the lock before it,
+  in no order: an E-stop behind three queued commands was written after 5-8 s at random,
+  behind ten after about 30 s. A command written after a stop the task has not taken yet runs
+  right after that stop when the task runs again (an E-stop, then a queued mode change). A
+  healthy task echoes an E-stop in about 150-200 ms, an abort in about 70 ms, a jog stop in
+  about 25 ms. A jog stop (any command the task refuses with an operator message) sent in
+  E-stop is echoed in 22 ms while LinuxCNC's error queue has room; once 25 messages are
+  unread (a headless sim with nobody reading the error channel) the task blocks 5.0 s on the
+  next one and takes nothing else meanwhile, then echoes it.
+- **Design: a stop is written by its own RPC.** `_send_stop` checks the connection (flags),
+  takes its response serial (own lock), checks the index against `BINDING_INDEX_BOUNDS`
+  (`_check_stop_before_accepting`; a refusal there accepts nothing and refuses nothing), then
+  `take_stop_turn(stop_rank(request))` and sends through `_send_holding_the_turn(...,
+  for_a_stop=True)` like any command, on its own gRPC thread in the command pool. After the
+  turn has passed it reads `acknowledged` (`_task_has_echoed`), as any command does. Once it
+  waits for its turn nothing withdraws it: it is sent with `SERVER_OWNED_SEND` as context
+  (client gone and shutdown do not refuse a stop). A client with a shorter deadline gets
+  `DEADLINE_EXCEEDED`; the stop is still written and still held (1.0 behaviour). There is no
+  stop sender thread, no stop job, no early answer and no collapse of identical stops (each
+  RPC writes its own message).
+- **One writer.** Every command, stops included, is written by the one command helper process
+  (or, in-process, the one command object), one message at a time, so the order the scheduler
+  gives out turns is the order LinuxCNC takes the messages in. Measured with an earlier
+  implementation of the same order rules: a stop written a median of 1 ms (max 69 ms) after the
+  call ahead of it returned; 0 inversions in 3000 jog start/stop pairs with the lock free and
+  in 3000 with a third client busy; the E-stop behind a blocked command in effect 190-290 ms
+  after SIGCONT. With stops first: the E-stop's helper call began within 2 ms of the blocked call's answer in every run (task continued at 2 s and at 8 s, three runs each, also behind coolant's first message); its RPC answered when its own call returned, at 2.2 s and 8.2 s, acknowledged true once the task ran.
+- **A stop's way to the writer reads no status and waits for no state lock.** Inventory, produced by
+  `TestStopsNeedNoStatus` (six stops x helper alive, dead, after `close()`, LinuxCNC gone;
+  the state lock held by another thread and every poll blocked; a recording lock and poll
+  list every attempt in order up to the hand-over, recorded by wrapping the channel's
+  `_forward`): **no state-lock attempt and no status read before any hand-over, in all 24
+  cases**, and a second, different stop under the same blocked status is handed over too (the
+  first stop's own `acknowledged` read, after its turn, then waits for the lock; that is after
+  the hand-over). What makes it so:
+  - `_abort_if_disconnected` reads `_connected` and `_linuxcnc_gone_reason` without a lock;
+    `_next_serial` has its own lock; `_reason_not_to_send` reads flags.
+  - The index of a jog stop or spindle off is checked against `BINDING_INDEX_BOUNDS` (16
+    joints, 9 axes, 8 spindles) only, before acceptance and in the handler
+    (`_index_bound` with `for_a_stop`). Measured, machine on (sim: 3 joints, XYZ, 1
+    spindle): a jog stop for joint 10 or axis W is taken in about 28 ms and changes nothing; a
+    spindle off for spindle 5 is taken and LinuxCNC posts "Attempt to stop non-existent spindle
+    <5>" (an operator error, which counts towards LinuxCNC's error queue like any).
+  - A helper started for a stop (in its call, `_process_ready_for_a_call`; also a call after
+    `close()`, also the admission gate's fresh helper once gone) runs
+    `command_helper_process.py --without-status-check`: it opens the command channel and is
+    ready, no `stat.poll()`. Creating the command channel does not show that LinuxCNC runs.
+    Measured: with LinuxCNC shut down the helper was ready in 28 ms, left no shared memory or
+    semaphore, and an E-stop returned without error with `command.serial` unchanged, so the
+    server answers `RCS_ERROR`, `not_sent` (`COMMAND_NOT_ACCEPTED_MESSAGE`). Such a helper is
+    never used by a command that is not a stop (`has_running_helper()`, `restart_if_lost()`,
+    `_process_ready_for_a_call()` treat it as not running for them); the stop detaches it
+    before its turn passes and ends it afterwards (`detach_helper_started_for_a_stop`,
+    `reap_detached_helper`, in `_send_holding_the_turn`'s `finally`). The child is disposable, so a failed connection cannot poison the
+    server.
+  - No pre-send read: the stop is judged by the newest good read (`_newest_echo`).
+    `_status_can_judge(..., may_declare_gone=False)` compares it with the serial; on a stop's
+    path it only answers (False: `acknowledged` unset, the serial not accepted by a targeted
+    WaitComplete, nothing held) and **declares nothing**.
+  - **A stop only reads the gone flag.** It makes no shared memory check of its own; finding
+    LinuxCNC gone is the instance watch thread's and the other commands' job. Once the flag is
+    set, the admission gate sends the stop through a helper started after it. A declaration
+    made by a holder of the turn sets only the reason (`_declare_linuxcnc_gone(
+    holding_the_turn=True)`); the reporting thread does the rest under the state lock.
+  - **Normal commands prepare before the turn** (`_prepare_before_the_turn`): first they wait
+    out the hold (`_wait_out_the_hold`, below); then a dead or unchecked helper is replaced
+    with its status check (`restart_if_lost(raise_on_failure=True)`; a start that fails
+    refuses the command, `not_sent`), the commands of `COMMANDS_READING_THE_STATUS_FIRST` read
+    their bounds (`_read_bounds_before_the_turn`), and program open resolves its path
+    (`_validate_nc_path`, used by `_handle_program_cmd` when it holds the turn). The
+    `_Preparation` carries the connection generation. With the turn held,
+    `_preparation_still_holds` checks only flags (the same generation, `has_running_helper()`);
+    if not, the turn is given back and the command prepares again, at most `MAX_TURN_ATTEMPTS`
+    (3) times, then it is refused with `PREPARATION_KEPT_FAILING_MESSAGE` (`not_sent`). Under
+    the turn a command that is not a stop never starts a helper (`CommandHelperNotRunning`):
+    if its helper dies between two messages, the rest is not sent and the helper is replaced
+    after the turn. The per-turn fields (`_turn_stops_accepted_at_arrival`,
+    `_turn_preparation`) are cleared only while the thread still holds the turn (they belong to
+    the next holder afterwards). The `acknowledged` read is made after the turn was given back.
+  - A connect holds the turn only to publish (see "Connecting").
+  - **What a stop can still wait for**: the binding call of a message already written, until
+    LinuxCNC's task echoes it or about 5 s (twice for program open, which the binding sends as
+    two messages in one call), the shared memory check of the command holding the turn (two
+    small /proc reads), the stops ahead of it, and then LinuxCNC's own wait for its own echo
+    before its RPC answers.
+  - **What still delays a stop: the interpreter lock.** LinuxCNC's binding holds it while a
+    status read waits for a held status buffer, so the whole process stops for up to the read
+    timeout. Measured, 5 natural hits each, E-stop with one GetStatus blocked in its read:
+    default 0.1 s read timeout, client send to handler 1.0-2.5 ms and handler to hand-over
+    1.4-2.6 ms; helper killed first, handler to hand-over 27-32 ms (a helper started for the
+    stop without the check, 25-30 ms); 40 GetStatus calls at once, 2.2-3.1 ms and 2.7-3.1 ms.
+    With `--status-read-timeout 10`: send to handler 9.49-9.51 s (the rest of the blocked read,
+    during which `GetServerInfo` also took 9.5 s), then 2.6-8.5 ms to the hand-over (29-31 ms
+    with the helper killed). Keep the default timeout. No end-to-end bound is claimed.
+- **The scheduler.** One `threading.Condition` (the innermost lock), the turn holder (thread id,
+  depth; only connects re-enter), a sorted list of `_WaitingStop`s (one per stop RPC thread), a
+  FIFO of connect tickets and one of command tickets. A stop's turn is **handed to its thread**
+  under the mutex (`_hand_turn_to_next_stop_locked`, called when a stop arrives, on every
+  release, and by each waiting stop every `STOP_TURN_RECHECK_INTERVAL` (50 ms), so a hand-off an
+  exception cut short is made by the next look); the chosen stop leaves the queue only once the
+  turn is assigned to it, and `take_stop_turn` removes its own entry on every way out. When no
+  stop waits: the oldest connect, else the oldest command ticket, and a command only if no hold
+  is active. Ticket order is the order handlers reached the scheduler, not exactly RPC arrival.
+  `SendCommand` calls `release_if_owned()` once more after `_send_stop`, as a last resort.
+- **Stops: rank and the passing limit.** `stop_rank`: state (E-stop, machine off) 0, the rest 1.
+  `_choose_next_stop_locked` (it only chooses; the hand-off removes): highest rank then earliest,
+  but a stop that an E-stop or machine off has already passed `MAX_TIMES_A_STOP_IS_PASSED` (1)
+  times is not passed again, so a stop waits for the stops accepted before it and at most one
+  E-stop or machine off accepted after it (plus the message being written).
+- **Rule: what a stop overtakes is refused.** The stop counter (`stops_accepted`, incremented by
+  `take_stop_turn`) is read as the **first statement of SendCommand**. A command whose counter
+  changed is refused `STOP_OVERTOOK_COMMAND_MESSAGE` (`not_sent` true): at once while it waits,
+  at the last check before the handler, in `_command` before its first message, and **at the
+  helper hand-over** (`_admit_helper_message` compares the counter again, under the channel's
+  lock right before the request line is written, closing the gap after `_command`'s check);
+  between two messages of `coolant`, `set_limit`, `override_config`, `program_options` the rest
+  is not sent (`STOP_CUT_COMMAND_MESSAGE`, `not_sent` false, partial dispatch recorded).
+  `program_open` is one binding call and is not cut. Measured: 3.5-6.2 % of one client's back-to-back feed overrides against another client's stop every 50 ms (8 of 198, 13 of 209, 7 of 198), 0.07 % against a jogging client (1 of about 1500, three runs), all overtaken and `not_sent`, none lost; 6000 jog start/stop pairs from two clients 0-2 ms apart (3000 with the lock free, 3000 with a third client streaming feed overrides): 0 inversions, X never left moving, the start refused in 300-319 of 1000 (978-993 with the third client); a burst of 25 commands: 11 refused each time (limit 14).
+- **Rule: the hold (written stops only).** After a stop's call returns, `_send_holding_the_turn`
+  records it **before the turn passes**: `stop_written(serial, taken=False)` (an `_UntakenStop`
+  in write order; `serial` None when the status cannot judge it, which holds nothing), or
+  `stop_lost()` (a `_LostStop`) when its helper was lost with it or anything after its message
+  may have gone out failed (also in the `finally`, if nothing was recorded and a message had
+  begun). Not written: nothing. A stop taken (the echo at or past its serial, signed 32-bit;
+  `observe_echo` from every good read, or `taken=True`) clears every untaken entry up to its
+  write number and every lost mark with a lower one (`_stop_taken_locked`), so an older stop's
+  outcome never clears a newer one's. `stops_not_taken` is a property computed from the two
+  lists on every read (no copy that could fall out of step). A command that is not a stop
+  waits out the hold **before its turn** in `_wait_out_the_hold`: while held, it reads the
+  status itself (`_read_status_for_the_hold`, under the state lock, no turn held) every
+  `STOP_TAKEN_POLL_INTERVAL` (50 ms), for at most `STOP_HOLD_WAIT` (1.0 s) from its arrival,
+  then is refused (`STOP_NOT_TAKEN_MESSAGE`, or `STOP_LOST_MESSAGE` when a lost stop holds);
+  once the oldest untaken stop was written `STOP_HOLD_WAIT` before its arrival, at once, but
+  **after one read of its own** (without it a hold the task has long ended would never be seen
+  ended while no client reads the status: measured, every command was then refused at once).
+  `wait_for_command_turn` refuses on the hold too and does not give the turn while one is
+  active. There is no watcher thread. Never a timer. Stops are never held.
+- **Reconnects** (`connection_replaced`, from `_swap_in_connection`): the new connection's
+  echo serial is compared (signed) with the newest good read taken **before the new channel's
+  first poll** (a later one could be the old channel's, read meanwhile). Behind it: a LinuxCNC
+  that started again; entries and marks are dropped and the unknown-outcome marker is cleared.
+  Otherwise it is taken for the same LinuxCNC seen through a fresh channel: entries and marks
+  stay (the stops may still be in its queue) and the new read is reported as evidence. The
+  limit: echo order alone cannot prove identity. A LinuxCNC that started again and whose echo
+  has already passed the old value looks the same, and its hold then stays until a stop is
+  taken. Every reconnect clears the dispatch record and the issued serials; while the hold is
+  active an untargeted WaitComplete then answers `RCS_ERROR` `WAIT_CONNECTION_CHANGED_MESSAGE`
+  instead of "nothing sent, so done" (`_latest_command_to_wait_on`). Reconnects come from
+  GetStatus/StreamStatus (`_reconnect`) as before. Measured: an E-stop written to the frozen task (answered after LinuxCNC's 5 s, `acknowledged` false), then a forced `linuxcnc.error` on the next status read, taken by a GetStatus, which reconnected (a new helper started): `stops_not_taken` stayed 1 and a feed override was refused with the hold's text, 6 of 6; an untargeted WaitComplete after the reconnect answered `RCS_ERROR` `WAIT_CONNECTION_CHANGED_MESSAGE`, 6 of 6; the hold cleared 0.12-0.19 s after `SIGCONT` (reads through the server).
+- **WaitComplete and stops.** A stop is an ordinary dispatch: `_begin_outstanding_dispatch`,
+  `_record_dispatch`, `_finish_outstanding_dispatch` in `_send_holding_the_turn`, so an
+  untargeted wait that arrives while it is being sent follows it like any command. A stop
+  lost with its helper sets `_latest_outcome_unknown` (`WAIT_COMMAND_LOST_MESSAGE`).
+- **Two clients streaming stops** (what `stops_not_taken` counts):
+  Measured, two clients each sending a stop every 20 ms for 3 s to a frozen task, three runs: 258-268 stops, every one written once the task ran and answered `acknowledged` true; the echo reached the last stop 6.8-7.2 s after `SIGCONT` (one write at a time). `stops_not_taken` stayed 0 throughout: it counts only stops whose call has returned with the echo behind, and while the task was frozen no call had returned (the first was in LinuxCNC's wait), and afterwards each was taken by the time its call returned. Stops waiting for their turn are not counted; they are ahead of every command by priority instead.
+- **The worker budget** (`call_budget.py`). Two executors. **The command pool**:
+  `SendCommand` alone, sent there by `CommandPoolRouter` (the first interceptor: gRPC takes
+  the executor from the handler the whole pipeline returns, through the behaviour's
+  `experimental_thread_pool` attribute, read by `_select_thread_pool_for_behavior` in
+  grpc/_server.py; the behaviour is wrapped in a plain function because a bound method cannot
+  carry the attribute). Its threads are named `linuxcnc-command`; the router logs an error once
+  if `SendCommand` runs on another thread (a gRPC that ignores the attribute).
+  `worker_budget(n)` = (health watchers, long-lived calls, command workers, commands): the pool
+  has `max(MIN_COMMAND_WORKERS, n // 2)` threads (4 at least), and commands that are not stops
+  may take all but `STOP_WORKERS_RESERVED` (2) of them (`max_concurrent_commands`,
+  `TOO_MANY_COMMANDS_MESSAGE`); stops are never counted or refused, and a stop holds a pool
+  thread for its whole RPC (LinuxCNC's waits included), so many stops sent to a frozen task can
+  fill the pool and its queue. **The general pool** (`n` threads):
+  health watchers `min(4, (n - SHORT_CALL_WORKERS_LEFT) // 2)`, streams and WaitComplete the
+  rest of `n - SHORT_CALL_WORKERS_LEFT` (2): (0, 0, 4, 2) at 1 worker, (4, 4, 5, 3) at 10,
+  (4, 26, 16, 14) at 32. `LongLivedCallBudget`, an interceptor, refuses a stream or WaitComplete
+  beyond its share with `RESOURCE_EXHAUSTED` and counts health `Watch` without refusing it (the
+  health servicer's own limit answers `UNIMPLEMENTED` first). It counts inside the handler (an
+  interceptor runs on gRPC's serving thread before the call has a worker, and can only choose a
+  handler) and gives the count back on the handler's end or gRPC's callback, whichever is
+  first. Not counted: the other unary RPCs. **What it does not bound**: the router runs before
+  the request is read and cannot tell a stop from another `SendCommand`; the pool's queue is
+  first come first served; and a command refused over the limit still takes a pool thread for
+  the moment its refusal takes. A client that sends `SendCommand` faster than they are refused
+  (there is no authentication) fills that queue, and a stop sent then waits behind it before
+  its handler runs. And a status read that waits for a held buffer stops the whole process,
+  both pools included. Both pools are `ShutdownTolerantExecutor`s (`new_command_pool`,
+  `new_general_pool`): `create_server`'s stop wrapper shuts them down only after the
+  transport's stop event (at most `SHUTDOWN_WAIT_TIMEOUT`, in a daemon thread so `stop()`
+  returns as gRPC's does), and a `submit()` after that returns a cancelled future instead of
+  raising into gRPC's serving thread. `TestWorkerBudget` fills the general pool on a real gRPC
+  server with 10 workers (4 status streams, 4 watchers, `GetStatus` calls blocked behind the
+  state lock and more queued) and every command the limit allows (one blocked in its send, two
+  waiting), and requires the E-stop's handler to start within 0.5 s on a command pool thread;
+  without the router it fails. Measured on the 2.9.4 sim (32 workers, task frozen holding no
+  buffer): the E-stop's handler started 0.4-1.2 ms after it was sent, on a `linuxcnc-command_N` thread, 5 of 5; with the same 14 commands and 64 threads flooding `SendCommand` calls that were refused (about 48,800 per run): 15.6-16.5 ms, 5 of 5. Its RPC answered after about 8.5 s (the blocked command's wait, then its own), `acknowledged` false.
+- **Shutdown.** `close()` wakes the waiting commands (`wake_waiters`); they are refused
+  (`SERVER_SHUTTING_DOWN_MESSAGE`). A stop already waiting for its turn is still written by its
+  own RPC thread; after `close()` the channel starts a helper (without the check) for each stop
+  call that still arrives, and **no helper with the status check is started after close()**: a
+  command that is not a stop gets `CommandHelperNotRunning` (refused), also for the rest of a
+  command under way. No bound is claimed. Test: `test_a_stop_waiting_for_its_turn_at_close_is_written`.
+  Measured: `SIGTERM` 1.2 s after an E-stop queued behind a blocked mode change: the E-stop was written when the mode change's call returned (about 5 s), during the shutdown, and was in effect after `SIGCONT`, 3 of 3 (its RPC ended `UNAVAILABLE` as the transport closed); `SIGKILL`: lost, 3 of 3 (it was waiting for its turn in the killed process).
+- **Gone.** Stops after "gone" go through a helper started for them (admission gate); the status
+  says nothing about them (`_status_can_judge` is false), so they are written and hold nothing,
+  and waiting and held commands are refused with the gone text.
+- **A stop never waits on a helper that has not started the call ahead.** The helper writes
+  `{"id": n, "started": true}` after it has read a request and before it calls into LinuxCNC
+  (`command_helper_process.py`). After the hand-over the channel waits at most
+  `HELPER_CALL_START_TIMEOUT` (1 s) for that line (`_wait_for_the_start`). When the wait
+  ends without it, the pipe is looked at once more without waiting (`line_already_written`):
+  a line there is judged like one that came in time, so a helper whose "started" line came as
+  the wait ended is **not killed** (it is inside, or about to enter, its call to LinuxCNC) and
+  the reply is awaited as for any call. Only if there is still nothing is it killed, and then
+  everything it wrote is read (`kill_and_read_the_rest`):
+  - the first line is exactly `{"id": n, "started": true}` (`id` an `int`, not a `bool`, equal to
+    the request's; `started` the JSON literal true; no other field): the call is under way.
+    Compared with types, because `{"id": true, "started": 1}` equals it in Python;
+  - dead (killed, or ended by itself) and **nothing at all** after the request: it never
+    began the call and, dead, never will, so LinuxCNC was given nothing:
+    `CommandHelperDidNotStart`, `not_sent` true (certain), and a stop is sent once more;
+  - **anything else is unknown**: a "started" line written between the last look and the kill,
+    a partial line, a final reply without its "started" line before it (the call may have
+    run), a line for another request, a line that is not JSON, a failed read, a helper that
+    could not be ended, or any exception while finding out (`_hand_over` catches it). All of
+    these are `CommandHelperLost`, `not_sent` false, `helper_was_lost`, a lost stop holds,
+    and a stop is not sent again. The in-flight flag, the helper reference and the loss record
+    are cleared or set in a `finally` (`_forget_helper_after_a_failed_start`), so no failure
+    leaves the channel "in flight".
+
+  Tests: `TestAFailureWhileLookingAtAKilledHelper` (the drain fails after the kill: "may have
+  been sent", channel cleared; a stop holds as lost and is not retried),
+  `test_an_unexpected_first_line_leaves_the_outcome_unknown` (final reply, other id, not
+  JSON, `{"id": true, "started": 1}` followed by a final reply; a stop is handed over once), `TestAStartLineThatComesAsTheWaitEnds` (not killed, the
+  reply awaited).
+
+  **A helper killed inside its call** (the rare race above; also one killed after
+  `HELPER_REPLY_TIMEOUT`) could die holding the command or status buffer's semaphore (the
+  call writes the command and reads the status while it waits for the echo), which LinuxCNC
+  takes without SEM_UNDO: that channel then stays blocked until LinuxCNC is restarted. **The
+  server only logs this, by decision.** The channel reports a helper lost after a whole
+  request to `on_helper_killed_in_a_call` only once its exit has been collected
+  (`exit_status` set; not after a wait that timed out or a kill that failed, when it may
+  still be in its call), and `_log_buffers_held_by_a_dead_helper` logs one error line if a
+  semaphore reads 0 with that pid as the process of its last operation (`semctl(GETPID)`).
+  It never declares LinuxCNC gone, changes health or calls `on_unrecoverable`: a pid can be
+  reused and the value can change between the two reads, so one look proves nothing, and a
+  false "gone" would stop the server of a healthy machine. A status buffer that really stays
+  taken is still found by the status reads' own check (`_check_semaphore_holder`, two
+  findings). A blocked command buffer is not detected beyond the log line: commands then
+  time out in LinuxCNC's own wait. Not looked at where the semaphore cannot be read (not
+  Linux, no NML keys, a container that does not share the PID namespace: GETPID 0). Tests:
+  `TestABufferHeldByAHelperThatDiedInItsCall` (exit collected and a buffer held by the dead
+  pid: one error line and nothing else, for each buffer; a free semaphore: nothing; exit not
+  collected: no look at all). Measured on the
+  2.9.4 sim, a helper SIGKILLed right after its "started" line (feed override, the server's
+  real helper script): 0 of 3000 left the command buffer's semaphore held (600 rounds with
+  delays of 0 or 0-3000 us, 1500 with 0 or 0-300 us, 900 with 0 or 0-30 ms, which spans the
+  whole call: 142 of those had returned before the kill), and 0 of 900 the status buffer's.
+  In 1709 rounds the killed helper had made the last operation on the command semaphore,
+  i.e. had written its message and let go. A child that took the
+  semaphore with `semop(-1)` and was killed left value 0 with its own pid as holder, which is
+  what the check looks for. With the look before the kill, a helper is only killed after a
+  call start that took over a second, so the race needs that stall to end within
+  microseconds of the kill.
+
+  What is not certain: whether a helper that did write "started" sent anything. After
+  "started" the wait is LinuxCNC's own (the accepted one-writer limit) under
+  `HELPER_REPLY_TIMEOUT`. While a request of a command that is not a stop waits for room in the
+  pipe, the write gives up as soon as a stop has overtaken it (`give_up_writing`, asked every
+  `HELPER_WRITE_LOOK_INTERVAL`, and again right before every write but the first, so a stop
+  accepted during a wait or between two partial writes never finds the rest of the line
+  written after it: `test_a_write_that_waited_for_room_asks_again_before_it_goes_on`,
+  `test_a_write_that_took_part_of_the_line_asks_again_before_the_rest`); the newline never went
+  out, so the helper is killed and nothing was sent. A stop whose non-delivery is certain (broken pipe before the write, or no
+  "started") is written once more through a new helper (`_forward`); after "started" the
+  uncertainty stays. Tests: `TestAHelperThatDoesNotStartTheCall`,
+  `test_a_write_into_a_full_pipe_gives_up_when_asked`. Measured on the 2.9.4 sim (5 runs each):
+  the helper SIGSTOPped before it read a feed override, an E-stop sent 0.2 s later was written
+  0.83-0.85 s after it was sent (about 1.04 s after the hand-over), the feed override answered
+  `not_sent`; the helper SIGSTOPped after "started" (inside a call to a frozen task, then the
+  task continued): the E-stop was written 29.8-29.9 s after it was sent, at
+  `HELPER_REPLY_TIMEOUT`, the command answered "may have been sent". Healthy medians with the
+  "started" line, 100 each: E-stop 205 ms, abort 77, jog stop 28.6, mode change 54, feed
+  override 31.2 (31.4 without it). Again with the look before the kill
+  (5 runs): helper SIGSTOPped before it read, E-stop written 0.82-0.84 s after it was sent;
+  medians of two runs of 100 each, E-stop 217 and 215 ms, abort 88 and 81, jog stop 28.4 and
+  30.4, mode change 59 and 57, feed override 30.0 and 30.5.
+- **A stop's `acknowledged` is opportunistic.** After its turn, a stop's RPC only tries the state
+  lock (`_task_has_echoed(..., wait_for_the_lock=False)`); taken, `acknowledged` is unset and the
+  RPC returns, so a status read holding the lock cannot keep command threads that other stops
+  need. The hold is recorded before the turn passes and needs no lock. Normal commands keep the
+  blocking read. `TestAStopsAcknowledgementDoesNotWaitForTheStateLock`. Measured (state lock held
+  6 s by a measuring hook, 14 jog starts held in their preparation, three E-stops 0.2 s apart,
+  3 runs): the E-stops were written 2-57 ms after they were sent and all answered within 0.6 s,
+  `acknowledged` unset; the jog starts were refused as overtaken.
+- **A dispatch the status cannot judge has an unknown outcome.** `_record_dispatch` with
+  `accept_for_targeted_waits` false (another LinuxCNC's status, or LinuxCNC gone) also sets
+  `_latest_outcome_unknown = WAIT_OUTCOME_NOT_JUDGED_MESSAGE`, in the success and the partial
+  dispatch paths: an untargeted WaitComplete answers RCS_ERROR instead of comparing that serial
+  with the wrong echo. WaitComplete also looks at the gone flag again after its own poll (a
+  holder of the turn sets it without the state lock). `TestAWaitOnACommandTheStatusCannotJudge`.
+- **A stop's helper is chosen once and leaves with it.** `begin_command(for_a_stop=True)` starts
+  nothing; the call starts one if needed, once the admission gate has said which kind
+  (`_decide_process_for_this_message`). A helper started for a stop is taken off the channel
+  while the stop still holds the turn (`detach_helper_started_for_a_stop`) and ended outside it
+  (`reap_detached_helper`), so no later command, a stop included, borrows it.
+  `TestAStopsOwnHelper`.
+- **A queued command refused at its turn for the hold reads first.** A hold published while a
+  command waited for its turn (the stop was accepted before the command arrived, so it is not
+  overtaken) makes `wait_for_command_turn` return the hold text with nobody having read the
+  status. The command then prepares once more (`_send_command_that_is_not_a_stop`), and the
+  preparation reads before it refuses. Every such read waits for the state lock at most
+  `HOLD_READ_LOCK_TIMEOUT` (1 s). `TestAQueuedCommandHeldByAStopPublishedWhileItWaited`.
+- **`stops_not_taken` changes on reads.** It falls when a good status read shows the echo, so a
+  servicer used directly, without `create_server`'s instance watch (which polls every 2 s), keeps
+  a stale count while its clients call only GetServerInfo. A held command reads for itself.
+- **Tried and removed** (do not rebuild without knowing why they went):
+  - **Parallel stop writers** (a pool of stop helper processes writing a stop at once, next to a
+    normal command's send). With two writers the write order cannot be known, so neither the
+    hold nor WaitComplete can be judged: measured over 616 stops handed over right after a
+    normal command, the command reached LinuxCNC after the stop 2 times, and 1-3 of 1000 jog
+    start/stop pairs were written in the other order.
+  - **A stop sender thread with early answers** (stops accepted by the RPC, written by one
+    sender thread, the RPC answered within a second with a progress value). Stops accepted but
+    not yet written needed owners, recovery when the sender died, and a final publication of
+    each outcome, and three rounds of fixes could not make that sound: a stop could disappear
+    before its hand-over and hold for ever, recovery could report `not_sent` after another
+    sender had written the same stop, and a partial recovery could give WaitComplete a false
+    `RCS_DONE`.
+- Tests: `tests/test_command_scheduler.py` (rewritten for this scheduler: turn order, the
+  passing limit, connects, overtaking, the hold, lost stops, a fake clock where time matters),
+  `tests/test_stop_priority.py` (the servicer through the helper stand-in, with `StandInTask`
+  moving the echo serial unless frozen, `BlockedStatus` holding the state lock and blocking every
+  poll, and in-process with a blocking command object), `tests/test_call_budget.py`. Among them:
+  `TestAFailureAtAnyStatementOfAStopsTurn` raises, by a line tracer on the stop's RPC thread, an
+  `InjectedEnd` (a `BaseException`) and a `RuntimeError` at every statement of the stop's turn in
+  the servicer (`_send_stop`, `_send_holding_the_turn`, `_status_can_judge`, `_record_dispatch`,
+  the outstanding-dispatch pair, `_nothing_was_written`, `_linuxcnc_took_a_message`,
+  `_admit_helper_message`, `_command`) **and in the scheduler** (`take_stop_turn`, the hand-off and
+  choice, `stop_written`, `stop_lost`, `_stop_taken_locked`, `_update_hold_locked`,
+  `release_if_owned`, `_release_locked`); `try` and `pass` lines are skipped (they run no code,
+  and in CPython 3.12 an exception injected at a `try` line escapes an enclosing `with`). 131 of
+  the 214 points per kind are reached; each case checks the turn is free, no stop is left
+  waiting, the count matches the hold, and a later stop is written with nothing held after.
+  `test_a_stop_after_the_last_check_is_still_caught_at_the_hand_over` (a stop accepted in the
+  admission gate refuses the message there), `test_waiting_stop_is_sent_although_its_client_went_away`
+  (`test_command_helper.py`), `TestNoCheckedHelperAfterClose`, `TestMalformedReplySerial`
+  (below), `test_both_pools_are_shut_down_after_the_transport_has_stopped`. The hold wait is
+  patched short only in the tests that wait it out; `NEVER` (30 s) elsewhere. A held command is
+  detected by its own status reads (`wait_until_held`). The e2e suite has `TestE2EStopsFirst`.
+  The frozen-task test runs `frozen_stop_round` up to `FROZEN_STOP_ROUNDS` (3) times, until the
+  mode command had its turn before the E-stop (else it is refused as overtaken): the order in
+  the server is read from the answers, the pauses only pace it. It checks the E-stop's serial is
+  the mode command's plus one, its RPC answered after LinuxCNC's waits (> 5 s) with
+  `acknowledged` false, the queued feed override refused (overtaken or held), `stops_not_taken`
+  1 and a command refused while frozen. Each round freezes with `stop_task_holding_nothing`,
+  thaws on every way out and, only if the E-stop was submitted, waits for that RPC to end. An
+  RPC the server answered ended after the stop was written (the hold is recorded before, so
+  from then on a count of 0 means taken; a count sampled earlier could be 0 because the stop
+  was not written yet); one its client ended (a deadline) may leave the stop still queued, so
+  then the round first waits until it has been counted. Then it reads the server (GetStatus)
+  until the echo reaches the E-stop's serial (when its answer carried one) or
+  `stops_not_taken` is 0, before it puts the machine back on; a round that never submitted
+  it does not wait. It fails if that fails (unless the round already failed). The
+  two-client test checks that nothing is lost silently, that the final echo reaches the highest
+  accepted serial, that jogs were seen moving and the axis never left moving, and that the final
+  jog stop was answered and stopped the axis.
 
 **Starting without LinuxCNC** (all measured on the 2.9 sim; do not "simplify" or extend any
 of this without re-measuring):
@@ -1078,7 +1554,7 @@ of this without re-measuring):
   start, and nothing else would end that helper (no reply is awaited, `restart_if_lost()`
   does nothing on a closed channel).
   Answers: not gone → `ADMIT_THROUGH_CURRENT_HELPER`; gone and the command only stops
-  things (`_sending_only_a_stop`, set under the command lock in `_send_in_turn`) →
+  things (`_sending_only_a_stop`, set under the command lock in `_send_holding_the_turn`) →
   `ADMIT_THROUGH_FRESH_HELPER`: a helper that predates the decision is ended (commands go
   one at a time, so it is idle; it exits without destroying its channels) and one started
   for it is used (`started_for_fresh_messages`); gone otherwise → `REFUSE`, nothing handed
@@ -1101,14 +1577,12 @@ of this without re-measuring):
   would have been written into the removed queue (measured: 5 s, `acknowledged` false, never
   carried out). In-process every command, stops too, is refused: the only command channel
   is the gone LinuxCNC's. **A stop's index check depends neither on a status read nor on the
-  old machine's counts**: once LinuxCNC is gone, and whenever the validation poll fails, a
-  jog stop or spindle off is checked against the binding's fixed array sizes
-  (`BINDING_INDEX_BOUNDS`: 16 joints, 9 axes, 8 spindles), since a restarted LinuxCNC may
-  have more joints or spindles than the old one. Whether LinuxCNC is gone is decided in
-  `_index_bound` under the state lock, in the same hold as the status read (it can be found
-  gone while the validator waits for the lock). Negative indices are always refused (-1
-  means "all joints" only for home and unhome, which are not stops). Anything that is not a
-  stop re-raises the failed poll.
+  old machine's counts**: a jog stop or spindle off is always checked against the binding's
+  fixed array sizes (`BINDING_INDEX_BOUNDS`: 16 joints, 9 axes, 8 spindles; see "Stops
+  first"), which also covers a restarted LinuxCNC with more joints or spindles than the old
+  one. Negative indices are always refused (-1 means "all joints" only for home and unhome,
+  which are not stops). Anything that is not a stop reads its bounds before the turn and is
+  refused if that read fails.
 - **Nothing read before the transition is published after it.** `_task_has_echoed` checks
   "gone" in the lock hold of its read (and after the poll), and leaves `acknowledged` unset
   once gone. The status RPCs check in the lock hold of their poll; StreamStatus also checks
@@ -1188,14 +1662,16 @@ of this without re-measuring):
   of the three runs whatever the others did, and the first failure is raised at the end. The
   servicer comes last because `close()` takes up to about 8.5 s (the bounds below). The
   transport's shutdown and grace period must not start late because of that.
-- `close()` is bounded. It sets the stop flag first, without the lock; a connect checks the
+- `close()` waits for nothing without a limit (the limits below are its own waits; a status
+  read that holds the interpreter lock stretches every one of them, so no total is claimed).
+  It sets the stop flag first, without the lock; a connect checks the
   flag and publishes its channels in one lock hold, so no connect starts after that. Then it
   sets every stream wake event (they have their own lock), so status streams end even when
   the servicer lock is stuck; the flag has to be set before that, because a stream registers
   its event and then checks the flag. Then it passes through the servicer lock, which waits
   out a connect that had just checked the flag, for at most `CLOSE_LOCK_TIMEOUT` (1 s). Then
-  it closes the command helper channel (at most about 1.5 s: 0.5 s for the channel's own
-  lock, 0.5 s for an idle helper to end after its pipe is closed, 0.5 s after a kill), stops
+  it closes the command helper channel (0.5 s for the channel's own lock, 0.5 s for an idle
+  helper to end after its pipe is closed, 0.5 s after a kill), stops
   the error reader and joins the waiting thread and the instance watch (at most 2 s each).
   It never takes the
   command lock: a command in progress can hold that for as long as the task does not answer.
@@ -1210,9 +1686,10 @@ of this without re-measuring):
     the flag is set).
   - `close()` may be called again.
   - A command is not sent afterwards, unless it only stops things. `SendCommand` asks
-    `_reason_not_to_send(request, context)` while it waits for the command lock (every
-    `LOCK_ACQUIRE_SLICE`) and once more inside the command lock as the last step before the
-    handler, after `begin_command()` (which may start a helper) and the fallback echo sample:
+    `_reason_not_to_send(request, context)` while it waits for its turn (on every look of
+    the scheduler, at least every `LOCK_ACQUIRE_SLICE`; `close()` wakes the waiters through
+    `wake_waiters()`) and once more with the turn held as the last step before the
+    handler, after `begin_command()` (which starts no helper for it) and the serial read:
     with the stop flag set, or with `context.is_active()` false (the client went away while
     the command waited), the answer is `RCS_ERROR` with `not_sent` true and nothing is sent or
     recorded. Keep the check inside the command lock and right before the first thing that
@@ -1275,24 +1752,35 @@ of this without re-measuring):
   by shutdown, so a process stopping while an RPC is in one can exit later than the grace
   period. StreamStatus's wait between updates is interrupted (see Streaming waits).
 
-**Connecting**: `_connect()` holds the command lock throughout, so it waits for a command in
-progress and no command runs while the channels change. With the helper it first starts a new
-`HelperCommandChannel` (outside the state lock; the helper's own `stat.poll()` is its
-connection check, so a LinuxCNC that is down fails the child, not this process). Then, under
-the state lock, it creates the new `stat`, command channel (the helper channel, or
-`linuxcnc.command()` without the helper) and `error_channel` in locals and polls the new
-`stat` first. Only if all of that succeeds does it publish the three channels, reset
-`_latest_dispatch_record` to `None`, empty `_issued_linuxcnc_serials` and increment
-`_connection_generation`. A failed attempt changes nothing and ends the helper it started;
-a successful one ends the previous helper.
+**Connecting**: `_connect(expected_snapshot=None)` runs one at a time (`_connect_serializer`)
+and builds everything **outside the turn and the state lock**: with the helper it first starts
+a new `HelperCommandChannel` (the helper's own `stat.poll()` is its connection check, so a
+LinuxCNC that is down fails the child, not this process), then creates the new `stat`, command
+channel (the helper channel, or `linuxcnc.command()` without the helper; either must have an
+int `serial`, else `LinuxCNCNotSupported`, before anything is polled, see "LinuxCNC version")
+and `error_channel` in locals and polls the new `stat` twice. Only then `_publish_connection` takes the state lock,
+checks the stop flag, the gone reason and (from `_connect_if_unchanged_since`) the snapshot, and
+tries for the turn without waiting (see Thread Safety); with both held, `_swap_in_connection`
+only assigns: the three channels, `_latest_dispatch_record = None`, an empty
+`_issued_linuxcnc_serials`, the hold decision (`connection_replaced`, see "Stops first": a new
+echo serial behind the newest good read taken *before the new channel's first poll* means a
+LinuxCNC that started again; compared with a later one it could look backwards only because
+the old channel read on, `test_a_read_on_the_old_channel_during_the_connect_does_not_end_the_hold`),
+the newest good read, the auto error mode decided beforehand (`_auto_error_mode_for`, an INI
+read outside every lock), `_connection_generation += 1`, and the health listener
+(`_set_connected`). A stop waits for a connect only for that. A failed attempt changes nothing and ends the helper it started; a successful one
+ends the previous helper. A connect that cannot publish (closed, gone, snapshot changed) ends
+its helper.
 
 **WaitComplete**: waits on the latest command this server dispatched and **ignores
 `request.serial`** (legacy semantics, same as 1.0.0; the serial is only echoed back). Do not
 make it target a specific serial: that changes results for existing clients (after send A,
 send B, a wait on A's serial must report B).
-It does not call `linuxcnc.command().wait_complete()` and does not hold the lock while
-waiting. It takes `_latest_dispatch_record` once, then loops: take the lock, `stat.poll()`,
-read `echo_serial_number` and `state`, release, decide in `_completion_state`, sleep
+It does not call `linuxcnc.command().wait_complete()` and holds no lock while waiting. It
+takes its target once, under the dispatch lock (`_latest_command_to_wait_on`, which never
+waits for a status read), then loops: resolve the target under the dispatch lock, take the
+state lock (bounded by the deadline, `_acquire_lock_until`), `stat.poll()`, read
+`echo_serial_number` and `state`, release, decide in `_completion_state`, sleep
 `WAIT_COMPLETE_POLL_INTERVAL` (50 ms). An estop sent meanwhile is not blocked.
 Because the target is taken once, at the start, a command sent by another client during the
 wait is not followed: the wait returns `RCS_DONE` (rule 2) once LinuxCNC has moved past its
@@ -1302,29 +1790,33 @@ The rule in `_completion_state`, checked in this order. Rules 2 to 4 mirror the 
 LinuxCNC's own `wait_complete` (`emcWaitCommandComplete` in `emcmodule.cc`). Rule 1 is this
 server's own: the native function has no such shortcut, but nothing dispatched through this
 server means there is nothing of ours to wait for.
-0. (Untargeted waits only, checked before the others.) A command being sent when the wait
-   took its target (`_outstanding_dispatch`, see "Command helper process"): keep waiting
-   until that command's send is over, then apply rules 1 to 5 to the record its send left:
-   `_finished_dispatch_records` keeps, per command number, the latest record at the moment
-   the command was cleared, for the last `FINISHED_DISPATCHES_REMEMBERED` (64) commands, so a
-   wait whose command and then a later one finished between two of its looks still judges
-   its own command. A wait that finds its number no longer kept uses
-   `_latest_dispatch_record`, as an untargeted wait always did. While the send lasts the wait ends only at its timeout (`RCS_EXEC`). This keeps
-   1.0's meaning (there the wait could not take its target before the send was over)
-   without holding a lock.
-1. No record at all (nothing sent since connecting, or a reconnect reset it):
-   `RCS_DONE` immediately, whatever `state` is.
+0. (Untargeted waits only, checked before the others.) The target is, in this order: the
+   command being sent (`_outstanding_dispatch`, a `_DispatchInProgress` object; a stop being
+   sent is one like any other); else the latest command's unknown outcome
+   (`_latest_outcome_unknown`, answered `RCS_ERROR` with its text at once); else
+   `_latest_dispatch_record`. The wait holds the object itself, not a number: once the command
+   is finished it uses the record and unknown text it left; an unknown text answers
+   `RCS_ERROR`, a record goes on to rules 1 to 4. Those values are set under the dispatch lock
+   in the step that finishes the command, so a wait sees either the unfinished work or exactly
+   what it left, however many commands finish after it. While the work is unfinished the wait
+   ends only at its timeout (`RCS_EXEC`). This keeps 1.0's meaning (there the wait could not
+   take its target before the send was over) without holding a lock. A missing record while
+   the stop hold is active can only come from a reconnect (every stop written makes a record;
+   one lost sets the unknown text): the target is then the unknown text
+   `WAIT_CONNECTION_CHANGED_MESSAGE` ("The connection to LinuxCNC changed; the latest
+   command's outcome is not known"), not rule 1.
+1. No record at all, nothing outstanding and no hold active (nothing sent since connecting,
+   or a reconnect reset it): `RCS_DONE` immediately, whatever `state` is.
 2. Record with a LinuxCNC serial, echo serial **past** it: `RCS_DONE` immediately, whatever
    `state` is. `state` now belongs to a later command, so it says nothing about the awaited
    one, which may still be executing or may have failed.
 3. Record with a LinuxCNC serial, echo serial **equal** to it: `state` if it is `RCS_DONE`
    or `RCS_ERROR`; keep waiting while it is `RCS_EXEC`.
 4. Record with a LinuxCNC serial, echo serial **behind** it: keep waiting.
-5. Fallback record (no `.serial`): `state` once the echo serial is past the pre-dispatch
-   sample and `state` is `RCS_DONE` or `RCS_ERROR`; otherwise keep waiting.
 
-"Past", "equal" and "behind" come from `_signed_serial_difference`, a signed 32-bit modular
-difference, in rules 2 to 5. LinuxCNC's serial is a C `int` and LinuxCNC compares with
+Every record has a LinuxCNC serial (the server needs `command.serial`, see "LinuxCNC
+version"). "Past", "equal" and "behind" come from `_signed_serial_difference`, a signed 32-bit
+modular difference, in rules 2 to 4. LinuxCNC's serial is a C `int` and LinuxCNC compares with
 `int serial_diff = echo_serial_number - serial`, so the order stays right across the wrap
 from 2147483647 to -2147483648. Do not compare two LinuxCNC serials with `<` or `>`.
 
@@ -1410,9 +1902,10 @@ the server cannot hide its reading from the GUI; never claim it can.
   `on-demand` by default stalled every headless machine, `always` by default takes most
   popups from every GUI. Hence `auto`. Do not change the default back to `on-demand`
   without re-measuring a headless machine.
-- **How `auto` decides** (`_decide_auto_error_mode`, called from `_connect` in the lock hold
-  that publishes the channels, so on the first connect and on every reconnect; the reader
-  polls under that lock, so it never reads a new channel under the old decision): read
+- **How `auto` decides** (`_auto_error_mode_for`, called by `_connect` before it holds
+  anything, on the first connect and on every reconnect; the decision is applied in the lock
+  hold that publishes the channels, and the reader polls under that lock, so it never reads a
+  new channel under the old decision): read
   `[DISPLAY]DISPLAY` with `linuxcnc.ini(stat.ini_filename).find("DISPLAY", "DISPLAY")`
   (`ini_filename` via `getattr`, as GetMachineConfig does), take the first whitespace-
   separated word (LinuxCNC's launcher runs `$1` of the value and passes the rest as
@@ -1426,8 +1919,7 @@ the server cannot hide its reading from the GUI; never claim it can.
   it in its status update; `mdro` does not read it and is left out) the
   broker reads like `on-demand`, otherwise like `always` (`auto_mode_for_display`):
   `dummy`, `linuxcncrsh`, `halui`-only setups, custom programs, `headless`, an empty value,
-  a missing section, an unreadable INI, a `find` that returns no string, no `ini_filename`
-  (LinuxCNC 2.8). Nothing in it raises: a connect must not fail over the INI. The decision
+  a missing section, an unreadable INI, a `find` that returns no string, no `ini_filename`. Nothing in it raises: a connect must not fail over the INI. The decision
   is logged at INFO in one line naming the value and the mode, plus "pass --error-channel
   on-demand if this display reads LinuxCNC's error messages itself" when it chose
   `always`. Before the first connect the broker's `effective_mode` is `None` and it reads
@@ -1569,8 +2061,8 @@ against a hostile local user changing ancestor directories.
 **GetMachineConfig**: `machine_config.py` builds `MachineConfig` from a polled `stat` plus an
 INI lookup (`linuxcnc.ini(stat.ini_filename).find`, opened on every call, inside the lock).
 `ini_filename` is read with `getattr(stat, "ini_filename", "")` in both the RPC and
-`build_machine_config`: LinuxCNC 2.8's status has no such attribute, and an empty name ends
-as `ini_readable = false` like any file that cannot be opened.
+`build_machine_config` (a status without it is tolerated), and an empty name ends as
+`ini_readable = false` like any file that cannot be opened.
 - Status supplies limits, units, `axis_mask`, counts and `kinematics_type`; the INI supplies
   kinematics, coordinates, velocities, accelerations, home sequences and display hints.
 - `stat.joint` always has 16 entries; only the first `stat.joints` are real, and only those
@@ -1590,7 +2082,7 @@ as `ini_readable = false` like any file that cannot be opened.
   extra joints keep their `JointConfig` with `axis_letter` empty and are in no
   `AxisConfig.joints`, while `joint_axis_mapping_known` stays true. Without this, default
   coordinates with four joints and one extra joint reported joint 3 as A. `extra_joint_count`
-  reads `stat.num_extrajoints` with `getattr` (LinuxCNC 2.8 has none) and uses 0 unless it is a
+  reads `stat.num_extrajoints` with `getattr` and uses 0 unless it is a
   plain int from 0 to the joint count. No proto field was added: known mapping plus empty
   letter already says "drives no axis", and `TrajectoryStatus.num_extrajoints` has the count.
 - A missing INI value is 0/empty (`home_sequence` is `optional`, since 0 is a real sequence).
@@ -1629,6 +2121,10 @@ server is waiting for LinuxCNC.
 - The mock reports `MOCK_SERVER_VERSION` (`0.0.0-mock`, deliberately not a release number, and
   repeated in the Go, Node and Rust tests) and `MOCK_LINUXCNC_VERSION`, which its status uses
   too.
+- `stops_not_taken` (field 5) is `CommandScheduler.stops_not_taken`, a property computed from
+  the hold's two lists on every read; GetServerInfo reads it once, without the scheduler's
+  mutex or any other lock. The mock reports 0 (its LinuxCNC takes everything at once) and
+  answers every stop like any command, `acknowledged` true.
 
 **ReadFile**: returns `bytes` (not `string`, so chunk boundaries can split UTF-8 and non-UTF-8
 files still read). One response carries at most `MAX_READ_CHUNK_BYTES` (1 MiB), which keeps it
@@ -1681,9 +2177,10 @@ cannot be resolved (`RuntimeError` from `resolve()` for a symlink loop, Python <
   imports `real_entry_count` itself.
 - `limits.misc_error` is `list(stat.misc_error)`: LinuxCNC's own array, whose length is not
   the joint count. Do not pad or cut it to the joints (1.0 sent one zero per joint).
-- LinuxCNC 2.8's status lacks `ini_filename`, `num_extrajoints`, `tool_from_pocket` and
-  `misc_error`, and calls `motion_id` `id`. Each is read with `getattr` and a default (and
-  `motion_id` falls back to `id`), so a 2.8 status maps. `tests/test_linuxcnc_mapper.py`
+- A status shaped like LinuxCNC 2.8's (no `ini_filename`, `num_extrajoints`,
+  `tool_from_pocket` or `misc_error`, and `id` for `motion_id`) still maps: each is read with
+  `getattr` and a default (and `motion_id` falls back to `id`). That is tolerance kept in the
+  mapper; the server does not support 2.8 (see "LinuxCNC version"). `tests/test_linuxcnc_mapper.py`
   builds a strict 2.8-shaped status (`status_shaped_like_linuxcnc_2_8`) that raises on any
   other missing attribute; a new attribute read must be checked against it.
 - `tool.tool_table` leaves out entries with id 0 (as 1.0 did; keeping empty slots would
@@ -1696,7 +2193,7 @@ cannot be resolved (`RuntimeError` from `resolve()` for a symlink loop, Python <
   after `T4` `pocket_prepped` was 5, matching the entry with id 4. It is `optional` because 0
   is a real index and a 1.0 server sets nothing, and because an optional field is not a
   required property in ts-proto object literals. LinuxCNC's binding builds `stat.tool_table`
-  with one entry per table index and skips none (read in `emcmodule.cc`, 2.8 and 2.9), so
+  with one entry per table index and skips none (read in `emcmodule.cc`), so
   the position in that tuple is the index. So an entry's id can be -1 (an empty slot; only
   id 0 is left out), and the proto comment and `api-reference.md` tell clients to ignore
   entries whose id is not positive. The e2e test
@@ -1708,9 +2205,10 @@ cannot be resolved (`RuntimeError` from `resolve()` for a symlink loop, Python <
 **HAL service (`hal_service.py`, `hal_mapper.py`)**: read-only. `hal_mapper.py` does not
 import `hal`; the service passes in what it read, so the mapper is testable without LinuxCNC.
 - **Needs LinuxCNC 2.9.** The service lists everything with `hal.get_info_pins`,
-  `get_info_signals` and `get_info_params`, which 2.8's `hal` module does not have, and
-  `HalServiceServicer()` calls `get_info_pins` in its constructor. `create_server` always
-  builds it, so the packaged server needs 2.9 even though the LinuxCNC service handles 2.8.
+  `get_info_signals` and `get_info_params`, which 2.8's `hal` module does not have.
+  `HalServiceServicer()` checks for all three before it makes its component and raises
+  `RuntimeError(HAL_NOT_SUPPORTED_MESSAGE)` without them; `create_server` always builds it, so
+  that is how the server refuses 2.8 (see "LinuxCNC version").
 - **Type numbers** come from the `hal` module (`read_hal_type_constants`; the newer names
   `HAL_BOOL`/`HAL_REAL`/`HAL_SINT`/`HAL_UINT` are tried first), with hal.h's numbers as the
   fallback: bit 1, float 2, s32 3, u32 4, **port 5**. HAL has no separate 64-bit type numbers
@@ -1782,7 +2280,9 @@ not `off` starts the `linuxcnc-error-reader` thread in its constructor. The
 they run later in the same session. The fixtures in `test_machine_config.py`,
 `test_file_read_resolve.py`, `test_error_broker.py` and `test_connection.py` close what they
 build; `test_linuxcnc_service.py`, which constructs servicers inline, has an autouse fixture
-that records every `ErrorBroker.start` and stops those brokers after the test.
+that records every `ErrorBroker.start` and stops those brokers after the test. A test that
+patches `threading.Thread.start` to silence the gone reporter must use
+`without_the_gone_reporter` (test_command_helper.py), which silences only that thread.
 
 **Tests for a stopped task holding a buffer** (`tests/test_status_stall.py`): `LinuxCNCModel`
 models the measured binding behaviour (a read with the semaphore held sleeps the fake timeout,
@@ -1794,6 +2294,18 @@ detection untouched, the fake error dropped, the fallback and the child processe
 service module's timings are patched small there (`FAKE_*`); `test_the_documented_values`
 pins the real ones. The e2e side is described under "A task stopped while it holds a
 buffer".
+
+**Mock server ports**: `tests/mock_server.py` binds with `grpc.so_reuseport` 0 and prints the
+port it bound (`READY:<port>`); `test_integration.py`'s `MockServerFixture` asks for port 0
+and reads it. With fixed ports and gRPC's default `SO_REUSEPORT`, two test runs at once
+shared a port silently, and a test reached the other run's mock while it was stopping
+(measured: `CANCELLED` in 1 of 10 parallel full runs,
+`test_a_refused_name_is_refused_before_the_connection_is_looked_at`). The Go
+(`client_test.go`), Node (`client.test.ts`) and Rust (`integration_test.rs`) client tests
+start the mock with `--port 0` too and dial the port from its `READY:<port>` line; a mock
+that ends without that line is a failure in each (Rust used to treat it as success and dial
+a fixed port). The mock mirrors the server's stop rules for indexes (a stop is checked
+against LinuxCNC's fixed arrays) and answers a refused stop `STOP_NOT_WRITTEN`.
 
 **Tests and helper processes**: an autouse fixture in `tests/conftest.py` (`helper_stand_in`)
 puts `tests/helper_stand_in/` first on `PYTHONPATH` for every test, so any helper a test starts

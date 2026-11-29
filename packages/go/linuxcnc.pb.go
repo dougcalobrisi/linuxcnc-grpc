@@ -2505,7 +2505,7 @@ type LimitStatus struct {
 	LimitFlags []int32                `protobuf:"varint,1,rep,packed,name=limit_flags,json=limitFlags,proto3" json:"limit_flags,omitempty"` // One per joint the machine has, in joint order
 	Homed      []bool                 `protobuf:"varint,2,rep,packed,name=homed,proto3" json:"homed,omitempty"`                             // Homed status, one per joint the machine has
 	// LinuxCNC's misc error inputs. The length is that of LinuxCNC's own array,
-	// not one entry per joint. Empty on LinuxCNC 2.8, which does not report it.
+	// not one entry per joint. Empty if LinuxCNC's status does not report it.
 	MiscError     []int32 `protobuf:"varint,3,rep,packed,name=misc_error,json=miscError,proto3" json:"misc_error,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -4911,7 +4911,8 @@ type CommandResponse struct {
 	// left it at 0. A label only: it is NOT LinuxCNC's serial.
 	Serial int32 `protobuf:"varint,1,opt,name=serial,proto3" json:"serial,omitempty"`
 	// From SendCommand: RCS_DONE means the command was dispatched to LinuxCNC,
-	// not that it finished. From WaitComplete: the outcome of the wait.
+	// not that it finished (a stop is answered the same way, once its send
+	// has returned). From WaitComplete: the outcome of the wait.
 	Status       RcsStatus `protobuf:"varint,2,opt,name=status,proto3,enum=linuxcnc.RcsStatus" json:"status,omitempty"`
 	ErrorMessage string    `protobuf:"bytes,3,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"` // Error message if status is RCS_ERROR
 	// LinuxCNC's own serial number for the command the server handed to
@@ -4926,29 +4927,29 @@ type CommandResponse struct {
 	// set_limit, override_config, program_options, and program open, a close
 	// followed by the open) it is the serial of the last one LinuxCNC took. Unset
 	// when the command was not dispatched, which includes a command LinuxCNC
-	// did not take, or when the LinuxCNC bindings on the server do not expose
-	// the serial.
+	// did not take.
 	LinuxcncSerial *int32 `protobuf:"varint,4,opt,name=linuxcnc_serial,json=linuxcncSerial,proto3,oneof" json:"linuxcnc_serial,omitempty"`
-	// From SendCommand: whether LinuxCNC's task had taken the command when the
-	// server's send returned. True: the task had echoed linuxcnc_serial. False:
-	// the command was written to LinuxCNC's command queue, but the task had
-	// not echoed it after LinuxCNC's own wait of about 5 seconds, so the task
+	// From SendCommand: what a good status read made after the server's send
+	// returned showed. True: the task had echoed linuxcnc_serial. False: the
+	// command was written to LinuxCNC's command queue, but the task had not
+	// echoed it (LinuxCNC's own wait of about 5 seconds ran out), so the task
 	// is not answering. The command is not withdrawn: it stays in the queue
 	// and runs when the task answers again, unless that LinuxCNC has shut
 	// down or been restarted meanwhile. Unset when the server cannot tell:
-	// nothing was dispatched, the LinuxCNC bindings on the server do not
-	// expose the serial, the server's status turned out to belong to another
-	// LinuxCNC than the one that took the command (the server then stops),
-	// or the server is older than this field. It does not
-	// change status: RCS_DONE still means "dispatched". For a command sent as
-	// several LinuxCNC messages it describes the last one LinuxCNC took.
+	// nothing was dispatched, no good status read was made after the send
+	// (the status could not be read), the server's status turned out to belong to another LinuxCNC than the one
+	// that took the command (the server then stops), or the server is older
+	// than this field. It does not change status: RCS_DONE still means
+	// "dispatched". For a command sent as several LinuxCNC messages it
+	// describes the last one LinuxCNC took.
 	Acknowledged *bool `protobuf:"varint,5,opt,name=acknowledged,proto3,oneof" json:"acknowledged,omitempty"`
 	// From SendCommand, with RCS_ERROR: true when the server is certain that
 	// nothing was written to LinuxCNC for this request, so sending it again
 	// cannot run it twice. False does not mean that something was written,
 	// only that the server cannot rule it out (a failure during a send, a
-	// command of several messages that failed part-way, a command helper
-	// process that died while it had the command). A server older than this
+	// command of several messages that failed part-way or that a stop cut
+	// short, a command helper process that died while it had the command). A
+	// command refused because of a stop is true. A server older than this
 	// field never sets it.
 	NotSent       bool `protobuf:"varint,6,opt,name=not_sent,json=notSent,proto3" json:"not_sent,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -6458,8 +6459,19 @@ type ServerInfo struct {
 	// reports "auto" until it has connected and then the mode it chose from the
 	// INI file's [DISPLAY]DISPLAY. Empty from a server that predates the field.
 	ErrorChannelMode string `protobuf:"bytes,4,opt,name=error_channel_mode,json=errorChannelMode,proto3" json:"error_channel_mode,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// How many stops this server wrote to LinuxCNC that its task is not
+	// known to have taken: a stop whose send returned with the echo behind
+	// its serial (CommandResponse.acknowledged false) counts until a good
+	// status read shows the echo at or past it; a stop lost with the
+	// server's command helper process (it may still be in LinuxCNC's queue)
+	// counts until a stop written after it has been taken. While it is above
+	// 0, commands that are not stops are held and then refused (see
+	// SendCommand). A reconnect to the same LinuxCNC keeps it; one to a
+	// LinuxCNC that started again (its echo serial went backwards) clears
+	// it. Always 0 from a server older than this field.
+	StopsNotTaken int32 `protobuf:"varint,5,opt,name=stops_not_taken,json=stopsNotTaken,proto3" json:"stops_not_taken,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ServerInfo) Reset() {
@@ -6518,6 +6530,13 @@ func (x *ServerInfo) GetErrorChannelMode() string {
 		return x.ErrorChannelMode
 	}
 	return ""
+}
+
+func (x *ServerInfo) GetStopsNotTaken() int32 {
+	if x != nil {
+		return x.StopsNotTaken
+	}
+	return 0
 }
 
 var File_linuxcnc_proto protoreflect.FileDescriptor
@@ -6997,13 +7016,14 @@ const file_linuxcnc_proto_rawDesc = "" +
 	"\x12nc_files_directory\x18\x19 \x01(\tR\x10ncFilesDirectory\x12-\n" +
 	"\x06joints\x18\x1e \x03(\v2\x15.linuxcnc.JointConfigR\x06joints\x12(\n" +
 	"\x04axes\x18\x1f \x03(\v2\x14.linuxcnc.AxisConfigR\x04axes\"\x16\n" +
-	"\x14GetServerInfoRequest\"\xbb\x01\n" +
+	"\x14GetServerInfoRequest\"\xe3\x01\n" +
 	"\n" +
 	"ServerInfo\x12%\n" +
 	"\x0eserver_version\x18\x01 \x01(\tR\rserverVersion\x12-\n" +
 	"\x12linuxcnc_connected\x18\x02 \x01(\bR\x11linuxcncConnected\x12)\n" +
 	"\x10linuxcnc_version\x18\x03 \x01(\tR\x0flinuxcncVersion\x12,\n" +
-	"\x12error_channel_mode\x18\x04 \x01(\tR\x10errorChannelMode*w\n" +
+	"\x12error_channel_mode\x18\x04 \x01(\tR\x10errorChannelMode\x12&\n" +
+	"\x0fstops_not_taken\x18\x05 \x01(\x05R\rstopsNotTaken*w\n" +
 	"\vInterpState\x12\x1c\n" +
 	"\x18INTERP_STATE_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vINTERP_IDLE\x10\x01\x12\x12\n" +

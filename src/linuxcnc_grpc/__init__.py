@@ -28,6 +28,17 @@ Direct proto access:
 
 __version__ = "1.0.0"
 
+import os as _os
+
+# Before anything imports grpc: gRPC's fork support is off unless the user
+# turned it on. With it on, every child this process forks (the command
+# helper, the reachability check) runs gRPC's fork handlers between fork and
+# exec, which start about 17 gRPC threads in the child (measured, grpcio 1.76
+# and 1.85, macOS and Linux); a child stuck there on one of gRPC's locks never
+# reaches exec, and the server waits for it for ever. The children exec at
+# once and use no gRPC, so nothing needs the handlers.
+_os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "false")
+
 # =============================================================================
 # RE-EXPORT ALL PROTOBUF TYPES FROM linuxcnc_pb
 # =============================================================================

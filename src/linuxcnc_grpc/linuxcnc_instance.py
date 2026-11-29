@@ -37,6 +37,7 @@ SHM_DEST = 0o1000
 SYSV_MAPPING_PREFIX = "/SYSV"
 # The NML buffer LinuxCNC's status channel reads.
 STATUS_BUFFER_NAME = "emcStatus"
+COMMAND_BUFFER_NAME = "emcCommand"
 # HAL's and RTAPI's shared memory keys, fixed in LinuxCNC's sources
 # (HAL_KEY in hal_priv.h, "HAL2"; RTAPI_KEY in the user-space RTAPI, "HHL4").
 # The server process attaches both through its HAL component.
