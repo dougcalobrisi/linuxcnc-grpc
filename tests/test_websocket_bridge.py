@@ -4656,6 +4656,174 @@ class TestStartAndCloseWhenInterrupted:
         assert bridge_thread_names() == []
 
 
+class TestBindBeforeStart:
+    """bind() takes the port without accepting; start() then accepts."""
+
+    def test_bind_takes_the_port_and_starts_no_thread(self, grpc_backend):
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
+        try:
+            bridge.bind()
+
+            bound_port = bridge.bound_port
+            assert bound_port
+            assert bridge_thread_names() == []
+            assert bridge.channel is None
+            # The port is taken: nobody else can have it.
+            with pytest.raises(OSError):
+                socket.create_server(("127.0.0.1", bound_port)).close()
+
+            bridge.start()
+            assert bridge.bound_port == bound_port
+            with WebSocketClient(bridge_url(bridge)) as websocket_client_under_test:
+                LinuxCNCWebSocketStub(websocket_client_under_test).GetStatus(
+                    linuxcnc_pb2.GetStatusRequest()
+                )
+        finally:
+            bridge.close()
+        assert bridge_thread_names() == []
+
+    def test_client_that_connects_before_start_is_served_after_it(
+        self, grpc_backend, linuxcnc_servicer
+    ):
+        """Between bind() and start() a client waits; its stop is not lost."""
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
+        call_outcome = []
+
+        def connect_and_stop():
+            try:
+                with WebSocketClient(
+                    bridge_url(bridge), open_timeout=STEP_TIMEOUT_SECONDS
+                ) as early_client:
+                    call_outcome.append(
+                        LinuxCNCWebSocketStub(early_client).SendCommand(
+                            estop_command(serial=7), timeout=STEP_TIMEOUT_SECONDS
+                        )
+                    )
+            except Exception as failure:
+                call_outcome.append(failure)
+
+        try:
+            bridge.bind()
+            early_client_thread = threading.Thread(target=connect_and_stop, name="test-early")
+            early_client_thread.start()
+            # Nothing accepts it yet.
+            early_client_thread.join(0.3)
+            assert early_client_thread.is_alive()
+            assert linuxcnc_servicer.received_command_serials == []
+
+            bridge.start()
+            early_client_thread.join(STEP_TIMEOUT_SECONDS)
+            assert not early_client_thread.is_alive()
+        finally:
+            bridge.close()
+        (command_response,) = call_outcome
+        assert isinstance(command_response, linuxcnc_pb2.CommandResponse), command_response
+        assert linuxcnc_servicer.received_command_serials == [7]
+
+    def test_bind_to_a_port_in_use_fails_and_leaves_nothing_open(
+        self, grpc_backend, monkeypatch
+    ):
+        wake_socket_pairs = []
+        real_socketpair = socket.socketpair
+
+        def recorded_socketpair(*arguments):
+            socket_pair = real_socketpair(*arguments)
+            wake_socket_pairs.append(socket_pair)
+            return socket_pair
+
+        with socket.create_server(("127.0.0.1", 0)) as port_holder:
+            busy_port = port_holder.getsockname()[1]
+            bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", busy_port)
+            with monkeypatch.context() as patched:
+                patched.setattr(socket, "socketpair", recorded_socketpair)
+                with pytest.raises(OSError):
+                    bridge.bind()
+            assert bridge.bound_port is None
+            assert bridge.channel is None
+            assert bridge_thread_names() == []
+            assert all(
+                opened_socket.fileno() == -1
+                for socket_pair in wake_socket_pairs
+                for opened_socket in socket_pair
+            )
+            # start() tries the port itself and fails the same way.
+            with pytest.raises(OSError):
+                bridge.start()
+            assert bridge_thread_names() == []
+        # Once the port is free the same bridge binds and starts.
+        try:
+            bridge.bind()
+            bridge.start()
+            assert bridge.bound_port == busy_port
+        finally:
+            bridge.close()
+        assert bridge_thread_names() == []
+
+    def test_close_gives_back_a_port_that_was_only_bound(self, grpc_backend):
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
+        bridge.bind()
+        bound_port = bridge.bound_port
+
+        bridge.close()
+
+        with socket.create_server(("127.0.0.1", bound_port)):
+            pass
+        assert bridge_thread_names() == []
+        with pytest.raises(RuntimeError, match="has been closed"):
+            bridge.bind()
+        with pytest.raises(RuntimeError, match="has been closed"):
+            bridge.start()
+        bridge.close()  # a second close does nothing
+
+    def test_bind_is_refused_once_bound_or_started(self, grpc_backend):
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
+        try:
+            bridge.bind()
+            with pytest.raises(RuntimeError, match="already been bound"):
+                bridge.bind()
+            bridge.start()
+            with pytest.raises(RuntimeError, match="already been bound"):
+                bridge.bind()
+            with pytest.raises(RuntimeError, match="already been started"):
+                bridge.start()
+            with WebSocketClient(bridge_url(bridge)) as websocket_client_under_test:
+                LinuxCNCWebSocketStub(websocket_client_under_test).GetStatus(
+                    linuxcnc_pb2.GetStatusRequest()
+                )
+        finally:
+            bridge.close()
+
+    def test_start_that_fails_after_bind_gives_the_port_back(self, grpc_backend, monkeypatch):
+        bridge = WebSocketBridge(grpc_backend[1], "127.0.0.1", 0)
+        bridge.bind()
+        bound_port = bridge.bound_port
+
+        def channel_that_cannot_be_made(*arguments, **options):
+            raise RuntimeError("no channel")
+
+        try:
+            with monkeypatch.context() as patched:
+                patched.setattr(
+                    websocket_bridge.grpc, "insecure_channel", channel_that_cannot_be_made
+                )
+                with pytest.raises(RuntimeError, match="no channel"):
+                    bridge.start()
+            assert bridge.bound_port is None
+            assert bridge_thread_names() == []
+            with socket.create_server(("127.0.0.1", bound_port)):
+                pass
+            # Undone completely: the bridge binds and starts again.
+            bridge.bind()
+            bridge.start()
+            with WebSocketClient(bridge_url(bridge)) as websocket_client_under_test:
+                LinuxCNCWebSocketStub(websocket_client_under_test).GetStatus(
+                    linuxcnc_pb2.GetStatusRequest()
+                )
+        finally:
+            bridge.close()
+        assert bridge_thread_names() == []
+
+
 class OwnerRecordingLock:
     """A lock that says which thread holds it and which threads have asked for it."""
 

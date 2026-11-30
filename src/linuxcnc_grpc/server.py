@@ -831,21 +831,16 @@ def serve(
             status_read_timeout=status_read_timeout,
         )
 
-        server.start()
-        logger.info("=" * 60)
-        logger.info("LinuxCNC + HAL gRPC Server")
-        logger.info("=" * 60)
         # With port 0 the server chose one, which the bridge has to forward to.
         grpc_port = server.bound_port if port == 0 else port
-        logger.info(f"Listening on {host}:{grpc_port}")
-        logger.info("")
-        logger.info("Services available:")
-        logger.info("  - LinuxCNCService (linuxcnc.proto)")
-        logger.info("  - HalService (hal.proto)")
-        logger.info("  - Health (grpc.health.v1)")
-        logger.info("")
 
-        # After the gRPC server: the bridge forwards every call to its port.
+        # The bridge's port is bound before the gRPC server is started, for
+        # the reason create_server binds last: a port that cannot be had
+        # must end the process before anything was served. Bound after the
+        # start, a WebSocket port in use let the server answer calls for a
+        # moment on every restart a supervisor made. The bridge accepts
+        # nothing until it is started below; a client that connects before
+        # that waits.
         if websocket_bridge_class is not None:
             # From the server as it was built, so the bridge never forwards
             # more than the server's own budget leaves room for.
@@ -861,6 +856,23 @@ def serve(
                 max_long_running_calls=bridge_call_limits.long_running_calls,
                 max_short_calls=bridge_call_limits.short_calls,
             )
+            websocket_bridge.bind()
+
+        server.start()
+        logger.info("=" * 60)
+        logger.info("LinuxCNC + HAL gRPC Server")
+        logger.info("=" * 60)
+        logger.info(f"Listening on {host}:{grpc_port}")
+        logger.info("")
+        logger.info("Services available:")
+        logger.info("  - LinuxCNCService (linuxcnc.proto)")
+        logger.info("  - HalService (hal.proto)")
+        logger.info("  - Health (grpc.health.v1)")
+        logger.info("")
+
+        # Accepting only after the gRPC server has started: the bridge
+        # forwards every call to its port.
+        if websocket_bridge is not None:
             websocket_bridge.start()
             logger.info(f"WebSocket bridge on port {websocket_bridge.bound_port}")
             logger.info("")
@@ -880,8 +892,10 @@ def serve(
             logger.info("Shutdown signal received, stopping server...")
         failure_is_propagating = False
     finally:
-        # Also on a failure above (a server.start() that raised included),
-        # so the servicer's threads never outlive serve(). If create_server
+        # Also on a failure above (a server.start() that raised included,
+        # and a WebSocket port that could not be bound: the gRPC server was
+        # not started then, and stopping it closes the servicer), so the
+        # servicer's threads never outlive serve(). If create_server
         # failed there is no server, and it has cleaned up after itself.
         try:
             try:

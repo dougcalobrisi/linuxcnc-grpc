@@ -1995,6 +1995,10 @@ class WebSocketBridge:
         # half-way.
         self._accepting_stopped = False
         self._closing = False
+        # True from the end of a bind() that succeeded until the port is
+        # given back: the listening socket and the wake pair are open and
+        # `_bound_port` is set. start() binds only if this is False.
+        self._is_bound = False
         self._closing_started = threading.Event()
         self._websocket_server = None
         self._listening_socket = None
@@ -2011,7 +2015,7 @@ class WebSocketBridge:
 
     @property
     def bound_port(self):
-        """The port being listened on, or None before start()."""
+        """The port being listened on, or None before bind() or start()."""
         return self._bound_port
 
     def max_request_bytes(self, method_name: str) -> int:
@@ -2245,21 +2249,33 @@ class WebSocketBridge:
             return grpc_callable(request_bytes, timeout=timeout_seconds)
         return grpc_callable.future(request_bytes, timeout=timeout_seconds)
 
-    def start(self) -> None:
-        """Bind the port and start accepting connections (thread `websocket-bridge`)."""
-        # start() and close() never run at the same time, so whichever runs
-        # is the only one that closes the descriptors, a failed start()'s
-        # rollback included.
-        with self._close_lock:
-            self._start_once()
+    def bind(self) -> None:
+        """
+        Bind the port and listen on it, without accepting anything yet;
+        `bound_port` is known afterwards. start() then begins to accept.
 
-    def _start_once(self) -> None:
-        """The work of start(); `_close_lock` is held."""
+        For a caller that must know the port can be had before it starts
+        what the bridge forwards to: `serve()` binds before it starts the
+        gRPC server, so a port in use ends the process before a single call
+        was served. A client that connects in between waits in the
+        listening socket's backlog until start(). close() gives the port
+        back, also without start().
+
+        Raises:
+            OSError: The port cannot be bound. Nothing is left open.
+            RuntimeError: Already bound or started, or closed.
+        """
+        # As start(): never at the same time as close().
+        with self._close_lock:
+            self._bind_once()
+
+    def _bind_once(self) -> None:
+        """The work of bind(); `_close_lock` is held."""
         with self._lock:
             if self._closing:
                 raise RuntimeError("The WebSocket bridge has been closed")
-            if self._websocket_server is not None and self._accept_thread is not None:
-                raise RuntimeError("The WebSocket bridge has already been started")
+            if self._is_bound:
+                raise RuntimeError("The WebSocket bridge has already been bound")
             if self._websocket_server is not None or self.channel is not None:
                 raise RuntimeError(
                     "Undoing a failed start() of the WebSocket bridge was interrupted: "
@@ -2277,22 +2293,12 @@ class WebSocketBridge:
                 # None lets a request without an Origin header through.
                 accepted_origins = [*self._allowed_origins, None]
 
-            # What start() opens goes into the bridge's fields as soon as it
+            # What is opened goes into the bridge's fields as soon as it
             # exists, so a rollback that is interrupted leaves it to close()
             # (`_close_what_start_acquired`). Until start() returns, only
-            # start() and close() look at them, and never both at once.
-            acquiring_failure = None
-            thread_start_failure = None
+            # bind(), start() and close() look at them, and never two at once.
+            binding_failure = None
             try:
-                channel = self.channel = grpc.insecure_channel(
-                    self._grpc_target,
-                    options=[
-                        ("grpc.max_send_message_length", self.max_message_bytes),
-                        ("grpc.max_receive_message_length", self.max_message_bytes),
-                        # The target is this machine; never through a proxy.
-                        ("grpc.enable_http_proxy", 0),
-                    ],
-                )
                 listen_host, socket_options = _listen_address(self._host)
                 # Only used to bind the port and to build the function that
                 # runs one connection. Its serve_forever() is not: it returns
@@ -2325,6 +2331,55 @@ class WebSocketBridge:
                 # away again before the accepting thread got to it.
                 websocket_server.socket.setblocking(False)
                 self._accept_wake_receiver, self._accept_wake_sender = socket.socketpair()
+                self._bound_port = websocket_server.socket.getsockname()[1]
+                # Last: only a bridge that has all of it is bound.
+                self._is_bound = True
+            except BaseException as failure:
+                # Closed below, outside `_lock`: no thread was started.
+                binding_failure = failure
+        if binding_failure is not None:
+            self._close_what_start_acquired()
+            raise binding_failure
+
+    def start(self) -> None:
+        """
+        Start accepting connections (thread `websocket-bridge`), binding the
+        port first unless bind() has done so. If it fails, nothing is left
+        open, the port bind() bound included.
+        """
+        # start() and close() never run at the same time, so whichever runs
+        # is the only one that closes the descriptors, a failed start()'s
+        # rollback included.
+        with self._close_lock:
+            self._start_once()
+
+    def _start_once(self) -> None:
+        """The work of start(); `_close_lock` is held."""
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("The WebSocket bridge has been closed")
+            if self._websocket_server is not None and self._accept_thread is not None:
+                raise RuntimeError("The WebSocket bridge has already been started")
+            is_bound = self._is_bound
+        if not is_bound:
+            # Refuses a bridge whose failed start() was not undone to the
+            # end, and closes what it opened if it fails.
+            self._bind_once()
+        with self._lock:
+            # What start() opens goes into the bridge's fields as soon as it
+            # exists, as in bind().
+            acquiring_failure = None
+            thread_start_failure = None
+            try:
+                channel = self.channel = grpc.insecure_channel(
+                    self._grpc_target,
+                    options=[
+                        ("grpc.max_send_message_length", self.max_message_bytes),
+                        ("grpc.max_receive_message_length", self.max_message_bytes),
+                        # The target is this machine; never through a proxy.
+                        ("grpc.enable_http_proxy", 0),
+                    ],
+                )
                 grpc_callable_by_method = {
                     method_name: (
                         channel.unary_stream(method_name)
@@ -2332,7 +2387,6 @@ class WebSocketBridge:
                     )
                     for method_name, is_server_stream in self.is_server_stream_by_method.items()
                 }
-                bound_port = websocket_server.socket.getsockname()[1]
                 # Set by the accepting thread itself on its way out: from then
                 # on it touches no descriptor.
                 accepting_ended = threading.Event()
@@ -2354,7 +2408,6 @@ class WebSocketBridge:
             if acquiring_failure is None:
                 try:
                     self._grpc_callable_by_method = grpc_callable_by_method
-                    self._bound_port = bound_port
                     self._accept_thread = accept_thread
                     self._accepting_ended = accepting_ended
                     self._dispatcher_thread = dispatcher_thread
@@ -2539,6 +2592,9 @@ class WebSocketBridge:
         close() finishes it; `_websocket_server` is cleared last, and until
         then start() refuses to run.
         """
+        with self._lock:
+            # First: a bridge that has lost any of it is not bound.
+            self._is_bound = False
         self._close_listening_descriptors()
         with self._lock:
             channel = self.channel

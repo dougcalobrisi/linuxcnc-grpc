@@ -4,6 +4,7 @@ import logging
 import signal
 import socket
 import sys
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -130,6 +131,7 @@ class ServeRun:
             server_module.DEFAULT_MAX_WORKERS
         )
         self.bridge = MagicMock(name="bridge")
+        self.bridge.bind.side_effect = lambda: self.events.append("bridge.bind")
         self.bridge.start.side_effect = lambda: self.events.append("bridge.start")
         self.bridge.close.side_effect = lambda: self.events.append("bridge.close")
         self.bridge_class = MagicMock(name="WebSocketBridge", return_value=self.bridge)
@@ -205,11 +207,15 @@ def test_no_bridge_is_created_without_a_websocket_port(server_module):
 
 
 def test_bridge_starts_after_the_server_and_closes_before_it_stops(server_module):
+    """
+    Its port is bound before the gRPC server starts (a port that cannot be
+    had must end serve() before anything was served); it accepts only after.
+    """
     serve_run = ServeRun(server_module)
 
     serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
 
-    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+    assert serve_run.events == ["bridge.bind", "server.start", "bridge.start", "bridge.close", "server.stop"]
 
 
 def test_bridge_gets_the_loopback_target_when_the_server_listens_everywhere(server_module):
@@ -662,7 +668,7 @@ def test_server_still_stops_when_closing_the_bridge_fails(server_module):
     with pytest.raises(RuntimeError, match="close failed"):
         serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
 
-    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+    assert serve_run.events == ["bridge.bind", "server.start", "bridge.start", "bridge.close", "server.stop"]
     # Both signal handlers were put back.
     assert serve_run.signal_registrations[-2:] == [
         (signal.SIGINT, "handler-before-serve"),
@@ -682,7 +688,7 @@ def test_server_still_stops_when_closing_the_bridge_is_interrupted(server_module
     with pytest.raises(KeyboardInterrupt):
         serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
 
-    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+    assert serve_run.events == ["bridge.bind", "server.start", "bridge.start", "bridge.close", "server.stop"]
     assert serve_run.signal_registrations[-2:] == [
         (signal.SIGINT, "handler-before-serve"),
         (signal.SIGTERM, "handler-before-serve"),
@@ -690,14 +696,14 @@ def test_server_still_stops_when_closing_the_bridge_is_interrupted(server_module
 
 
 def test_bridge_that_cannot_be_built_leaves_the_server_stopped(server_module):
-    """A failure after server.start() and before the bridge exists."""
+    """A failure after create_server and before the bridge exists: nothing is started."""
     serve_run = ServeRun(server_module)
     serve_run.bridge_class.side_effect = ValueError("no such option")
 
     with pytest.raises(ValueError, match="no such option"):
         serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
 
-    assert serve_run.events == ["server.start", "server.stop"]
+    assert serve_run.events == ["server.stop"]
     assert serve_run.signal_registrations[-2:] == [
         (signal.SIGINT, "handler-before-serve"),
         (signal.SIGTERM, "handler-before-serve"),
@@ -719,7 +725,7 @@ def test_bridge_is_closed_before_the_server_stops_when_linuxcnc_is_out_of_reach_
     with pytest.raises(server_module.UnrecoverableConnectionError, match="failed in this process"):
         serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
 
-    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+    assert serve_run.events == ["bridge.bind", "server.start", "bridge.start", "bridge.close", "server.stop"]
 
 
 def test_unrecoverable_connection_wins_over_a_bridge_that_fails_to_close(server_module, caplog):
@@ -741,7 +747,7 @@ def test_unrecoverable_connection_wins_over_a_bridge_that_fails_to_close(server_
             pytest.raises(server_module.UnrecoverableConnectionError, match="failed in this process"):
         serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
 
-    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+    assert serve_run.events == ["bridge.bind", "server.start", "bridge.start", "bridge.close", "server.stop"]
     bridge_failure_records = [
         log_record for log_record in caplog.records
         if log_record.getMessage() == "Closing the WebSocket bridge failed"
@@ -772,7 +778,7 @@ def test_options_are_checked_and_the_bridge_loaded_before_anything_is_started(se
         serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
     serve_run.load_bridge_class.assert_called_once()
     assert order_of_first_steps[:2] == ["validate", "signal handler"]
-    assert serve_run.events[0] == "server.start"
+    assert serve_run.events[:2] == ["bridge.bind", "server.start"]
 
 
 def test_bridge_that_fails_to_start_is_closed_and_the_server_stopped(server_module):
@@ -780,14 +786,90 @@ def test_bridge_that_fails_to_start_is_closed_and_the_server_stopped(server_modu
 
     def fail_to_start():
         serve_run.events.append("bridge.start")
-        raise OSError("address already in use")
+        raise RuntimeError("can't start new thread")
 
     serve_run.bridge.start.side_effect = fail_to_start
+
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    assert serve_run.events == ["bridge.bind", "server.start", "bridge.start", "bridge.close", "server.stop"]
+
+
+def test_busy_websocket_port_never_starts_the_grpc_server(server_module):
+    """
+    A WebSocket port that cannot be bound ends serve() before the gRPC
+    server has served anything: the bridge is closed, and the server, never
+    started, is stopped (which closes the servicer create_server built).
+    """
+    serve_run = ServeRun(server_module)
+
+    def fail_to_bind():
+        serve_run.events.append("bridge.bind")
+        raise OSError("address already in use")
+
+    serve_run.bridge.bind.side_effect = fail_to_bind
 
     with pytest.raises(OSError, match="address already in use"):
         serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
 
-    assert serve_run.events == ["server.start", "bridge.start", "bridge.close", "server.stop"]
+    assert serve_run.events == ["bridge.bind", "bridge.close", "server.stop"]
+    serve_run.grpc_server.start.assert_not_called()
+    serve_run.bridge.start.assert_not_called()
+    assert serve_run.signal_registrations[-2:] == [
+        (signal.SIGINT, "handler-before-serve"),
+        (signal.SIGTERM, "handler-before-serve"),
+    ]
+
+
+def test_busy_websocket_port_ends_serve_with_the_real_bridge(server_module):
+    """The same with the real bridge and a port another socket holds."""
+    pytest.importorskip("websockets")
+    from linuxcnc_grpc.websocket_bridge import WebSocketBridge
+
+    serve_run = ServeRun(server_module)
+    serve_run.bridge_class = WebSocketBridge
+    threads_before = set(threading.enumerate())
+
+    with socket.create_server(("127.0.0.1", 0)) as port_holder:
+        busy_port = port_holder.getsockname()[1]
+        with pytest.raises(OSError):
+            serve_run.run(host="127.0.0.1", port=50051, websocket_port=busy_port)
+
+    assert serve_run.events == ["server.stop"]
+    serve_run.grpc_server.start.assert_not_called()
+    assert set(threading.enumerate()) == threads_before
+
+
+def test_bridge_is_bound_to_the_port_the_server_was_built_with(server_module):
+    """Built and bound from what create_server recorded, before server.start()."""
+    serve_run = ServeRun(server_module)
+    bridge_built_at = []
+    serve_run.bridge_class.side_effect = lambda **bridge_options: (
+        bridge_built_at.append(list(serve_run.events)) or serve_run.bridge
+    )
+
+    serve_run.run(host="127.0.0.1", port=0, websocket_port=0)
+
+    assert bridge_built_at == [[]]
+    assert serve_run.bridge_class.call_args.kwargs["grpc_target"] == "127.0.0.1:54321"
+
+
+def test_server_that_fails_to_start_gives_the_bound_websocket_port_back(server_module):
+    """server.start() raising after the bridge bound its port: the bridge is closed."""
+    serve_run = ServeRun(server_module)
+
+    def fail_to_start():
+        serve_run.events.append("server.start")
+        raise RuntimeError("the transport did not start")
+
+    serve_run.grpc_server.start.side_effect = fail_to_start
+
+    with pytest.raises(RuntimeError, match="the transport did not start"):
+        serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+    assert serve_run.events == ["bridge.bind", "server.start", "bridge.close", "server.stop"]
+    serve_run.bridge.start.assert_not_called()
 
 
 def test_signal_handler_still_only_records_the_signal(server_module):
@@ -803,4 +885,4 @@ def test_signal_handler_still_only_records_the_signal(server_module):
 
     serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
 
-    assert events_seen_by_the_handler == ["server.start", "bridge.start"]
+    assert events_seen_by_the_handler == ["bridge.bind", "server.start", "bridge.start"]
