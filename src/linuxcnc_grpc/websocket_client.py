@@ -1000,9 +1000,12 @@ class WebSocketClient:
             _send_queued_cancels, "websocket-client-canceller", self._calls_to_cancel,
             self._websocket, self._starts_flushed,
         )
+        # The sender also gets the registry of calls (it holds no reference
+        # to the client), so that at the marker of a client dropped without
+        # close() it finds the stops registered but in no queue.
         self._sender_thread = self._new_worker(
             _send_queued_starts, "websocket-client-sender", self._starts_to_send,
-            self._websocket, self._starts_flushed,
+            self._websocket, self._starts_flushed, self._pending_calls_by_id,
         )
         for worker_start in self._worker_starts:
             # From here until `start()` has returned, the thread may or may
@@ -2148,7 +2151,8 @@ def _read_and_route_one_frame(client_reference, websocket) -> str | None:
 
 
 def _send_queued_starts(
-    client_reference, starts_to_send, websocket, starts_flushed: threading.Event
+    client_reference, starts_to_send, websocket, starts_flushed: threading.Event,
+    calls_by_id: dict,
 ) -> None:
     """
     Sender thread: send each queued `start`, in order (see
@@ -2156,14 +2160,19 @@ def _send_queued_starts(
     that nobody waits for a sender that has gone.
     """
     try:
-        while _send_one_queued_start(client_reference, starts_to_send, websocket):
+        while _send_one_queued_start(client_reference, starts_to_send, websocket, calls_by_id):
             pass
     finally:
         starts_flushed.set()
 
 
-def _send_one_queued_start(client_reference, starts_to_send, websocket) -> bool:
-    """Sender thread: wait for a `start` and send it. False once told to end."""
+def _send_one_queued_start(client_reference, starts_to_send, websocket, calls_by_id) -> bool:
+    """
+    Sender thread: wait for a `start` and send it. False once told to end.
+
+    `calls_by_id` is the client's registry of calls, the same dict object;
+    it refers to the calls only, never to the client.
+    """
     queued_start = starts_to_send.get()
     if queued_start is None:
         return False
@@ -2171,6 +2180,18 @@ def _send_one_queued_start(client_reference, starts_to_send, websocket) -> bool:
     if queued_start is _FLUSH_STOPS_AND_END:
         if client is not None:
             client._hand_over_registered_stops()
+        else:
+            # Dropped without close(): the registry, not the queue, is the
+            # authority, so a stop registered but never queued (its `put`
+            # lost to an interrupt, and the recovery's too) is sent as well.
+            # No lock: with the client gone nothing else changes the dict
+            # (the reader and the canceller need the client, and a thread
+            # inside a client method keeps it alive). Copied first anyway.
+            registered_calls = sorted(
+                list(calls_by_id.values()), key=lambda pending_call: pending_call.call_id
+            )
+            for pending_call in registered_calls:
+                _send_stop_of_a_dropped_client(pending_call, websocket)
         return False
     if client is None:
         # Dropped without close(): its finalizer's marker is on its way.
@@ -2180,16 +2201,23 @@ def _send_one_queued_start(client_reference, starts_to_send, websocket) -> bool:
     return client._send_next_queued_start(queued_start)
 
 
+def _stop_still_to_send(pending_call: _PendingCall) -> bool:
+    """A stop that has its frame and was neither withdrawn nor handed over."""
+    return (
+        pending_call.is_stop
+        and not pending_call.start_withdrawn
+        and not pending_call.start_handed_over
+        and pending_call.encoded_start_frame is not None
+    )
+
+
 def _send_stop_of_a_dropped_client(pending_call: _PendingCall, websocket) -> None:
     """
     Sender thread, the client gone: send the `start` of a stop that is
     still to be sent; skip anything else. Nobody else uses the call now.
+    A stop found both in the queue and in the registry is sent once.
     """
-    if (
-        not pending_call.is_stop
-        or pending_call.start_withdrawn
-        or pending_call.encoded_start_frame is None
-    ):
+    if not _stop_still_to_send(pending_call):
         return
     encoded_frame = pending_call.encoded_start_frame
     pending_call.encoded_start_frame = None

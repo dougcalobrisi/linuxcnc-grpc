@@ -3486,6 +3486,102 @@ class TestCloseFlushesTheStops:
         assert stop_starts_received(server)[0].call_id == registered_stops[0].call_id
 
 
+class PutRaisesTwice:
+    """
+    Stands in for a client's `_starts_to_send`: `put` raises KeyboardInterrupt
+    (before it puts) on its first two calls, then forwards. The sender and the
+    finalizer hold the real queue, so only the client's own puts go through
+    this. Exact where a line tracer is not: a tracer that raises is removed
+    for its thread, so a second injection through it never fires.
+    """
+
+    def __init__(self, real_queue):
+        self.real_queue = real_queue
+        self.raised = []
+
+    def put(self, queued_item):
+        if len(self.raised) < 2:
+            self.raised.append(queued_item)
+            raise KeyboardInterrupt(f"put #{len(self.raised)}")
+        self.real_queue.put(queued_item)
+
+    def __getattr__(self, attribute_name):
+        return getattr(self.real_queue, attribute_name)
+
+
+def make_a_stop_registered_in_no_queue(websocket_client_under_test):
+    """
+    A stop whose `put` in `_start_call` is interrupted, and whose recovery's
+    `put` is interrupted again: it is registered with its frame and in no
+    queue. Made in a caller thread of its own; the interrupts (whose
+    tracebacks hold frames that refer to the client) are let go here.
+    Returns the stop's `_PendingCall`.
+    """
+    put_raises_twice = PutRaisesTwice(websocket_client_under_test._starts_to_send)
+    websocket_client_under_test._starts_to_send = put_raises_twice
+    outcome = []
+
+    def make_the_stop():
+        try:
+            send_stop_through(websocket_client_under_test)
+        except BaseException as error:
+            outcome.append(error)
+
+    caller = threading.Thread(target=make_the_stop, name="test-stop-caller", daemon=True)
+    caller.start()
+    caller.join(STEP_TIMEOUT_SECONDS)
+    assert not caller.is_alive()
+    [raised] = outcome
+    assert len(put_raises_twice.raised) == 2
+    assert isinstance(raised, KeyboardInterrupt) and str(raised) == "put #2"
+    assert isinstance(raised.__context__, KeyboardInterrupt)
+    assert str(raised.__context__) == "put #1"
+    del raised, outcome
+    [stop_call] = registered_stops_of(websocket_client_under_test)
+    assert stop_call.encoded_start_frame is not None
+    assert not stop_call.start_queued
+    assert not stop_call.start_handed_over
+    return stop_call
+
+
+class TestAStopRegisteredInNoQueue:
+    """
+    Two interrupts, one at `_start_call`'s `put` and one at the recovery's,
+    leave a stop registered with its frame and in no queue. close() and the
+    finalizer of a client dropped without close() both send it.
+    """
+
+    def test_close_sends_it(self, scripted_server):
+        server = scripted_server(reads_and_never_answers)
+        websocket_client_under_test = WebSocketClient(server.url)
+        stop_call = make_a_stop_registered_in_no_queue(websocket_client_under_test)
+        websocket_client_under_test.close()
+        assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+        time.sleep(0.2)
+        assert [frame.call_id for frame in stop_starts_received(server)] == [stop_call.call_id]
+
+    def test_a_dropped_client_sends_it(self, scripted_server):
+        connection_closed_for_the_server = threading.Event()
+
+        def reads_and_reports_the_close(scripted_server, websocket):
+            try:
+                reads_and_never_answers(scripted_server, websocket)
+            except ConnectionClosed:
+                connection_closed_for_the_server.set()
+                raise
+
+        server = scripted_server(reads_and_reports_the_close)
+        dropped_client = WebSocketClient(server.url)
+        stop_call = make_a_stop_registered_in_no_queue(dropped_client)
+        dropped_client_reference = weakref.ref(dropped_client)
+        del dropped_client
+        # The registry handed to the sender does not keep the client alive.
+        assert wait_until(lambda: (gc.collect(), dropped_client_reference() is None)[1])
+        assert connection_closed_for_the_server.wait(STEP_TIMEOUT_SECONDS)
+        assert [frame.call_id for frame in stop_starts_received(server)] == [stop_call.call_id]
+        assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
+
+
 def leave_a_stop_by(how, websocket_client_under_test, server, monkeypatch):
     """
     Make a stop and stop waiting for it in the way `how` names, once its
