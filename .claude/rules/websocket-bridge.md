@@ -739,7 +739,9 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   `peer_end_unary_grace_seconds`, `open_timeout_seconds`, `send_buffer_bytes`, for each of
   which `None` means the module constant, read when the bridge is built (which is what tests
   monkeypatch). `bound_port` is the port after `bind()` or `start()`.
-- **Optional extra**: `websocket` (`websockets>=15.0`), also in `dev`. 15.0 is the first
+- **Optional extra**: `websocket` (`websockets>=15.0,<18`, the upper bound because the bridge and
+  the client rely on internals checked on 15, 16 and 17 only; see `release-and-ci.md`), also in
+  `dev`. 15.0 is the first
   release whose threaded server has keepalive pings (`ping_interval=20`, the default, is
   used). `uv.lock` resolves 16.1.1 for Python 3.10 and 17.4 for 3.11 and later (17 needs
   3.11). `make install` runs `uv sync --no-dev`, so on a LinuxCNC machine the extra needs

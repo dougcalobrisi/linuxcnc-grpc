@@ -75,13 +75,14 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── test_status_stall.py   # Status/error buffer held by a stopped task: NML copy, replacement, RPCs
 │   ├── test_examples_syntax.py  # The Python examples compile
 │   ├── command_stand_in.py    # linuxcnc.command() stand-in for handler call assertions
-│   ├── fixtures/              # hal_status.json, linuxcnc_status.json (client tests), linuxcnc_stock.nml (LinuxCNC 2.9.4's stock NML file, unchanged)
+│   ├── fixtures/              # hal_status.json, linuxcnc_status.json (client tests), linuxcnc_stock.nml (LinuxCNC 2.9.4's stock NML file, unchanged), stop_command_vectors.json (the stop list, shared with the browser client's tests)
 │   ├── helper_stand_in/       # Stand-in linuxcnc module for the helper processes tests start
 │   ├── test_file_read_resolve.py  # ReadFile, ResolveFile
 │   ├── test_machine_config.py # GetMachineConfig
 │   ├── test_ini_settings.py   # The one INI read per connection, not started in cycle
 │   ├── test_websocket_bridge.py  # WebSocket bridge, driven by the Python client
 │   ├── test_websocket_client.py  # Python WebSocket client against a scripted server
+│   ├── test_stop_command_vectors.py  # only_stops_things against the shared stop vectors
 │   ├── test_server_options.py # CLI flags, bridge wiring and shutdown order
 │   ├── mock_server.py         # Mock gRPC server for integration tests
 │   └── conftest.py            # Shared fixtures

@@ -454,9 +454,10 @@ between gRPC versions.
 
 A page that makes many calls at once gets them answered a few at a time,
 with up to 64 calls of one connection waiting for their turn. The bridge
-limits what it forwards to the gRPC server, and none of its limits on calls
-holds back a `SendCommand` that only stops something. The one limit that can
-keep a stop out is the number of connections: a page that cannot connect
+limits what it forwards to the gRPC server, and none of its counts or queues
+holds back a `SendCommand` that only stops something (a stop is still
+refused for a request over 64 KiB or a `timeout_ms` of 0, like any command).
+The one limit that can keep a well-formed stop out is the number of connections: a page that cannot connect
 cannot send one (see [Start the bridge](#start-the-bridge)). Its calls are calls of the gRPC server like any other
 client's, so the server's own limits apply to them as well (see
 [Thread Pool](server.md#thread-pool)): the server runs `SendCommand` on
@@ -921,8 +922,8 @@ not exported.
   request would make a larger frame fails on its own with
   `RESOURCE_EXHAUSTED` and nothing is sent, so the bridge does not close the
   connection (1009) under the other calls.
-- TypeScript resolves `linuxcnc-grpc/browser` under every `moduleResolution`
-  setting, `node10` included.
+- TypeScript finds the types of `linuxcnc-grpc/browser` with
+  `moduleResolution` set to `node10`, `node16` or `bundler`.
 - The RPCs are grouped by service: `client.linuxcnc.getStatus(...)`,
   `client.linuxcnc.sendCommand(...)`, `client.linuxcnc.getServerInfo(...)`
   and the rest of `LinuxCNCService`, and

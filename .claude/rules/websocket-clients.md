@@ -352,8 +352,8 @@ paths:
     `e2e-testing.md` say so. After cancelling the stream it sleeps
     `LONG_RUNNING_SLOT_LINGER_SECONDS` + 0.2 s, because the cancelled stream holds a
     bridge long-running place that long (bridge-wide; the per-connection count is freed at
-    once), and a fast run of the class otherwise found a place still taken in the E-stop
-    test. `e2e.yml` sets both variables.
+    once); when the bridge-wide cap was 6, the fast mock run of the class otherwise hit it in
+    the E-stop test. `e2e.yml` sets both variables.
   - **The E-stop test's overlap**: the long WaitComplete is started with
     `websocket_client.call_stream` (it returns once the start frame is with the
     connection; the bridge's method table still treats the call as unary, so the answer

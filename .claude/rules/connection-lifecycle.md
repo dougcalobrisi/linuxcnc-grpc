@@ -152,7 +152,7 @@ of this without re-measuring):
     when a poll raised.
   - `_never_destroy` takes one extra reference through ctypes, so not even the interpreter's
     shutdown frees the object. `test_a_pinned_object_is_not_destroyed_at_interpreter_exit`
-    checks that in a child interpreter; CI runs the suite on Python 3.12 and 3.13. The
+    checks that in a child interpreter; CI runs the suite on Python 3.10, 3.12, 3.13 and 3.14. The
     stand-in logs every destroyed `stat` and `command` to `destroyed.log`, and the helper and
     probe tests check that it stays empty.
   - HAL is not affected: a process holding a `hal.component` of the old LinuxCNC (it ignored
