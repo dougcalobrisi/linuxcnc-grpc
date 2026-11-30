@@ -5,6 +5,7 @@ paths:
   - "packages/node/**"
   - "packages/python/**"
   - "packages/go/**"
+  - "packages/rust/**"
 ---
 
 **Node.js 64-bit integers (post-processing in `generate-protos.sh`)**: ts-proto's

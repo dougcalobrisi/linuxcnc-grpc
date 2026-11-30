@@ -75,4 +75,4 @@ import `hal`; the service passes in what it read, so the mapper is testable with
   "accepted" as a client deadline passing (`DEADLINE_EXCEEDED`), not as a first batch. The
   mock knows 8 names, so "exactly 1000 names accepted" cannot be tested against it.
 - In Node/TypeScript `s64_value`/`u64_value` are JavaScript numbers: exact up to 2^53, the
-  nearest number beyond, never scaled (1.0 divided them by 1e6). See "Generating Protos".
+  nearest number beyond, never scaled (1.0 divided them by 1e6). See "Node.js 64-bit integers" in `proto-generation.md`.

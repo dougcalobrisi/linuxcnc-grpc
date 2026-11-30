@@ -5,7 +5,7 @@ paths:
 ---
 
 **Thread Safety**: `LinuxCNCServiceServicer` has these locks (see "Command helper process"
-and "Stops first" below for why):
+and "Stops first" in `command-helper.md` and `stops-first.md` for why):
 - `_lock`, the state lock (an RLock), guards `_stat`, `_error_channel`, the connection state
   (`_connected` is read lock-free by `_abort_if_disconnected`; it only goes False to True) and
   the replacement state of the status and error channels. It is held across a status read:

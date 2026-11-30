@@ -11,6 +11,11 @@ paths:
   - "**/package.json"
   - "Makefile"
   - "README.md"
+  - "**/package-lock.json"
+  - "**/Cargo.lock"
+  - "**/go.sum"
+  - "docs/content/getting-started.md"
+  - "examples/go/README.md"
 ---
 
 ## Scripts

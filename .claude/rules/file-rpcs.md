@@ -62,8 +62,8 @@ the descriptor is closed by the handler. Size and mtime come from
 returned. A second `fstat` taken before the read is compared with it: if size or
 `st_mtime_ns` changed during the read, the RPC aborts `ABORTED` (the client starts again from
 offset 0) rather than pair bytes of one version with the size and mtime of another. The
-Node client delivers `modified_timestamp` in milliseconds (see "Node.js 64-bit integers"
-below), so a Node client comparing it between chunks misses a same-size
+Node client delivers `modified_timestamp` in milliseconds (see "Node.js 64-bit integers" in `proto-generation.md`),
+so a Node client comparing it between chunks misses a same-size
 rewrite within one millisecond; the server's own check is unaffected. Ancestor
 directories are not protected against a hostile local user (see File Management RPCs for
 what each RPC does and does not guard).
