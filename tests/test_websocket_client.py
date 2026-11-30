@@ -2137,3 +2137,134 @@ class TestReaderThreadFailure:
                 get_status_through(websocket_client_under_test)
             assert later_error.value.code is grpc.StatusCode.UNAVAILABLE
             assert "reader thread failed" in later_error.value.details
+
+
+class TestCancelEndsTheStreamAtOnce:
+    """`cancel()` ends a stream for its caller at once, as in gRPC."""
+
+    def test_buffered_messages_are_not_yielded_after_cancel(self, scripted_server):
+        server = scripted_server(answers_streams_with_messages(8, 16))
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test)
+            pending_call = stream._pending_call
+            assert wait_until(lambda: buffered_message_count(pending_call) == 8)
+            assert next(stream).version[:1] == "0"
+
+            stream.cancel()
+            with pytest.raises(WebSocketRpcError) as stream_error:
+                next(stream)
+            assert stream_error.value.code is grpc.StatusCode.CANCELLED
+            assert buffered_message_count(pending_call) == 0
+            assert list(stream) == []
+            # The server is told; the id stays taken until its `end`.
+            assert wait_until(lambda: server.kinds_received() == ["start", "cancel"])
+            assert pending_call.call_id in websocket_client_under_test._pending_calls_by_id
+
+    def test_stream_without_a_timeout_whose_server_never_ends_it_does_not_hang(
+        self, scripted_server
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test)
+            # Else the start may still be in the writer's queue, and is taken back.
+            assert wait_until(lambda: server.kinds_received() == ["start"])
+            stream.cancel()
+            outcome_kind, stream_error = outcome_within(PROMPT_SECONDS, lambda: next(stream))
+            assert outcome_kind == "raised"
+            assert stream_error.code is grpc.StatusCode.CANCELLED
+            assert wait_until(lambda: server.kinds_received() == ["start", "cancel"])
+
+    def test_cancel_wakes_a_reader_waiting_in_another_thread(self, scripted_server):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test)
+            waiting_reader = BackgroundCall(lambda: next(stream))
+            time.sleep(0.1)
+            assert waiting_reader.is_running()
+            stream.cancel()
+            outcome_kind, stream_error = waiting_reader.result_within(PROMPT_SECONDS)
+            assert outcome_kind == "raised"
+            assert stream_error.code is grpc.StatusCode.CANCELLED
+
+    def test_cancel_after_the_end_arrived_changes_nothing(self, scripted_server):
+        def answers_and_ends(scripted_server, websocket):
+            client_frame = scripted_server.read_client_frame(websocket)
+            send_server_frame(websocket, call_id=client_frame.call_id, message=b"")
+            send_server_frame(websocket, call_id=client_frame.call_id, end=end_of_call())
+            reads_and_never_answers(scripted_server, websocket)
+
+        server = scripted_server(answers_and_ends)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test)
+            assert wait_until(lambda: stream._pending_call.is_over)
+            stream.cancel()
+            # The message that came before the end is still read, and nothing is sent.
+            assert len(list(stream)) == 1
+            time.sleep(0.1)
+            assert server.kinds_received() == ["start"]
+
+
+class TestCancelDuringAClosingHandshake:
+    """
+    The server sends Close and keeps the connection open: every send on it
+    waits for the closing handshake. Neither `cancel()` nor leaving a
+    stream's `with` block may wait with it; the cancel goes out from the
+    canceller thread.
+    """
+
+    @pytest.mark.parametrize("how_the_stream_is_left", ["cancel", "with block"])
+    def test_leaving_a_stream_does_not_wait_for_the_handshake(
+        self, no_threads_left_behind, monkeypatch, how_the_stream_is_left
+    ):
+        # Longer than any wait of the test: only the peer ends the handshake.
+        monkeypatch.setattr(
+            websocket_client, "CLOSE_HANDSHAKE_TIMEOUT_SECONDS", 3 * STEP_TIMEOUT_SECONDS
+        )
+        with socket.create_server(("127.0.0.1", 0)) as listening_socket:
+            listening_socket.settimeout(STEP_TIMEOUT_SECONDS)
+            bridge_port = listening_socket.getsockname()[1]
+            opening = BackgroundCall(lambda: WebSocketClient(f"ws://127.0.0.1:{bridge_port}"))
+            accepted_socket, _ = listening_socket.accept()
+            with accepted_socket:
+                accepted_socket.settimeout(STEP_TIMEOUT_SECONDS)
+                raw_peer_answers_the_opening_handshake(accepted_socket)
+                outcome_kind, websocket_client_under_test = opening.result_within(
+                    STEP_TIMEOUT_SECONDS
+                )
+                assert outcome_kind == "returned"
+                real_send = websocket_client_under_test._websocket.send
+                cancel_send_entered = threading.Event()
+                threads_that_sent_the_cancel = []
+
+                def send_that_reports_the_cancel(encoded_frame):
+                    if frame_kind(encoded_frame) == "cancel":
+                        threads_that_sent_the_cancel.append(threading.current_thread().name)
+                        cancel_send_entered.set()
+                    return real_send(encoded_frame)
+
+                monkeypatch.setattr(
+                    websocket_client_under_test._websocket, "send", send_that_reports_the_cancel
+                )
+                try:
+                    stream = start_status_stream(websocket_client_under_test)
+                    _, start_payload = raw_peer_reads_one_client_frame(accepted_socket)
+                    assert frame_kind(start_payload) == "start"
+                    accepted_socket.sendall(NORMAL_CLOSE_FRAME_FROM_THE_SERVER)
+                    opcode, _ = raw_peer_reads_one_client_frame(accepted_socket)
+                    assert opcode == WEBSOCKET_OPCODE_CLOSE
+
+                    def leave_the_stream():
+                        if how_the_stream_is_left == "cancel":
+                            stream.cancel()
+                        else:
+                            with stream:
+                                pass
+
+                    outcome_kind, _ = outcome_within(PROMPT_SECONDS, leave_the_stream)
+                    assert outcome_kind == "returned"
+                    assert cancel_send_entered.wait(PROMPT_SECONDS)
+                    assert threads_that_sent_the_cancel == ["websocket-client-canceller"]
+                finally:
+                    with contextlib.suppress(OSError):
+                        accepted_socket.shutdown(socket.SHUT_RDWR)
+            websocket_client_under_test.close()

@@ -401,6 +401,26 @@ class _PendingCall:
         self.abandoned = True
         self._buffered_messages.clear()
 
+    def end_locally(self, status_code: grpc.StatusCode, status_message: str) -> bool:
+        """
+        End the call for its caller now, as gRPC's `cancel()` does: set the
+        final status, drop the messages not read yet and keep no more, so
+        the next read gets the status. Returns False, changing nothing, if
+        the call already had a final status.
+
+        Under `_state`, unlike `let_go_of_unread_messages`: the caller may
+        still be reading in another thread, and `next_frame` looks at the
+        buffer and takes from it in one hold of that lock.
+        """
+        with self._state:
+            if self._final_status is not None:
+                return False
+            self._final_status = (status_code, status_message, "")
+            self.abandoned = True
+            self._buffered_messages.clear()
+            self._state.notify_all()
+            return True
+
     def finish(self, status_code: grpc.StatusCode, status_message: str, reason: str = "") -> None:
         """Set the final status, unless the call already has one."""
         with self._state:
@@ -586,8 +606,9 @@ class WebSocketStream:
     The responses of a server-streaming call. Iterate it to receive them.
 
     Iteration ends when the server ends the stream, and raises
-    `WebSocketRpcError` if the stream ends with an error, which includes
-    CANCELLED after `cancel()`. As a context manager it cancels the call on
+    `WebSocketRpcError` if the stream ends with an error. `cancel()` ends it
+    at once, as in gRPC: the next read raises CANCELLED, whatever was still
+    buffered or on its way. As a context manager it cancels the call on
     exit. A stream that is dropped without being read to its end is cancelled
     as well, as a gRPC stream is.
 
@@ -694,9 +715,29 @@ class WebSocketStream:
             return False
 
     def cancel(self) -> None:
-        """Ask the server to cancel the call. Does nothing once it has ended."""
-        if not self._pending_call.is_over:
-            self._client._send_cancel(self._pending_call)
+        """
+        Cancel the call. Does nothing once it has ended.
+
+        The call ends here at once: messages not read yet are dropped, and
+        the next read raises `WebSocketRpcError` CANCELLED, without waiting
+        for the server. A reader waiting in another thread is woken; as for
+        any error of a stream it is raised once, and reads after it end the
+        iteration. The server is told from the client's canceller thread, so
+        this never waits for the connection (a send can wait for a closing
+        handshake the server holds open). The call keeps its id until the
+        server's `end`, as for any call given up.
+        """
+        pending_call = self._pending_call
+        if pending_call.is_over:
+            return
+        if self._client._take_back_unsent_start(pending_call):
+            # Nothing went out, and the id is free again.
+            pending_call.end_locally(
+                grpc.StatusCode.CANCELLED, "The call was cancelled before its request was sent"
+            )
+            return
+        if pending_call.end_locally(grpc.StatusCode.CANCELLED, "The call was cancelled"):
+            self._client._calls_to_cancel.put(pending_call)
 
     def __enter__(self):
         return self
