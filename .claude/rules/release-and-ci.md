@@ -100,6 +100,18 @@ lint ──► test-python ──► test-node ──► examples-node          
                      └──► examples-python                       │
 ```
 
+`lint` also starts `test-python-websockets-minimum`, which nothing waits for.
+
+`test-python` runs on Python 3.10, 3.12, 3.13 and 3.14: 3.10 is `requires-python`'s floor
+(LinuxCNC 2.9 on Ubuntu 22.04 ships 3.10; do not raise it), 3.14 the newest. The other jobs
+use 3.12. `test-python-websockets-minimum` runs the WebSocket tests
+(`test_websocket_bridge.py`, `test_websocket_client.py`, `test_server_options.py`) on 3.10
+with `websockets==15.0`, the lowest version `pyproject.toml` allows: `uv sync`, then
+`uv pip install websockets==15.0` over the synced `.venv`, then `uv run --no-sync` (a plain
+`uv run` would sync back to the locked version). `websockets` is bounded `>=15.0,<18` because
+the bridge and the Python client rely on websockets internals checked on 15, 16 and 17 only;
+raise the bound only after running the WebSocket tests on the new major version.
+
 ### CI Caching Strategy
 
 The CI workflow uses aggressive caching to minimize build times:
