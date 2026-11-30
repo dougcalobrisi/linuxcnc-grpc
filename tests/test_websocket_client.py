@@ -19,6 +19,7 @@ import contextlib
 import gc
 import hashlib
 import itertools
+import re
 import signal
 import socket
 import subprocess
@@ -31,6 +32,7 @@ from pathlib import Path
 import grpc
 import pytest
 from websockets.exceptions import ConnectionClosed
+from websockets.frames import Frame, Opcode
 from websockets.sync.server import serve as serve_websocket
 
 from linuxcnc_pb import linuxcnc_pb2, websocket_pb2
@@ -3885,8 +3887,9 @@ class TestOverlappingClose:
         # during the closing handshake.
         assert flush_warnings == [
             "1 stop(s) were not written to the connection within 0.5 s of close(): "
-            "0 not handed to the connection's writer, which are not sent, and 1 waiting "
-            "in the writer, which may still be written while the connection closes"
+            "0 not handed to the connection's writer, which are not sent, 0 being handed to "
+            "it and 1 waiting in the writer, both of which may still be written while the "
+            "connection closes"
         ]
         assert "This stop was not sent" in stop_stream._pending_call.final_status[1]
         server.may_read.set()
@@ -4086,6 +4089,45 @@ def cut_the_writers_room_to_ten_stops(websocket_client_under_test, monkeypatch):
     return writer
 
 
+def record_the_writes(writer):
+    """
+    From now on, record each `sendall` the writer gets as (byte count, the
+    write ticket of the calling thread or None). Returns the list.
+    """
+    writes = []
+    real_sendall = writer.sendall
+
+    def recording_sendall(data):
+        writes.append((len(data), getattr(writer._ticket_of_thread, "ticket", None)))
+        return real_sendall(data)
+
+    writer.sendall = recording_sendall
+    return writes
+
+
+def receives_and_discards(scripted_server, websocket):
+    while True:
+        websocket.recv()
+
+
+class TestClientFrameBytes:
+    """`_client_frame_bytes` is the size `websockets` writes for a client frame."""
+
+    @pytest.mark.parametrize(
+        ("payload_length", "frame_bytes"),
+        [(0, 6), (125, 131), (126, 134), (65535, 65543), (65536, 65550)],
+    )
+    def test_frame_size_is_what_websockets_writes(
+        self, scripted_server, payload_length, frame_bytes
+    ):
+        server = scripted_server(receives_and_discards)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            writes = record_the_writes(websocket_client_under_test._writer)
+            websocket_client_under_test._websocket.send(b"x" * payload_length)
+            assert [written_bytes for written_bytes, _ in writes] == [frame_bytes]
+        assert websocket_client._client_frame_bytes(payload_length) == frame_bytes
+
+
 class TestFlushNeverFailsTheWriter:
     """
     A stop flushed at close() (or by a client dropped without close()) waits
@@ -4142,13 +4184,21 @@ class TestFlushNeverFailsTheWriter:
         handed_over_count = sum(stop_call.start_handed_over for stop_call in calls_made)
         assert 0 < handed_over_count < STOP_BACKLOG_COUNT
         warnings = [record.getMessage() for record in caplog.records]
-        assert (
-            f"{STOP_BACKLOG_COUNT} stop(s) were not written to the connection within 1.0 s "
-            f"of close(): {STOP_BACKLOG_COUNT - handed_over_count} not handed to the "
-            "connection's writer, which are not sent, and "
-            f"{handed_over_count} waiting in the writer, which may still be written while "
-            "the connection closes"
-        ) in warnings
+        [flush_warning] = [
+            warning for warning in warnings if "stop(s) were not written" in warning
+        ]
+        counts = re.fullmatch(
+            f"{STOP_BACKLOG_COUNT} stop\\(s\\) were not written to the connection within 1.0 s "
+            f"of close\\(\\): {STOP_BACKLOG_COUNT - handed_over_count} not handed to the "
+            "connection's writer, which are not sent, (\\d+) being handed to it and (\\d+) "
+            "waiting in the writer, both of which may still be written while the "
+            "connection closes",
+            flush_warning,
+        )
+        assert counts is not None, flush_warning
+        # A stop handed over just before the deadline may still be on its way
+        # into the writer when the WARNING counts.
+        assert int(counts[1]) + int(counts[2]) == handed_over_count
         not_sent_warnings = [
             warning for warning in warnings
             if "whose caller had stopped waiting for its answer was not sent" in warning
@@ -4239,12 +4289,52 @@ class TestFlushNeverFailsTheWriter:
         assert not stop_call.start_handed_over
         assert (
             "1 stop(s) were not written to the connection within 0.5 s of close(): "
-            "1 not handed to the connection's writer, which are not sent, and 0 waiting "
-            "in the writer, which may still be written while the connection closes"
+            "1 not handed to the connection's writer, which are not sent, 0 being handed to "
+            "it and 0 waiting in the writer, both of which may still be written while the "
+            "connection closes"
         ) in [record.getMessage() for record in caplog.records]
         assert "This stop was not sent" in stop_call.final_status[1]
         time.sleep(0.2)
         assert stop_starts_received(server) == []
+        assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
+
+    def test_a_stop_still_being_handed_over_is_not_counted_in_the_writer(
+        self, scripted_server, monkeypatch, caplog
+    ):
+        """
+        At the flush deadline the sender has marked the stop handed over but
+        waits for the WebSocket library's send lock, so its frame is not in
+        the writer yet. The WARNING counts it as being handed over (it may
+        still be written), not as waiting in the writer and not as not sent.
+        """
+        monkeypatch.setattr(websocket_client, "STOP_FLUSH_TIMEOUT_SECONDS", 0.5)
+        server = scripted_server(reads_and_never_answers)
+        websocket_client_under_test = WebSocketClient(server.url)
+        [stop_call] = make_stops_registered_in_no_queue(websocket_client_under_test, 1)
+        protocol_mutex = websocket_client_under_test._websocket.protocol_mutex
+
+        def flush_warnings():
+            return [
+                record.getMessage() for record in caplog.records
+                if "stop(s) were not written" in record.getMessage()
+            ]
+
+        with caplog.at_level("WARNING", logger=websocket_client.__name__):
+            assert protocol_mutex.acquire(timeout=STEP_TIMEOUT_SECONDS)
+            try:
+                closing = BackgroundCall(websocket_client_under_test.close)
+                assert wait_until(flush_warnings)
+                assert stop_call.start_handed_over
+                assert not start_is_in_the_writer_queue(stop_call)
+            finally:
+                protocol_mutex.release()
+            assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
+        assert flush_warnings() == [
+            "1 stop(s) were not written to the connection within 0.5 s of close(): "
+            "0 not handed to the connection's writer, which are not sent, 1 being handed to "
+            "it and 0 waiting in the writer, both of which may still be written while the "
+            "connection closes"
+        ]
         assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
 
     def test_writes_made_while_a_stop_is_handed_over_cannot_make_it_cross_the_cap(
@@ -4252,10 +4342,13 @@ class TestFlushNeverFailsTheWriter:
     ):
         """
         Between the stop's look for room and its hand-over, another thread
-        sends cancels until the writer's cap is all but reached. The stop's
-        room was reserved in the same lock hold as the look and the cancels
-        count it, so the stop still fits and the writer, holding it and every
-        stop before it, never fails.
+        writes cancels until the writer itself refuses one: the writer's own
+        decision, not the test's arithmetic, says where the cap is. The
+        stop's room was reserved in the same lock hold as the look and every
+        other write counts it, so the stop still fits and the writer,
+        holding it and every stop before it, never fails. The peer reads
+        nothing until the writer has taken the stop, so nothing drains in
+        between.
         """
         server = scripted_server(reads_nothing_until_told, max_queue=1)
         websocket_client_under_test = WebSocketClient(server.url)
@@ -4263,26 +4356,35 @@ class TestFlushNeverFailsTheWriter:
         writer = cut_the_writers_room_to_ten_stops(websocket_client_under_test, monkeypatch)
         stop_calls = make_stops_registered_in_no_queue(websocket_client_under_test, 3)
         real_hand_over_if_wanted = websocket_client_under_test._hand_over_if_wanted
-        cancel_frame = websocket_pb2.ClientFrame(
-            call_id=websocket_client.MAX_CALL_ID, cancel=websocket_pb2.CallCancel()
-        ).SerializeToString()
-        # Payload, 2 bytes of header and 4 of mask.
-        cancel_wire_bytes = len(cancel_frame) + 6
+        # A whole masked frame, as `websockets` would write it, so that the
+        # server can read it later.
+        cancel_wire_frame = Frame(
+            Opcode.BINARY,
+            websocket_pb2.ClientFrame(
+                call_id=websocket_client.MAX_CALL_ID, cancel=websocket_pb2.CallCancel()
+            ).SerializeToString(),
+        ).serialize(mask=True)
         cancels_sent = []
+        refusals = []
 
-        def send_cancels_until_the_cap_is_all_but_reached():
-            reserved_bytes = getattr(writer, "_reserved_bytes", 0)
-            while (
-                writer.max_pending_bytes - writer.pending_bytes - reserved_bytes
-                >= cancel_wire_bytes
-            ):
-                websocket_client_under_test._websocket.send(cancel_frame)
-                cancels_sent.append(None)
+        def write_cancels_until_the_writer_refuses_one():
+            # The refusal would stop the writer (`_fail`); recorded instead,
+            # so the test goes on with the writer as it was.
+            writer._fail = refusals.append
+            try:
+                while True:
+                    try:
+                        writer.sendall(cancel_wire_frame)
+                    except BrokenPipeError:
+                        return
+                    cancels_sent.append(None)
+            finally:
+                del writer._fail
 
         def hand_over_after_the_cancels(*call_arguments):
             if not cancels_sent:
                 cancelling = threading.Thread(
-                    target=send_cancels_until_the_cap_is_all_but_reached,
+                    target=write_cancels_until_the_writer_refuses_one,
                     name="test-canceller",
                     daemon=True,
                 )
@@ -4290,12 +4392,19 @@ class TestFlushNeverFailsTheWriter:
                 cancelling.join(STEP_TIMEOUT_SECONDS)
                 assert not cancelling.is_alive()
                 assert cancels_sent
+                assert len(refusals) == 1
             return real_hand_over_if_wanted(*call_arguments)
 
         websocket_client_under_test._hand_over_if_wanted = hand_over_after_the_cancels
         closing = BackgroundCall(websocket_client_under_test.close)
-        assert wait_until(lambda: stop_calls[0].start_handed_over)
+        assert wait_until(
+            lambda: start_is_in_the_writer_queue(stop_calls[0]) or writer.is_stopped
+        )
         assert not writer.is_stopped
+        assert start_is_in_the_writer_queue(stop_calls[0])
+        # Nothing went past the cap unnoticed either: the cancels left the
+        # stop's room, and the stop used no more than that.
+        assert writer.pending_bytes <= writer.max_pending_bytes
         server.may_read.set()
         assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
         assert not writer.stalled
@@ -4304,6 +4413,66 @@ class TestFlushNeverFailsTheWriter:
             stop_call.call_id for stop_call in stop_calls
         ]
         del filler_streams
+
+    def test_a_reservation_leaves_exactly_the_room_the_stop_does_not_use(
+        self, scripted_server, monkeypatch
+    ):
+        """
+        A stop reserves its frame's exact size. With the cap cut, while the
+        stop's room is reserved, to that size plus one cancel, the cancel
+        still fits (a reservation even a byte larger would make it cross the
+        cap and stop the writer), and so does the stop: it fills the cap to
+        the byte.
+        """
+        server = scripted_server(reads_and_never_answers)
+        websocket_client_under_test = WebSocketClient(server.url)
+        writer = websocket_client_under_test._writer
+        real_hand_over_if_wanted = websocket_client_under_test._hand_over_if_wanted
+        cancel_frame = websocket_pb2.ClientFrame(
+            call_id=websocket_client.MAX_CALL_ID, cancel=websocket_pb2.CallCancel()
+        ).SerializeToString()
+        stop_wire_frames = []
+        room_reserved = threading.Event()
+        may_hand_over = threading.Event()
+
+        def hand_over_once_told(pending_call, *call_arguments):
+            if pending_call.is_stop and not stop_wire_frames:
+                # The frame as `websockets` will write it, measured apart
+                # from the client's own reckoning.
+                stop_wire_frames.append(
+                    Frame(Opcode.BINARY, pending_call.encoded_start_frame).serialize(mask=True)
+                )
+                room_reserved.set()
+                assert may_hand_over.wait(STEP_TIMEOUT_SECONDS)
+            return real_hand_over_if_wanted(pending_call, *call_arguments)
+
+        websocket_client_under_test._hand_over_if_wanted = hand_over_once_told
+        writes = record_the_writes(writer)
+        stop_caller = BackgroundCall(
+            lambda: send_stop_through(websocket_client_under_test, timeout=STEP_TIMEOUT_SECONDS)
+        )
+        try:
+            assert room_reserved.wait(STEP_TIMEOUT_SECONDS)
+            stop_wire_bytes = len(stop_wire_frames[0])
+            assert writer._reserved_bytes == stop_wire_bytes
+            assert wait_until(lambda: writer.pending_bytes == 0)
+            cancel_wire_bytes = len(Frame(Opcode.BINARY, cancel_frame).serialize(mask=True))
+            monkeypatch.setattr(writer, "_max_pending_bytes", stop_wire_bytes + cancel_wire_bytes)
+            websocket_client_under_test._websocket.send(cancel_frame)
+            assert not writer.is_stopped
+            may_hand_over.set()
+            assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+            assert not writer.is_stopped
+            stop_writes = [
+                written_bytes for written_bytes, write_ticket in writes
+                if write_ticket is not None and write_ticket.queued_entry_count
+            ]
+            assert stop_writes == [stop_wire_bytes]
+            assert writer._reserved_bytes == 0
+        finally:
+            may_hand_over.set()
+            websocket_client_under_test.close()
+        stop_caller.result_within(STEP_TIMEOUT_SECONDS)
 
     def test_dropped_client_stops_are_paced(self, scripted_server, monkeypatch, caplog):
         connection_closed_for_the_server = threading.Event()

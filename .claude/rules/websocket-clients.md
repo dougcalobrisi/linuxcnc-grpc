@@ -339,12 +339,19 @@ paths:
       right before it marks a stop handed over (a stop whose room was reserved just before
       the deadline is left too, and its reservation released). Such a stop stays registered
       with its frame and is reported "not sent" when the connection ends.
-      At the deadline with stops unwritten: one WARNING that tells the two kinds apart, so it
+      At the deadline with stops unwritten: one WARNING that tells three kinds apart, so it
       never calls a stop dropped that may still go out ("N stop(s) were not written to the
       connection within 5.0 s of close(): A not handed to the connection's writer, which are
-      not sent, and B waiting in the writer, which may still be written while the connection
-      closes"); a stop the writer holds can still be written during the closing handshake,
-      and only one not written before the connection ends gets "This stop was not sent".
+      not sent, B being handed to it and C waiting in the writer, both of which may still be
+      written while the connection closes"). B and C are told apart by the write ticket
+      (`_start_is_in_the_writer`: `queued_entry_count > 0`), not by `start_handed_over`: the
+      sender marks a stop handed over before `websockets` has passed its frame to the writer,
+      and it can wait there for the library's send lock past the deadline; the frame can
+      still reach the writer and be written then. A stop the writer holds can still be
+      written during the closing handshake, and only one not written before the connection
+      ends gets "This stop was not sent".
+      `test_a_stop_still_being_handed_over_is_not_counted_in_the_writer` (the send lock held
+      across the deadline).
       `test_nothing_is_handed_over_once_the_flush_deadline_has_passed` (the deadline passing
       before the room wait and between the reservation and the hand-over). Then the
       handshake as before.
@@ -365,8 +372,11 @@ paths:
       the 1 MiB reserve is kept for cancels, pongs and the close frame. **The look and the
       room are one step** (`QueuedWriteSocket.reserve_room`, see websocket-bridge.md "Write
       tickets"): every stop, before and after close() and in the dropped-client path,
-      reserves its payload plus `_CLIENT_FRAME_OVERHEAD_BYTES` (14: header, extended length,
-      mask; no compression) under its own `WriteTicket` in the lock hold of the look, sends
+      reserves the exact size of its frame on the wire (`_client_frame_bytes`: payload, 2
+      bytes of header, 2 or 8 of extended length from 126 and 65536 bytes of payload on, 4 of
+      mask; one frame, no compression; `TestClientFrameBytes` measures it against what
+      `websockets` writes at 125/126 and 65535/65536) under its own `WriteTicket` in the lock
+      hold of the look, sends
       inside `ticketed_writes` of that ticket, and releases what is left in a `finally`
       (`_hand_over_stop_when_there_is_room`, `_send_stop_of_a_dropped_client`). Cancels and
       pongs written meanwhile count the reservation, so they can use up the reserve but the
@@ -374,8 +384,14 @@ paths:
       separate and concurrent cancels could push the stop over the cap, which dropped the
       whole queue, earlier stops included
       (`test_writes_made_while_a_stop_is_handed_over_cannot_make_it_cross_the_cap`: a cap cut
-      to ten stops, another thread sending cancels between the reservation and the
-      hand-over until the cap is all but reached). Invariant:
+      to ten stops, another thread writing cancels between the reservation and the hand-over
+      until the writer itself refuses one (its `_fail` recorded, not run), the peer reading
+      nothing until the ticket shows the stop queued, and the queue never above the cap).
+      The reservation is exact because room reserved and not used would count against the
+      cancels, pongs and close frame written meanwhile and could make one of them cross the
+      cap, which drops the stops queued before
+      (`test_a_reservation_leaves_exactly_the_room_the_stop_does_not_use`: the cap cut to the
+      stop's frame plus one cancel; the cancel and the stop both fit). Invariant:
       a frame is at most `max_message_bytes`, so the limit is at least `SEND_BUFFER_BYTES`
       and every stop fits once the queue drains. A stop with no room by the deadline is left
       registered and reported "not sent" when the connection ends (and counted in the

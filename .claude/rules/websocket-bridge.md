@@ -633,7 +633,15 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   waiting; a write under the ticket takes from its reservation and is not checked for that
   part. So a write that reserved its room can never be the one that crosses the cap (which
   fails the socket and drops the whole queue). The holder releases in a `finally`; a leaked
-  reservation would shrink the room for good. `_stop_writing` clears it. Used by the Python
+  reservation would shrink the room for good. `_stop_writing` clears it. The two counts move
+  in an order that keeps the total at least the sum of the tickets whatever interrupts
+  between them: `reserve_room` adds to `_reserved_bytes` before the ticket, and
+  `release_reserved_room` and a write under the ticket take from the ticket before the
+  total. So a release (it may run more than once) never gives back room another ticket
+  keeps; at worst some room stays counted reserved. A reservation that could never fit
+  (`byte_count` above `max_pending_bytes`, or a limit below 0) raises `ValueError` at once:
+  waiting for it would never end, and reserving less would let the write cross the cap
+  itself (`TestReservedRoom`). Used by the Python
   client for its stops; the bridge reserves nothing, so `_reserved_bytes` stays 0 there.
 - **Slow and stalled clients**: a client that takes no byte for `write_stall_timeout_seconds`
   (`WRITE_STALL_TIMEOUT_SECONDS`, 30.0) while bytes wait is disconnected: `on_stall`

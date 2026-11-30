@@ -630,23 +630,46 @@ class QueuedWriteSocket:
         The caller gives back what is left with `release_reserved_room`,
         whatever happens. Returns whether the room was reserved (False as
         for `wait_for_room`).
+
+        Raises:
+            ValueError: The room could never be there: `byte_count` is
+                larger than `max_pending_bytes`, or the limit is below 0.
+                Raised at once rather than waiting, as a wait for it would
+                never end (with no timeout, the caller would hang). Not
+                reserved less than asked either: the write would then cross
+                the cap itself and stop the writer, dropping everything
+                queued before it.
         """
         wait_ends_at = None if timeout_seconds is None else time.monotonic() + timeout_seconds
         if self._max_pending_bytes is not None:
             room_limit_bytes = min(room_limit_bytes, self._max_pending_bytes - byte_count)
+        if room_limit_bytes < 0:
+            raise ValueError(
+                f"no room for {byte_count} bytes can be reserved under a limit of "
+                f"{room_limit_bytes} bytes (at most {self._max_pending_bytes} may wait)"
+            )
         with self._state:
             if not self._wait_for_room_locked(room_limit_bytes, wait_ends_at, stop_waiting):
                 return False
-            write_ticket.reserved_bytes += byte_count
+            # The total first, then the ticket: whatever interrupts in
+            # between, the total is never less than what the tickets hold,
+            # so a release can never give back room another ticket keeps.
+            # At worst the room is counted reserved for good (less room, the
+            # cap never crossed).
             self._reserved_bytes += byte_count
+            write_ticket.reserved_bytes += byte_count
             return True
 
     def release_reserved_room(self, write_ticket: WriteTicket) -> None:
         """Give back what `write_ticket` reserved and did not use. May run more than once."""
         with self._state:
-            if write_ticket.reserved_bytes:
-                self._reserved_bytes = max(0, self._reserved_bytes - write_ticket.reserved_bytes)
+            released_bytes = write_ticket.reserved_bytes
+            if released_bytes:
+                # The ticket first, then the total (see `reserve_room`): a
+                # release interrupted in between and run again gives back
+                # nothing more.
                 write_ticket.reserved_bytes = 0
+                self._reserved_bytes = max(0, self._reserved_bytes - released_bytes)
                 self._state.notify_all()
 
     def _wait_for_room_locked(self, room_limit_bytes: int, wait_ends_at: float | None,

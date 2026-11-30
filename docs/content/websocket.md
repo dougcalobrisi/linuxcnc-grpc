@@ -922,8 +922,9 @@ module raises `ModuleNotFoundError` with the command to install it
   5 seconds; send stops on a second client then. Nothing more is handed to
   the connection once the 5 seconds have passed, and the client logs one
   warning for the stops not written by then. It counts apart those it never
-  handed over, which are not sent, and those the connection still holds,
-  which may still be written while the connection closes. A stop not
+  handed over, which are not sent, those it was still handing over and those
+  the connection holds, both of which may still be written while the
+  connection closes. A stop not
   written before the connection ends is reported to its caller as "This
   stop was not sent".
 

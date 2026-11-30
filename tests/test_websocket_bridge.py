@@ -6345,6 +6345,98 @@ def tcp_socket_pair(buffer_bytes=None):
     return accepted_socket, connecting_socket
 
 
+class TicketInterruptedOnItsNextUpdate(websocket_bridge.WriteTicket):
+    """
+    A write ticket whose next change of `reserved_bytes` raises
+    KeyboardInterrupt, once `interrupt_next_update` is set to "before" (the
+    change is not made) or "after" (it is made): an interrupt at either side
+    of the socket's update of the ticket, i.e. between its two updates of a
+    reservation whichever comes first.
+    """
+
+    __slots__ = ("_reserved", "interrupt_next_update")
+
+    @property
+    def reserved_bytes(self):
+        return self._reserved
+
+    @reserved_bytes.setter
+    def reserved_bytes(self, byte_count):
+        interrupt = getattr(self, "interrupt_next_update", None)
+        self.interrupt_next_update = None
+        if interrupt == "before":
+            raise KeyboardInterrupt
+        self._reserved = byte_count
+        if interrupt == "after":
+            raise KeyboardInterrupt
+
+
+class TestReservedRoom:
+    """`QueuedWriteSocket.reserve_room` and `release_reserved_room`."""
+
+    @pytest.fixture
+    def capped_socket(self):
+        writing_end, reading_end = tcp_socket_pair(buffer_bytes=8 * 1024)
+        queued_write_socket = websocket_bridge.QueuedWriteSocket(
+            writing_end, STEP_TIMEOUT_SECONDS, thread_name="websocket-test-writer",
+            max_pending_bytes=1000,
+        )
+        yield queued_write_socket
+        queued_write_socket.close()
+        reading_end.close()
+
+    @pytest.mark.parametrize(
+        ("byte_count", "room_limit_bytes"), [(1001, 5000), (10, -1)]
+    )
+    def test_room_that_can_never_be_there_raises_at_once(
+        self, capped_socket, byte_count, room_limit_bytes
+    ):
+        """With no timeout, a wait for it would never end."""
+        outcome = []
+
+        def reserve():
+            try:
+                outcome.append(capped_socket.reserve_room(
+                    websocket_bridge.WriteTicket(), byte_count, room_limit_bytes
+                ))
+            except ValueError as refusal:
+                outcome.append(refusal)
+
+        reserving = threading.Thread(target=reserve, name="test-reserving", daemon=True)
+        reserving.start()
+        reserving.join(STEP_TIMEOUT_SECONDS)
+        assert outcome, "reserve_room waited"
+        assert isinstance(outcome[0], ValueError)
+        assert capped_socket._reserved_bytes == 0
+
+    def test_a_reservation_interrupted_between_its_updates_takes_no_other_tickets_room(
+        self, capped_socket
+    ):
+        other_ticket = websocket_bridge.WriteTicket()
+        assert capped_socket.reserve_room(other_ticket, 100, 1000)
+        interrupted_ticket = TicketInterruptedOnItsNextUpdate()
+        interrupted_ticket.interrupt_next_update = "after"
+        with pytest.raises(KeyboardInterrupt):
+            capped_socket.reserve_room(interrupted_ticket, 50, 1000)
+        capped_socket.release_reserved_room(interrupted_ticket)
+        assert capped_socket._reserved_bytes == other_ticket.reserved_bytes == 100
+
+    def test_a_release_interrupted_between_its_updates_and_run_again_gives_back_once(
+        self, capped_socket
+    ):
+        other_ticket = websocket_bridge.WriteTicket()
+        interrupted_ticket = TicketInterruptedOnItsNextUpdate()
+        assert capped_socket.reserve_room(other_ticket, 100, 1000)
+        assert capped_socket.reserve_room(interrupted_ticket, 100, 1000)
+        interrupted_ticket.interrupt_next_update = "before"
+        with pytest.raises(KeyboardInterrupt):
+            capped_socket.release_reserved_room(interrupted_ticket)
+        capped_socket.release_reserved_room(interrupted_ticket)
+        capped_socket.release_reserved_room(interrupted_ticket)
+        assert interrupted_ticket.reserved_bytes == 0
+        assert capped_socket._reserved_bytes == other_ticket.reserved_bytes == 100
+
+
 class TestQueuedWriteSocket:
     def test_peer_that_reads_slowly_is_not_stalled(self):
         """

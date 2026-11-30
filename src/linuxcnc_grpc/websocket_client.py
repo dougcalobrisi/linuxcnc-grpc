@@ -99,11 +99,26 @@ CLOSE_TIMEOUT_SECONDS = 5.0
 # unwritten; it bounds both halves together.
 STOP_FLUSH_TIMEOUT_SECONDS = 5.0
 
-# The most a WebSocket frame adds to its payload when a client sends it
-# (RFC 6455: 2 bytes, 8 more for the length of a large payload, 4 for the
-# mask; the client sends without compression). A stop reserves its payload
-# plus this in the writer before it is handed over.
-_CLIENT_FRAME_OVERHEAD_BYTES = 14
+
+def _client_frame_bytes(payload_length: int) -> int:
+    """
+    The size on the wire of one frame this client sends with
+    `payload_length` bytes of payload (RFC 6455, section 5.2): 2 bytes of
+    header, 2 more for a payload of 126 to 65535 bytes or 8 more for a
+    larger one, and the 4-byte mask every client frame carries. The client
+    sends without compression (`compression=None`) and never fragments, so
+    a message is exactly one such frame. A stop reserves exactly this in
+    the writer before it is handed over: more would be room nobody uses,
+    which a cancel or pong written meanwhile could need.
+    """
+    if payload_length < 126:
+        extended_length_bytes = 0
+    elif payload_length < 65536:
+        extended_length_bytes = 2
+    else:
+        extended_length_bytes = 8
+    return payload_length + 2 + extended_length_bytes + 4
+
 
 # When the constructor fails while starting the client's threads, how long
 # it waits for a thread whose start was interrupted to show that it runs.
@@ -1263,11 +1278,13 @@ class WebSocketClient:
     def _report_unwritten_stops_once(self) -> None:
         """
         One WARNING for the stops the flush left unwritten, whoever closes
-        first. It tells the stops never handed to the connection's writer
-        (nothing is handed over after the flush deadline, so these are not
-        sent) from those the writer holds and has not written yet: those can
-        still be written during the closing handshake, so they are not
-        called dropped.
+        first. It counts three kinds apart, by what the stop's write ticket
+        records: those never handed over (nothing is handed over after the
+        flush deadline, so these are not sent); those being handed over,
+        whose frame is not in the writer yet (the sender still waits for the
+        WebSocket library, e.g. its send lock); and those the writer holds
+        and has not written yet. The last two can still be written during
+        the closing handshake, so they are not called dropped.
         """
         unwritten_stops = self._unwritten_stops()
         if not unwritten_stops:
@@ -1279,14 +1296,19 @@ class WebSocketClient:
             not_handed_over_count = sum(
                 not pending_call.start_handed_over for pending_call in unwritten_stops
             )
+            in_the_writer_count = sum(
+                _start_is_in_the_writer(pending_call) for pending_call in unwritten_stops
+            )
         logger.warning(
             "%d stop(s) were not written to the connection within %s s of close(): "
-            "%d not handed to the connection's writer, which are not sent, and %d waiting "
-            "in the writer, which may still be written while the connection closes",
+            "%d not handed to the connection's writer, which are not sent, %d being handed "
+            "to it and %d waiting in the writer, both of which may still be written while "
+            "the connection closes",
             len(unwritten_stops),
             STOP_FLUSH_TIMEOUT_SECONDS,
             not_handed_over_count,
-            len(unwritten_stops) - not_handed_over_count,
+            len(unwritten_stops) - not_handed_over_count - in_the_writer_count,
+            in_the_writer_count,
         )
 
     def _unwritten_stops(self) -> list:
@@ -1835,7 +1857,7 @@ class WebSocketClient:
                 )
             if self._writer.reserve_room(
                 stop_ticket,
-                frame_length + _CLIENT_FRAME_OVERHEAD_BYTES,
+                _client_frame_bytes(frame_length),
                 SEND_BUFFER_BYTES,
                 None,
                 stop_waiting=self._is_closing,
@@ -2490,7 +2512,7 @@ def _reserve_room_for_a_flushed_stop(writer: QueuedWriteSocket, stop_ticket: Wri
     if room_limit is None:
         return not writer.is_stopped  # no cap: nothing to cross
     return writer.reserve_room(
-        stop_ticket, frame_length + _CLIENT_FRAME_OVERHEAD_BYTES, room_limit, timeout_seconds
+        stop_ticket, _client_frame_bytes(frame_length), room_limit, timeout_seconds
     )
 
 
@@ -2632,6 +2654,23 @@ def _stop_not_sent_failure(pending_call: _PendingCall, failure: BaseException) -
     )
     stop_failure.__cause__ = failure.__cause__
     return stop_failure
+
+
+def _start_is_in_the_writer(pending_call: _PendingCall) -> bool:
+    """
+    Whether the call's `start` is in the writer's queue (or written): its
+    ticket records it as queued (`WriteTicket.queued_entry_count`, set in
+    the writer's `sendall` as it queues the frame). Handed over is not
+    enough: the sender marks a start handed over before the WebSocket
+    library has passed the frame to the writer. Read under the client's
+    `_lock`.
+    """
+    write_ticket = pending_call.write_ticket
+    return (
+        pending_call.start_handed_over
+        and write_ticket is not None
+        and write_ticket.queued_entry_count > 0
+    )
 
 
 def _start_was_written(pending_call: _PendingCall) -> bool:
