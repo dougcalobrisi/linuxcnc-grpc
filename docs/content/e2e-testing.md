@@ -69,8 +69,11 @@ environment variables:
 |----------|---------|----------|
 | `E2E_GRPC_TARGET` | `localhost:50051` | Every test (gRPC) |
 | `E2E_WEBSOCKET_URL` | `ws://localhost:8080` | `TestE2EWebSocketBridge` |
-| `E2E_LINUXCNC_TASK_PID` | unset (the test skips) | `TestE2EUnresponsiveTask` |
-| `E2E_LINUXCNC_TASK_START_TIME` | unset (the test skips) | `TestE2EUnresponsiveTask` |
+| `E2E_LINUXCNC_TASK_PID` | unset (the tests that freeze the task skip) | `TestE2EUnresponsiveTask`, `TestE2EStatusBufferHeldByStoppedTask` and the frozen-task test of `TestE2EStopsFirst` |
+| `E2E_LINUXCNC_TASK_START_TIME` | unset (the tests that freeze the task skip) | The same three tests |
+
+A local run without the two `E2E_LINUXCNC_TASK_*` variables skips all three
+tests that freeze the task (see [Freezing the task](#freezing-the-task)).
 
 **Set `E2E_GRPC_TARGET` and `E2E_WEBSOCKET_URL` together, to the gRPC port
 and the WebSocket bridge of one server, or leave both unset.** The WebSocket
@@ -88,10 +91,16 @@ sure of that:
   must arrive on the stream within 10 seconds. LinuxCNC has one error
   channel, so only a server attached to the same LinuxCNC can deliver it. A
   shared NC files directory or the same version prove nothing of the kind.
-  The message also appears in LinuxCNC's own error display. The check needs
-  the server's error channel on (`on-demand`, the default and what CI uses,
-  or `always`): with `--error-channel off` the WebSocket tests fail and say
-  why.
+  The check needs the server's error channel on (`auto`, the default and
+  what CI uses, `on-demand` or `always`): with `--error-channel off` the
+  WebSocket tests fail and say why.
+- LinuxCNC gives each error message to one reader only. **On a simulator
+  with a GUI that reads the error queue (AXIS, for example) the GUI can take
+  the message first, and the check then fails** although both addresses
+  reach the same machine. CI's simulator is headless (`DISPLAY = headless`),
+  so the server is the only reader there. Locally, run the WebSocket tests
+  against a headless configuration, or leave them out
+  (`-k "not WebSocket"`).
 
 Runs without WebSocket tests (`-k "not WebSocket"`) make neither check and
 need neither the bridge nor `E2E_WEBSOCKET_URL`.
@@ -104,7 +113,9 @@ than skip, so CI cannot pass with the bridge missing. Start the server with
 
 ### Freezing the task
 
-`TestE2EUnresponsiveTask` sends `SIGSTOP` to LinuxCNC's task process. Nothing
+`TestE2EUnresponsiveTask`, `TestE2EStatusBufferHeldByStoppedTask` and the
+frozen-task test of `TestE2EStopsFirst` send `SIGSTOP` to LinuxCNC's task
+process. Nothing
 the server reports ties it to a process: a process name and an INI path are
 the same on another machine or in another container, and a `localhost`
 target can be an SSH tunnel to another machine. So the test does not look for
@@ -120,7 +131,7 @@ pid is not signalled), that it is the only `milltask` on the host, still
 called `milltask`, and runs the INI file the server reports. It skips if any
 of that fails, and also where a pidfd cannot be opened (Linux before 5.3), since
 a plain `kill` could reach a process that reused the pid. CI sets both
-variables after starting the simulator and fails the job if the test skips.
+variables after starting the simulator and fails the job if one of these tests skips.
 Locally, set them only for a simulator you started yourself:
 
 ```bash
@@ -145,7 +156,9 @@ uv run python -m linuxcnc_grpc.server --nc-files /tmp/e2e-nc-files \
   --websocket-port 8080 &
 
 # 4. Run e2e tests (with the two E2E_LINUXCNC_TASK_* variables of
-#    "Freezing the task" exported, or the freeze test skips)
+#    "Freezing the task" exported, or the three tests that freeze the task
+#    skip; with AXIS reading the error queue, the WebSocket tests' identity
+#    check can fail, see above)
 uv run pytest tests/test_e2e.py -v -m e2e
 ```
 

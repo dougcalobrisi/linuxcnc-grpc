@@ -8,9 +8,12 @@ These tests require:
   (`--websocket-port 8080`) at ws://localhost:8080 (E2E_WEBSOCKET_URL) and
   the `websockets` package. Set both variables or neither: the WebSocket
   tests check that the two reach the same server before they change anything.
-- For TestE2EUnresponsiveTask, E2E_LINUXCNC_TASK_PID: the pid of the
-  simulator's `milltask`, set only by whoever started that simulator (the
-  test freezes that process), and a loopback E2E_GRPC_TARGET
+- For TestE2EUnresponsiveTask, TestE2EStatusBufferHeldByStoppedTask and
+  the frozen-task test of TestE2EStopsFirst, E2E_LINUXCNC_TASK_PID and
+  E2E_LINUXCNC_TASK_START_TIME: the pid and start time of the simulator's
+  `milltask`, set only by whoever started that simulator (the tests freeze
+  that process), and a loopback E2E_GRPC_TARGET. Without them those tests
+  skip
 
 Run with: pytest tests/test_e2e.py -v -m e2e
 """
@@ -271,10 +274,16 @@ def prove_the_connection_reaches_this_linuxcnc(client, linuxcnc_stub):
     can deliver it; sharing a file system or a version proves nothing of the
     kind. The connection checked is the one the test then commands through.
 
-    Needs the server's error channel on (on-demand, the default, or always):
-    with --error-channel off, StreamErrors is refused and the test fails
-    saying so. In on-demand mode the open stream is what makes the server
-    read. The message also reaches LinuxCNC's own error display.
+    Needs the server's error channel on (auto, the default, on-demand or
+    always): with --error-channel off, StreamErrors is refused and the test
+    fails saying so. In on-demand mode (and auto when it chose on-demand)
+    the open stream is what makes the server read.
+
+    LinuxCNC's error queue gives each message to one reader only. On a
+    simulator with a GUI that reads the queue (AXIS, for example) the GUI can
+    take the message before the server does, and this check then fails
+    although the connection is right. CI's simulator is headless, so the
+    server is the only reader there.
     """
     from linuxcnc_grpc.websocket_client import LinuxCNCWebSocketStub
 
@@ -327,7 +336,8 @@ def prove_the_connection_reaches_this_linuxcnc(client, linuxcnc_stub):
         reader_thread.join(timeout=WEBSOCKET_CALL_TIMEOUT)
         # A cancelled stream keeps its place among the bridge's long-running
         # calls for a moment (LONG_RUNNING_SLOT_LINGER_SECONDS). Waiting it
-        # out leaves the test all six places, as it had before the check.
+        # out leaves the test every one of those places it had before the
+        # check.
         from linuxcnc_grpc.websocket_bridge import LONG_RUNNING_SLOT_LINGER_SECONDS
 
         time.sleep(LONG_RUNNING_SLOT_LINGER_SECONDS + 0.2)
