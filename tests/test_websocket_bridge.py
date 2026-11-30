@@ -57,7 +57,7 @@ from linuxcnc_grpc.websocket_bridge import (
     MAX_COMMANDS_PER_CONNECTION,
     MAX_MESSAGE_FRAGMENTS,
     MAX_REQUEST_BYTES,
-    MAX_STREAMS_PER_CONNECTION,
+    MAX_LONG_RUNNING_CALLS_PER_CONNECTION,
     MAX_WAITING_CALLS_PER_CONNECTION,
     REFUSAL_DELAY_SECONDS,
     WEBSOCKET_ENVELOPE_BYTES,
@@ -99,6 +99,7 @@ WATCH_VALUES_METHOD = "/hal.HalService/WatchValues"
 SEND_COMMAND_METHOD = "/linuxcnc.LinuxCNCService/SendCommand"
 READ_FILE_METHOD = "/linuxcnc.LinuxCNCService/ReadFile"
 LIST_FILES_METHOD = "/linuxcnc.LinuxCNCService/ListFiles"
+GET_MACHINE_CONFIG_METHOD = "/linuxcnc.LinuxCNCService/GetMachineConfig"
 
 # A call without a deadline reports more seconds remaining than this (a year).
 SECONDS_REMAINING_WITHOUT_A_DEADLINE = 365 * 24 * 3600.0
@@ -150,11 +151,17 @@ class BridgeTestLinuxCNCServicer(mock_server.MockLinuxCNCServicer):
         # While set, GetStatus answers only when the blocked waits are released.
         self.hold_status = threading.Event()
         self.status_received = threading.Semaphore(0)
+        # Set when a held GetStatus found its call over (cancelled) before
+        # the blocked waits were released.
+        self.held_status_cancelled = threading.Event()
         # "status" or "list" for every GetStatus and ListFiles, in the order
         # they arrived, and what each GetStatus had left of its deadline
         # (without a deadline gRPC reports centuries).
         self.short_calls_received = []
         self.status_seconds_remaining = []
+        # While set, GetMachineConfig is refused FAILED_PRECONDITION, with
+        # this value as the reason metadata unless it is empty.
+        self.machine_config_refusal_reason = None
 
     def SendCommand(self, request, context):
         with self._records_lock:
@@ -172,6 +179,15 @@ class BridgeTestLinuxCNCServicer(mock_server.MockLinuxCNCServicer):
         with self._records_lock:
             self.command_rpcs_ended.append(serial)
 
+    def GetMachineConfig(self, request, context):
+        if self.machine_config_refusal_reason is None:
+            return super().GetMachineConfig(request, context)
+        if self.machine_config_refusal_reason:
+            context.set_trailing_metadata(
+                ((websocket_bridge.REASON_METADATA_KEY, self.machine_config_refusal_reason),)
+            )
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, "INI not read in cycle")
+
     def ListFiles(self, request, context):
         with self._records_lock:
             self.short_calls_received.append("list")
@@ -183,7 +199,13 @@ class BridgeTestLinuxCNCServicer(mock_server.MockLinuxCNCServicer):
             self.status_seconds_remaining.append(context.time_remaining())
         self.status_received.release()
         if self.hold_status.is_set():
-            self.release_blocked_waits.wait(STEP_TIMEOUT_SECONDS)
+            held_until = time.monotonic() + STEP_TIMEOUT_SECONDS
+            while not self.release_blocked_waits.wait(0.02):
+                if not context.is_active():
+                    self.held_status_cancelled.set()
+                    break
+                if time.monotonic() >= held_until:
+                    break
         return super().GetStatus(request, context)
 
     def StreamStatus(self, request, context):
@@ -571,6 +593,18 @@ def blocking_wait_request():
     return linuxcnc_pb2.WaitCompleteRequest(serial=BLOCKING_WAIT_SERIAL)
 
 
+def start_held_status_call(raw_connection, call_id, linuxcnc_servicer):
+    """
+    Start a short unary call (GetStatus) that stays in flight on the server
+    until the blocked waits are released: the stand-in for a unary call the
+    end of its connection does not cancel. (WaitComplete is no such call: it
+    is cancelled with the streams.)
+    """
+    linuxcnc_servicer.hold_status.set()
+    send_start(raw_connection, call_id, GET_STATUS_METHOD)
+    assert linuxcnc_servicer.status_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
+
+
 def estop_command(serial=0):
     return linuxcnc_pb2.LinuxCNCCommand(
         serial=serial, state=linuxcnc_pb2.StateCommand(state=linuxcnc_pb2.STATE_ESTOP)
@@ -924,6 +958,31 @@ class TestUnaryCalls:
         )
         assert "NoSuchMethod" in received_frames[0].end.status_message
 
+    def test_unknown_method_with_a_long_name_is_answered_with_the_start_of_it(self, bridge):
+        """The name comes from the client and can be as long as a frame."""
+        long_method_name = "/linuxcnc.LinuxCNCService/" + "N" * 100_000
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(raw_connection, 9, long_method_name)
+            received_frames = receive_frames_until_end(raw_connection, 9)
+
+        assert websocket_bridge.MAX_UNKNOWN_METHOD_NAME_CHARACTERS == 200
+        assert received_frames[0].end.status_code == status_code_number(
+            grpc.StatusCode.UNIMPLEMENTED
+        )
+        assert received_frames[0].end.status_message == (
+            "Unknown method: " + long_method_name[:200] + "..."
+        )
+
+    def test_unknown_method_name_of_200_characters_is_answered_whole(self, bridge):
+        method_name_at_the_limit = "/" + "N" * 199
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(raw_connection, 9, method_name_at_the_limit)
+            received_frames = receive_frames_until_end(raw_connection, 9)
+
+        assert received_frames[0].end.status_message == (
+            "Unknown method: " + method_name_at_the_limit
+        )
+
     def test_timeout_ms_is_the_deadline_of_a_unary_call(self, client, linuxcnc_servicer):
         with pytest.raises(WebSocketRpcError) as error:
             LinuxCNCWebSocketStub(client).WaitComplete(blocking_wait_request(), timeout=0.2)
@@ -1142,16 +1201,18 @@ class TestReasonMetadata:
 
         def reason_of(grpc_call):
             return websocket_bridge._reason_of_finished_call(
-                types.SimpleNamespace(grpc_call=grpc_call, method_name="/test/Method")
+                types.SimpleNamespace(grpc_call=grpc_call, method_name="/test/Method"),
+                grpc.StatusCode.UNAVAILABLE,
             )
 
         assert reason_of(CallWhoseMetadataCannotBeRead()) == ""
         assert reason_of(CallWithOtherMetadata()) == ""
         assert reason_of(CallWithTheReason()) == "linuxcnc-gone"
 
-    def test_only_unavailable_carries_the_reason(self):
-        # A call the bridge cancels just as the server's UNAVAILABLE completes
-        # can end CANCELLED with the server's trailers recorded.
+    def test_only_the_statuses_the_server_sets_it_with_carry_the_reason(self):
+        # A call the bridge cancels just as the server's refusal completes
+        # can end CANCELLED with the server's trailers recorded, so the
+        # metadata is read only for the statuses the server sets it with.
         class FinishedCall:
             def __init__(self, status_code):
                 self.status_code = status_code
@@ -1163,7 +1224,17 @@ class TestReasonMetadata:
                 return "details"
 
             def trailing_metadata(self):
-                return ((websocket_bridge.REASON_METADATA_KEY, "not-connected"),)
+                return ((websocket_bridge.REASON_METADATA_KEY, "the-reason"),)
+
+            def __iter__(self):
+                # A stream that sent no message before it ended.
+                return iter(())
+
+            def initial_metadata(self):
+                return ()
+
+            def done(self):
+                return True
 
         finished_calls = []
 
@@ -1172,19 +1243,87 @@ class TestReasonMetadata:
                              response_bytes=None, reason=""):
                 finished_calls.append((status_code, reason))
 
-        connection_method = None
+        connection_class = None
         for candidate in vars(websocket_bridge).values():
             if isinstance(candidate, type) and "_unary_call_done" in vars(candidate):
-                connection_method = vars(candidate)["_unary_call_done"]
-        assert connection_method is not None
-        for status_code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.CANCELLED):
+                connection_class = candidate
+        assert connection_class is not None
+        assert websocket_bridge.STATUSES_THAT_CARRY_A_REASON == {
+            grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.FAILED_PRECONDITION,
+        }
+        reason_by_status = {}
+        stream_reason_by_status = {}
+        for status_code in grpc.StatusCode:
+            if status_code is grpc.StatusCode.OK:
+                continue
             grpc_call = FinishedCall(status_code)
-            bridged_call = types.SimpleNamespace(grpc_call=grpc_call, method_name="/test/Method")
-            connection_method(RecordingConnection(), bridged_call, grpc_call)
-        assert finished_calls == [
-            (grpc.StatusCode.UNAVAILABLE, "not-connected"),
-            (grpc.StatusCode.CANCELLED, ""),
-        ]
+            bridged_call = types.SimpleNamespace(
+                grpc_call=grpc_call, method_name="/test/Method", call_id=1
+            )
+            finished_calls.clear()
+            connection_class._unary_call_done(RecordingConnection(), bridged_call, grpc_call)
+            ((finished_status, reason),) = finished_calls
+            assert finished_status is status_code
+            reason_by_status[status_code] = reason
+            # A stream that failed before its headers reads the reason the
+            # same way.
+            stream_status, _, stream_reason = connection_class._forward_stream_messages(
+                RecordingConnection(), bridged_call
+            )
+            assert stream_status is status_code
+            stream_reason_by_status[status_code] = stream_reason
+        expected_reason_by_status = {
+            status_code: (
+                "the-reason"
+                if status_code in (
+                    grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.FAILED_PRECONDITION
+                ) else ""
+            )
+            for status_code in grpc.StatusCode
+            if status_code is not grpc.StatusCode.OK
+        }
+        assert reason_by_status == expected_reason_by_status
+        assert stream_reason_by_status == expected_reason_by_status
+        assert reason_by_status[grpc.StatusCode.CANCELLED] == ""
+        assert reason_by_status[grpc.StatusCode.DEADLINE_EXCEEDED] == ""
+
+    def test_failed_precondition_carries_the_reason(self, bridge, linuxcnc_servicer):
+        """
+        GetMachineConfig while the INI has not been read (the machine was in
+        cycle at the connect): FAILED_PRECONDITION with the reason
+        "ini-not-read-in-cycle", as the server sets it.
+        """
+        linuxcnc_servicer.machine_config_refusal_reason = "ini-not-read-in-cycle"
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(
+                raw_connection, 3, GET_MACHINE_CONFIG_METHOD,
+                linuxcnc_pb2.GetMachineConfigRequest(),
+            )
+            received_frames = receive_frames_until_end(raw_connection, 3)
+
+        assert frame_kinds(received_frames) == ["end"]
+        assert received_frames[0].end.status_code == status_code_number(
+            grpc.StatusCode.FAILED_PRECONDITION
+        )
+        assert received_frames[0].end.status_message == "INI not read in cycle"
+        assert received_frames[0].end.reason == "ini-not-read-in-cycle"
+
+    def test_failed_precondition_without_the_metadata_has_no_reason(
+        self, bridge, linuxcnc_servicer
+    ):
+        """As StreamErrors answers when the server does not read the error channel."""
+        linuxcnc_servicer.machine_config_refusal_reason = ""
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(
+                raw_connection, 3, GET_MACHINE_CONFIG_METHOD,
+                linuxcnc_pb2.GetMachineConfigRequest(),
+            )
+            received_frames = receive_frames_until_end(raw_connection, 3)
+
+        assert received_frames[0].end.status_code == status_code_number(
+            grpc.StatusCode.FAILED_PRECONDITION
+        )
+        assert received_frames[0].end.reason == ""
 
     def test_metadata_key_matches_the_services(self, mock_hal_module, mock_linuxcnc_module):
         import importlib
@@ -1264,20 +1403,28 @@ class TestConcurrentCalls:
 
     def test_stream_limit(self, bridge):
         with open_raw_connection(bridge) as raw_connection:
-            for call_id in range(1, MAX_STREAMS_PER_CONNECTION + 1):
+            for call_id in range(1, MAX_LONG_RUNNING_CALLS_PER_CONNECTION + 1):
                 send_start(raw_connection, call_id, STREAM_ERRORS_METHOD)
                 assert receive_frame(raw_connection).WhichOneof("kind") == "headers"
 
-            one_too_many = MAX_STREAMS_PER_CONNECTION + 1
+            one_too_many = MAX_LONG_RUNNING_CALLS_PER_CONNECTION + 1
             send_start(raw_connection, one_too_many, STREAM_ERRORS_METHOD)
             refusal = receive_frame(raw_connection)
             assert refusal.call_id == one_too_many
             assert refusal.end.status_code == status_code_number(
                 grpc.StatusCode.RESOURCE_EXHAUSTED
             )
-            assert "streams" in refusal.end.status_message
+            assert refusal.end.status_message == (
+                "Too many streams and WaitComplete calls on this connection (the limit is 4)"
+            )
 
-            # A unary call is not a stream and still runs.
+            # A WaitComplete counts with the streams.
+            send_start(raw_connection, 200, WAIT_COMPLETE_METHOD, blocking_wait_request())
+            wait_refusal = receive_frame(raw_connection)
+            assert wait_refusal.call_id == 200
+            assert wait_refusal.end.status_message == refusal.end.status_message
+
+            # A short unary call does not, and still runs.
             send_start(raw_connection, 100, GET_STATUS_METHOD)
             assert frame_kinds(receive_frames_until_end(raw_connection, 100)) == [
                 "message",
@@ -1289,6 +1436,56 @@ class TestConcurrentCalls:
             assert receive_frame(raw_connection).WhichOneof("kind") == "end"
             send_start(raw_connection, one_too_many, STREAM_ERRORS_METHOD)
             assert receive_frame(raw_connection).WhichOneof("kind") == "headers"
+
+    def test_one_connection_cannot_take_every_long_running_place_with_waits(
+        self, real_server_bridge
+    ):
+        """
+        WaitComplete can run as long as a stream. Without a count per
+        connection, 13 of them on one page took every place the bridge has,
+        and every other page's streams were refused.
+        """
+        servicer, bridge, _ = real_server_bridge
+        resource_exhausted = status_code_number(grpc.StatusCode.RESOURCE_EXHAUSTED)
+        with open_raw_connection(bridge) as greedy_connection, \
+                open_raw_connection(bridge) as other_connection:
+            for call_id in range(1, DEFAULT_LONG_RUNNING_LIMIT + 1):
+                send_start(
+                    greedy_connection, call_id, WAIT_COMPLETE_METHOD, blocking_wait_request()
+                )
+            refusals = [
+                receive_frame(greedy_connection)
+                for _ in range(DEFAULT_LONG_RUNNING_LIMIT - MAX_LONG_RUNNING_CALLS_PER_CONNECTION)
+            ]
+            assert all(refusal.end.status_code == resource_exhausted for refusal in refusals)
+            assert {refusal.end.status_message for refusal in refusals} == {
+                "Too many streams and WaitComplete calls on this connection (the limit is 4)"
+            }
+            assert sorted(refusal.call_id for refusal in refusals) == list(
+                range(MAX_LONG_RUNNING_CALLS_PER_CONNECTION + 1, DEFAULT_LONG_RUNNING_LIMIT + 1)
+            )
+            for _ in range(MAX_LONG_RUNNING_CALLS_PER_CONNECTION):
+                assert servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+            # No more than one connection's share reached the server.
+            assert not servicer.blocked_wait_started.acquire(timeout=0.2)
+
+            # Another page still gets its streams and its wait.
+            send_start(other_connection, 1, STREAM_ERRORS_METHOD)
+            assert receive_frame(other_connection).WhichOneof("kind") == "headers"
+            send_start(other_connection, 2, WAIT_COMPLETE_METHOD, blocking_wait_request())
+            assert servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+
+            # A wait that ends makes room for another on its connection.
+            send_cancel(greedy_connection, 1)
+            cancelled_wait = receive_frame(greedy_connection)
+            assert cancelled_wait.call_id == 1
+            assert cancelled_wait.end.status_code == status_code_number(
+                grpc.StatusCode.CANCELLED
+            )
+            # Its place on the connection was given back before its `end`
+            # was queued.
+            send_start(greedy_connection, 50, WAIT_COMPLETE_METHOD, blocking_wait_request())
+            assert servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
 
     def test_send_command_does_not_wait_behind_short_calls(
         self, start_bridge, linuxcnc_servicer
@@ -1346,7 +1543,7 @@ class TestConcurrentCalls:
             assert "can't start new thread" in only_frame.end.status_message
 
             # Neither the id nor a place among the streams is still taken.
-            for call_id in range(1, MAX_STREAMS_PER_CONNECTION + 1):
+            for call_id in range(1, MAX_LONG_RUNNING_CALLS_PER_CONNECTION + 1):
                 send_start(raw_connection, call_id, STREAM_ERRORS_METHOD)
                 assert receive_frame(raw_connection).WhichOneof("kind") == "headers"
 
@@ -1381,7 +1578,7 @@ class TestConcurrentCalls:
             (connection,) = connections_of(bridge)
             with connection._state:
                 assert list(connection._calls_by_id) == [1]
-                assert connection._stream_count == 1
+                assert connection._long_running_call_count == 1
             with bridge._lock:
                 assert bridge._long_running_call_count == 1
 
@@ -2392,12 +2589,15 @@ class TestConnectionEnd:
             assert receive_frame(raw_connection).WhichOneof("kind") == "headers"
             send_start(raw_connection, 2, WAIT_COMPLETE_METHOD, blocking_wait_request())
             assert linuxcnc_servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+            start_held_status_call(raw_connection, 3, linuxcnc_servicer)
             raw_connection.send("this is text")
 
             assert wait_for_close_code(raw_connection) == 1003
+        # The stream and the WaitComplete end with the connection.
         assert linuxcnc_servicer.error_stream_ended.wait(PROMPT_SECONDS)
-        # The unary call was handed on before the bad frame: it runs on.
-        assert not linuxcnc_servicer.blocked_wait_cancelled.wait(0.5)
+        assert linuxcnc_servicer.blocked_wait_cancelled.wait(PROMPT_SECONDS)
+        # The short unary call was handed on before the bad frame: it runs on.
+        assert not linuxcnc_servicer.held_status_cancelled.wait(0.5)
 
     def test_stop_followed_at_once_by_a_bad_frame_is_carried_out(
         self, bridge, linuxcnc_servicer
@@ -2773,8 +2973,7 @@ class TestClose:
         stream = stub.StreamErrors(linuxcnc_pb2.StreamErrorsRequest())
         assert stream.wait_for_headers(STEP_TIMEOUT_SECONDS)
         with open_raw_connection(bridge) as raw_connection:
-            send_start(raw_connection, 1, WAIT_COMPLETE_METHOD, blocking_wait_request())
-            assert linuxcnc_servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+            start_held_status_call(raw_connection, 1, linuxcnc_servicer)
 
             close_started = time.monotonic()
             bridge.close()
@@ -2786,7 +2985,7 @@ class TestClose:
         # The unary call got its time, and no more than that.
         assert 0.4 < close_duration < 0.5 + PROMPT_SECONDS
         assert linuxcnc_servicer.error_stream_ended.wait(STEP_TIMEOUT_SECONDS)
-        assert linuxcnc_servicer.blocked_wait_cancelled.wait(STEP_TIMEOUT_SECONDS)
+        assert linuxcnc_servicer.held_status_cancelled.wait(STEP_TIMEOUT_SECONDS)
         with pytest.raises(WebSocketRpcError):
             next(stream)
         websocket_client.close()
@@ -2797,6 +2996,26 @@ class TestClose:
             socket.create_connection(("127.0.0.1", bound_port), timeout=1).close()
 
         bridge.close()  # a second close does nothing
+
+    def test_close_does_not_wait_for_a_wait_complete(self, start_bridge, linuxcnc_servicer):
+        """
+        A WaitComplete that does not return is cancelled when the bridge
+        closes, like a stream, and close() does not give it the time the
+        other unary calls get: the server behind the bridge is stopped only
+        once close() has returned.
+        """
+        bridge = start_bridge(peer_end_unary_grace_seconds=30.0)
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(raw_connection, 1, WAIT_COMPLETE_METHOD, blocking_wait_request())
+            assert linuxcnc_servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+
+            close_started = time.monotonic()
+            bridge.close()
+            close_duration = time.monotonic() - close_started
+
+            assert wait_for_close_code(raw_connection) == 1001
+        assert close_duration < PROMPT_SECONDS
+        assert linuxcnc_servicer.blocked_wait_cancelled.wait(PROMPT_SECONDS)
 
     def test_close_waits_for_a_command_that_was_handed_on(
         self, start_bridge, linuxcnc_servicer
@@ -3247,8 +3466,7 @@ class TestClientThatDoesNotRead:
         raw_connection = open_connection_that_never_reads(bridge)
         try:
             send_start(raw_connection, 500, STREAM_ERRORS_METHOD)
-            send_start(raw_connection, 501, WAIT_COMPLETE_METHOD, blocking_wait_request())
-            assert linuxcnc_servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+            start_held_status_call(raw_connection, 501, linuxcnc_servicer)
             with caplog.at_level("WARNING", logger=websocket_bridge.logger.name):
                 fill_the_socket_of(raw_connection, linuxcnc_servicer)
 
@@ -3257,7 +3475,7 @@ class TestClientThatDoesNotRead:
                 assert wait_until(lambda: bridge_thread_names().count("websocket-bridge-writer") == 0)
             assert "took no data" in caplog.text
             # The unary call that was handed on before is not cancelled with it.
-            assert not linuxcnc_servicer.blocked_wait_cancelled.wait(0.5)
+            assert not linuxcnc_servicer.held_status_cancelled.wait(0.5)
 
             # What the client sends now reaches nothing.
             with contextlib.suppress(ConnectionClosed):
@@ -3282,8 +3500,7 @@ class TestClientThatDoesNotRead:
         raw_connection = open_connection_that_never_reads(bridge)
         try:
             send_start(raw_connection, 500, STREAM_ERRORS_METHOD)
-            send_start(raw_connection, 501, WAIT_COMPLETE_METHOD, blocking_wait_request())
-            assert linuxcnc_servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+            start_held_status_call(raw_connection, 501, linuxcnc_servicer)
             with caplog.at_level("WARNING", logger=websocket_bridge.logger.name):
                 for call_id in range(1, SOCKET_FILLING_CALL_COUNT + 1):
                     send_start(raw_connection, call_id, READ_FILE_METHOD, large_read_request())
@@ -3291,7 +3508,7 @@ class TestClientThatDoesNotRead:
                 assert linuxcnc_servicer.error_stream_ended.wait(STEP_TIMEOUT_SECONDS)
                 assert wait_until(lambda: bridge_thread_names().count("websocket-bridge-writer") == 0)
             assert "left more than" in caplog.text
-            assert not linuxcnc_servicer.blocked_wait_cancelled.wait(0.5)
+            assert not linuxcnc_servicer.held_status_cancelled.wait(0.5)
         finally:
             raw_connection.close()
 
@@ -3382,7 +3599,7 @@ class TestClientThatDoesNotRead:
             assert wait_until(lambda: self.call_is_over(connection, 500))
             assert linuxcnc_servicer.error_stream_ended.wait(STEP_TIMEOUT_SECONDS)
             with connection._state:
-                assert connection._stream_count == 0
+                assert connection._long_running_call_count == 0
 
             # Once the cancelled call's place is free (it lingers), another
             # connection gets the only place.
@@ -3405,13 +3622,66 @@ class TestClientThatDoesNotRead:
         ):
             assert wait_until(lambda: self.call_is_over(connection, 500))
             with connection._state:
-                assert connection._stream_count == 0
+                assert connection._long_running_call_count == 0
             with bridge._lock:
                 assert bridge._long_running_call_count == 0
 
             self.assert_the_only_frame_of_the_stream_is_one_end(
                 raw_connection, grpc.StatusCode.DEADLINE_EXCEEDED
             )
+
+    def test_failure_while_reading_ends_the_connection_like_any_other_end(
+        self, start_bridge, linuxcnc_servicer, monkeypatch, caplog
+    ):
+        """
+        An exception out of the reading loop that is not the connection
+        closing (a fault in the bridge or in `websockets`) ends the
+        connection by the one rule: streams and waits cancelled, the unary
+        calls handed on given their time, a stop never cancelled.
+        """
+        grace_seconds = 1.5
+        bridge = start_bridge(peer_end_unary_grace_seconds=grace_seconds)
+
+        def fail_while_reading(connection, call_id):
+            raise RuntimeError("fault while reading")
+
+        monkeypatch.setattr(
+            websocket_bridge._BridgeConnection, "_cancel_call", fail_while_reading
+        )
+        linuxcnc_servicer.hold_commands.set()
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(raw_connection, 1, STREAM_ERRORS_METHOD)
+            assert receive_frame(raw_connection).WhichOneof("kind") == "headers"
+            send_start(raw_connection, 2, WAIT_COMPLETE_METHOD, blocking_wait_request())
+            assert linuxcnc_servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+            start_held_status_call(raw_connection, 3, linuxcnc_servicer)
+            send_start(raw_connection, 4, SEND_COMMAND_METHOD, machine_on_command(serial=41))
+            send_start(raw_connection, 5, SEND_COMMAND_METHOD, estop_command(serial=42))
+            for _ in range(2):
+                assert linuxcnc_servicer.command_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
+
+            with caplog.at_level("ERROR", logger=websocket_bridge.logger.name):
+                send_cancel(raw_connection, 99)
+                failed_at = time.monotonic()
+                assert wait_for_close_code(raw_connection) == CloseCode.INTERNAL_ERROR
+            assert "Reading a WebSocket connection failed in the bridge" in caplog.text
+
+        # The stream and the wait end at once.
+        assert linuxcnc_servicer.error_stream_ended.wait(PROMPT_SECONDS)
+        assert linuxcnc_servicer.blocked_wait_cancelled.wait(PROMPT_SECONDS)
+        # The unary calls handed on before the failure are not cancelled
+        # with them: they have the time every ended connection's calls get.
+        assert not linuxcnc_servicer.held_status_cancelled.wait(0.5)
+        assert linuxcnc_servicer.command_rpcs_ended == []
+        # After it they are cancelled, except the stop.
+        assert linuxcnc_servicer.held_status_cancelled.wait(STEP_TIMEOUT_SECONDS)
+        assert time.monotonic() - failed_at > grace_seconds - 0.1
+        assert wait_until(lambda: linuxcnc_servicer.command_rpcs_ended == [41])
+        time.sleep(0.2)
+        assert linuxcnc_servicer.command_rpcs_ended == [41]
+        linuxcnc_servicer.release_blocked_waits.set()
+        assert wait_until(lambda: sorted(linuxcnc_servicer.command_rpcs_ended) == [41, 42])
+        assert linuxcnc_servicer.held_commands_cancelled == [41]
 
     def test_frames_sent_after_the_bridge_began_closing_start_nothing(
         self, grpc_backend, linuxcnc_servicer, monkeypatch
@@ -3645,31 +3915,52 @@ class TestCancelAndLeaving:
         assert receive_frame(raw_connection).WhichOneof("kind") == "headers"
         send_start(raw_connection, 2, WAIT_COMPLETE_METHOD, blocking_wait_request())
         assert linuxcnc_servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+        start_held_status_call(raw_connection, 3, linuxcnc_servicer)
 
         raw_connection.close()
 
+        # The WaitComplete ends with the stream: nobody is left to read its
+        # answer, and cancelling it changes nothing on the machine.
         assert linuxcnc_servicer.error_stream_ended.wait(PROMPT_SECONDS)
-        # The unary call was sent before the client left: it is not cancelled
-        # with the stream. (It is, when the test's bridge is closed.)
-        assert not linuxcnc_servicer.blocked_wait_cancelled.wait(0.5)
+        assert linuxcnc_servicer.blocked_wait_cancelled.wait(PROMPT_SECONDS)
+        # The short unary call was sent before the client left: it is not
+        # cancelled with them. (It is, when the test's bridge is closed.)
+        assert not linuxcnc_servicer.held_status_cancelled.wait(0.5)
 
     def test_unary_call_of_a_client_that_left_is_cancelled_after_the_grace_time(
         self, start_bridge, linuxcnc_servicer, monkeypatch
     ):
-        """An endless WaitComplete must not hold a server thread for a page that is gone."""
+        """A call that does not return must not hold a server thread for a page that is gone."""
         monkeypatch.setattr(
             websocket_bridge, "PEER_END_UNARY_GRACE_SECONDS", 0.5, raising=False
         )
         bridge = start_bridge()
         raw_connection = open_raw_connection(bridge)
-        send_start(raw_connection, 2, WAIT_COMPLETE_METHOD, blocking_wait_request())
-        assert linuxcnc_servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+        start_held_status_call(raw_connection, 2, linuxcnc_servicer)
 
         raw_connection.close()
         left_at = time.monotonic()
 
-        assert linuxcnc_servicer.blocked_wait_cancelled.wait(STEP_TIMEOUT_SECONDS)
+        assert linuxcnc_servicer.held_status_cancelled.wait(STEP_TIMEOUT_SECONDS)
         assert 0.4 < time.monotonic() - left_at < 0.5 + PROMPT_SECONDS
+
+    def test_wait_complete_of_a_client_that_left_is_cancelled_at_once(
+        self, start_bridge, linuxcnc_servicer
+    ):
+        """
+        An endless WaitComplete gives its place and its server thread back
+        when its page goes, not after the time the other unary calls get.
+        """
+        bridge = start_bridge(peer_end_unary_grace_seconds=30.0)
+        raw_connection = open_raw_connection(bridge)
+        send_start(raw_connection, 2, WAIT_COMPLETE_METHOD, blocking_wait_request())
+        assert linuxcnc_servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+
+        raw_connection.close()
+
+        assert linuxcnc_servicer.blocked_wait_cancelled.wait(PROMPT_SECONDS)
+        # And the connection does not wait out the time for unary calls.
+        assert wait_until(lambda: connections_of(bridge) == [], PROMPT_SECONDS)
 
     def test_command_of_a_client_that_left_is_cancelled_only_after_the_grace_time(
         self, start_bridge, linuxcnc_servicer
@@ -3800,13 +4091,12 @@ class TestCancelAndLeaving:
 
     def test_cancel_frame_wins_over_the_grace_time(self, bridge, linuxcnc_servicer):
         raw_connection = open_raw_connection(bridge)
-        send_start(raw_connection, 2, WAIT_COMPLETE_METHOD, blocking_wait_request())
-        assert linuxcnc_servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
+        start_held_status_call(raw_connection, 2, linuxcnc_servicer)
 
         send_cancel(raw_connection, 2)
         raw_connection.close()
 
-        assert linuxcnc_servicer.blocked_wait_cancelled.wait(PROMPT_SECONDS)
+        assert linuxcnc_servicer.held_status_cancelled.wait(PROMPT_SECONDS)
 
 
 class TestReservedCapacity:
@@ -3814,12 +4104,14 @@ class TestReservedCapacity:
         self, real_server_bridge
     ):
         """
-        Three pages ask for 24 streams and WaitCompletes, more than the
-        bridge forwards. A stop from a fourth page and from a native gRPC
-        client must still be answered at once.
+        Six pages ask for 24 streams and WaitCompletes, each as many as one
+        connection may have, more than the bridge forwards. A stop from a
+        seventh page and from a native gRPC client must still be answered at
+        once.
         """
         servicer, bridge, grpc_target = real_server_bridge
-        greedy_connections = [open_raw_connection(bridge) for _ in range(3)]
+        assert MAX_LONG_RUNNING_CALLS_PER_CONNECTION == 4
+        greedy_connections = [open_raw_connection(bridge) for _ in range(6)]
         frames_of_greedy_connections = []
 
         def collect_frames(raw_connection):
@@ -3833,12 +4125,12 @@ class TestReservedCapacity:
         ]
         try:
             for raw_connection in greedy_connections:
-                for call_id in range(1, MAX_STREAMS_PER_CONNECTION + 1):
+                for call_id in range(1, 3):
                     send_start(
                         raw_connection, call_id, STREAM_STATUS_METHOD,
                         linuxcnc_pb2.StreamStatusRequest(interval_ms=20),
                     )
-                for call_id in range(11, 15):
+                for call_id in range(11, 13):
                     send_start(
                         raw_connection, call_id, WAIT_COMPLETE_METHOD, blocking_wait_request()
                     )
@@ -3894,9 +4186,19 @@ class TestReservedCapacity:
         self, real_server_bridge
     ):
         servicer, bridge, _ = real_server_bridge
-        with open_raw_connection(bridge) as raw_connection:
-            for call_id in range(1, DEFAULT_LONG_RUNNING_LIMIT + 5):
-                send_start(raw_connection, call_id, WAIT_COMPLETE_METHOD, blocking_wait_request())
+        # One connection may have 4, so the waits come from five of them: 20
+        # asked for, 13 forwarded.
+        with contextlib.ExitStack() as open_connections:
+            waiting_connections = [
+                open_connections.enter_context(open_raw_connection(bridge)) for _ in range(5)
+            ]
+            raw_connection = waiting_connections[0]
+            for waiting_connection in waiting_connections:
+                for call_id in range(1, MAX_LONG_RUNNING_CALLS_PER_CONNECTION + 1):
+                    send_start(
+                        waiting_connection, call_id, WAIT_COMPLETE_METHOD,
+                        blocking_wait_request(),
+                    )
             for _ in range(DEFAULT_LONG_RUNNING_LIMIT):
                 assert servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
 
@@ -3924,10 +4226,18 @@ class TestReservedCapacity:
         """
         servicer, bridge, grpc_target = real_server_bridge
         servicer.hold_status.set()
-        with open_raw_connection(bridge) as busy_connection, \
-                open_raw_connection(bridge) as stopping_connection:
-            for call_id in range(1, DEFAULT_LONG_RUNNING_LIMIT + 1):
-                send_start(busy_connection, call_id, WAIT_COMPLETE_METHOD, blocking_wait_request())
+        with contextlib.ExitStack() as open_connections:
+            # One connection may have 4 WaitCompletes, so 13 take four.
+            busy_connections = [
+                open_connections.enter_context(open_raw_connection(bridge)) for _ in range(4)
+            ]
+            busy_connection = busy_connections[0]
+            stopping_connection = open_connections.enter_context(open_raw_connection(bridge))
+            for wait_number in range(DEFAULT_LONG_RUNNING_LIMIT):
+                send_start(
+                    busy_connections[wait_number % len(busy_connections)],
+                    wait_number + 1, WAIT_COMPLETE_METHOD, blocking_wait_request(),
+                )
             for _ in range(DEFAULT_LONG_RUNNING_LIMIT):
                 assert servicer.blocked_wait_started.acquire(timeout=STEP_TIMEOUT_SECONDS)
             for call_id in range(101, 109):
@@ -4089,7 +4399,7 @@ class TestReservedCapacity:
     def test_limits_on_calls(self):
         assert websocket_bridge.MAX_COMMANDS_PER_CONNECTION == 256
         assert websocket_bridge.DEFAULT_MAX_SHORT_CALLS == 3
-        assert websocket_bridge.MAX_STREAMS_PER_CONNECTION == 4
+        assert websocket_bridge.MAX_LONG_RUNNING_CALLS_PER_CONNECTION == 4
         # The real server's StreamErrors looks for a cancel every 0.25 s.
         assert websocket_bridge.LONG_RUNNING_SLOT_LINGER_SECONDS > 0.25
 
@@ -5198,14 +5508,14 @@ class TestClientStreams:
     def test_stream_that_is_dropped_is_cancelled(self, client, linuxcnc_servicer):
         """As with a gRPC stream: nobody holds it, so it must not run on."""
         stub = LinuxCNCWebSocketStub(client)
-        for _ in range(MAX_STREAMS_PER_CONNECTION + 2):
+        for _ in range(MAX_LONG_RUNNING_CALLS_PER_CONNECTION + 2):
             first_status = next(
                 stub.StreamStatus(linuxcnc_pb2.StreamStatusRequest(interval_ms=10))
             )
             assert isinstance(first_status, linuxcnc_pb2.LinuxCNCStatus)
             gc.collect()
             assert wait_until(lambda: linuxcnc_servicer.status_streams_running == 0)
-        assert linuxcnc_servicer.status_streams_started == MAX_STREAMS_PER_CONNECTION + 2
+        assert linuxcnc_servicer.status_streams_started == MAX_LONG_RUNNING_CALLS_PER_CONNECTION + 2
         # The ids are free again and nothing is left registered.
         assert wait_until(lambda: client._pending_calls_by_id == {})
 

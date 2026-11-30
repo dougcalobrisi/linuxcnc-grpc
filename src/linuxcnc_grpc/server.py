@@ -885,8 +885,9 @@ def serve(
         # failed there is no server, and it has cleaned up after itself.
         try:
             try:
-                # The bridge first: it cancels the streams it forwarded and
-                # gives the unary calls of its connections up to 5 s. A
+                # The bridge first: it cancels the streams and WaitComplete
+                # calls it forwarded and gives the other unary calls of its
+                # connections up to 5 s. A
                 # command was handed on as it arrived; other unary calls go
                 # on a few at a time, and those still waiting for a place
                 # in the bridge are handed on in that time or dropped. A

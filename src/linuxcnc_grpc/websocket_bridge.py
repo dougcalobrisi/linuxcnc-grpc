@@ -68,8 +68,9 @@ WEBSOCKET_ENVELOPE_BYTES = 1024
 DEFAULT_MAX_MESSAGE_BYTES = 10 * 1024 * 1024 + 1024 * 1024 + WEBSOCKET_ENVELOPE_BYTES
 
 # The methods the bridge treats specially.
-# The trailing metadata key the server's services set on an UNAVAILABLE
-# abort to say why (`linuxcnc_service.REASON_METADATA_KEY`, repeated here
+# The trailing metadata key the server's services set on an abort to say
+# why: UNAVAILABLE for LinuxCNC's state, FAILED_PRECONDITION for a machine
+# configuration not read yet (`linuxcnc_service.REASON_METADATA_KEY`, repeated here
 # because this module imports neither service; a test keeps them equal). Its
 # value is passed on in `CallEnd.reason`; no other metadata is.
 REASON_METADATA_KEY = "linuxcnc-grpc-reason"
@@ -88,8 +89,19 @@ MAX_COMMAND_REQUEST_BYTES = 64 * 1024
 # (HAL names are at most 127 characters).
 MAX_REQUEST_BYTES = 256 * 1024
 
-# Streams in flight on one connection.
-MAX_STREAMS_PER_CONNECTION = 4
+# Long-running calls in flight on one connection: every server stream, and
+# WaitComplete, which can run as long as a stream (its `timeout` may be
+# infinite). Each holds one of the bridge's places for long-running calls
+# (`max_long_running_calls`, shared by all connections) and a general worker
+# of the gRPC server, so without a count per connection one connection's
+# WaitComplete calls could take every place and shut the other pages out of
+# their streams.
+MAX_LONG_RUNNING_CALLS_PER_CONNECTION = 4
+
+# Characters of a method name the bridge does not know that its refusal
+# ("Unknown method: ...") repeats. The name comes from the client and can be
+# as long as a frame; the answer to it need not be.
+MAX_UNKNOWN_METHOD_NAME_CHARACTERS = 200
 
 # SendCommand calls in flight on one connection: handed to gRPC and not yet
 # answered by it. SendCommand is how a client stops the machine, so no other
@@ -182,9 +194,10 @@ SEND_BUFFER_BYTES = 1024 * 1024
 UNWAITED_WRITE_BUFFER_BYTES = 1024 * 1024
 
 # After a connection has ended, how long the unary calls started on it may
-# still run on the gRPC server before the bridge cancels them. A SendCommand
-# that only stops something is never cancelled for this (see
-# `_BridgedCall.is_stop`).
+# still run on the gRPC server before the bridge cancels them. Not
+# WaitComplete: it is cancelled at the end of the connection, with the
+# streams. A SendCommand that only stops something is never cancelled for
+# this (see `_BridgedCall.is_stop`).
 PEER_END_UNARY_GRACE_SECONDS = 5.0
 
 # How long close() waits, counted from when it began, for the gRPC server to
@@ -921,13 +934,28 @@ class _QueuedFrame:
         return server_frame.SerializeToString()
 
 
-def _reason_of_finished_call(call: _BridgedCall) -> str:
+# The statuses the server sets REASON_METADATA_KEY with: UNAVAILABLE
+# ("not-connected", "linuxcnc-gone", "status-unreadable") and
+# FAILED_PRECONDITION ("ini-not-read-in-cycle", GetMachineConfig). The
+# metadata is read for these only, never for every status: a call the bridge
+# cancels just as the server's refusal completes can end CANCELLED with the
+# server's trailers recorded, and a call the bridge ended itself must not
+# carry a reason.
+STATUSES_THAT_CARRY_A_REASON = frozenset({
+    grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.FAILED_PRECONDITION,
+})
+
+
+def _reason_of_finished_call(call: _BridgedCall, status_code) -> str:
     """
-    The value of the REASON_METADATA_KEY trailing metadata of a finished
-    gRPC call, or empty. Only that key is read, and only a text value is
-    taken. A failure to read the metadata gives empty: it never changes how
-    the call ends.
+    The value of the REASON_METADATA_KEY trailing metadata of a gRPC call
+    that finished with `status_code`, or empty. Read only for the statuses
+    the server sets it with (`STATUSES_THAT_CARRY_A_REASON`). Only that key
+    is read, and only a text value is taken. A failure to read the metadata
+    gives empty: it never changes how the call ends.
     """
+    if status_code not in STATUSES_THAT_CARRY_A_REASON:
+        return ""
     try:
         trailing_metadata = call.grpc_call.trailing_metadata()
         for metadata_key, metadata_value in trailing_metadata or ():
@@ -950,6 +978,17 @@ DEADLINE_PASSED_WHILE_WAITING = (
     "The deadline passed while the call waited in the WebSocket bridge; "
     "it was not carried out"
 )
+
+
+def _shortened_method_name(method_name: str) -> str:
+    """
+    A method name the bridge does not know, as its refusal repeats it: the
+    first `MAX_UNKNOWN_METHOD_NAME_CHARACTERS` characters, and "..." if
+    that is not all of it.
+    """
+    if len(method_name) <= MAX_UNKNOWN_METHOD_NAME_CHARACTERS:
+        return method_name
+    return method_name[:MAX_UNKNOWN_METHOD_NAME_CHARACTERS] + "..."
 
 
 def _request_only_stops_things(request_bytes: bytes) -> bool:
@@ -1007,7 +1046,9 @@ class _BridgeConnection:
         # any of it changes.
         self._state = threading.Condition()
         self._calls_by_id: dict[int, _BridgedCall] = {}
-        self._stream_count = 0
+        # Streams and WaitComplete calls handed to gRPC and not yet finished
+        # by it (see `MAX_LONG_RUNNING_CALLS_PER_CONNECTION`).
+        self._long_running_call_count = 0
         self._command_count = 0
         # The short calls waiting for a place, and the bytes of their requests.
         self._waiting_call_count = 0
@@ -1047,6 +1088,16 @@ class _BridgeConnection:
                 self._read_frames()
             except ConnectionClosed:
                 pass
+            except Exception:
+                # A fault in the bridge or in `websockets`, not something the
+                # client is known to have done. The connection ends as any
+                # other does, by the one rule: what was read before is not
+                # taken back, so the unary calls handed on get their time
+                # below instead of being cancelled at once.
+                logger.exception(
+                    "Reading a WebSocket connection failed in the bridge; ending it"
+                )
+                self.end_and_close(CloseCode.INTERNAL_ERROR, "WebSocket bridge failure")
             finally:
                 self.reading_ended.set()
             self.end()
@@ -1080,8 +1131,12 @@ class _BridgeConnection:
     def end(self) -> bool:
         """
         The connection has ended: start no further call on it and cancel its
-        streams. Unary calls are left running (see `_let_unary_calls_finish`),
-        and a stop is never cancelled for the end of its connection.
+        long-running calls, the streams and the WaitComplete calls. Nobody
+        is left to read what they would answer, and cancelling a wait
+        changes nothing on the machine: it only stops watching a command
+        that runs on. The other unary calls are left running (see
+        `_let_unary_calls_finish`), and a stop is never cancelled for the
+        end of its connection.
 
         Does not touch the socket. Returns False if this was done before.
         """
@@ -1090,12 +1145,12 @@ class _BridgeConnection:
                 return False
             self._ended = True
             self._ended_at = time.monotonic()
-            streams_in_flight = [
-                call for call in self._calls_by_id.values() if call.is_stream
+            long_running_calls_in_flight = [
+                call for call in self._calls_by_id.values() if call.is_long_running
             ]
             self._state.notify_all()
-        for stream in streams_in_flight:
-            stream.cancel()
+        for long_running_call in long_running_calls_in_flight:
+            long_running_call.cancel()
         return True
 
     def end_and_close(self, close_code, close_reason: str) -> None:
@@ -1135,14 +1190,18 @@ class _BridgeConnection:
 
     def _let_unary_calls_finish(self) -> None:
         """
-        After the connection has ended: give its unary calls a bounded time,
-        counted from when it ended, to finish on the gRPC server; those that
-        wait for a place are still handed on during it. The caller cancels
-        what is left, except stops, and drops what is still waiting.
+        After the connection has ended: give its short unary calls (every
+        unary call but WaitComplete, which `end()` cancelled with the
+        streams) a bounded time, counted from when it ended, to finish on
+        the gRPC server; those that wait for a place are still handed on
+        during it. The caller cancels what is left, except stops, and drops
+        what is still waiting.
         """
         grace_deadline = self._ended_at + self._bridge.peer_end_unary_grace_seconds
         with self._state:
-            while any(not call.is_stream for call in self._calls_by_id.values()):
+            # Not the long-running calls: they were cancelled at the end, and
+            # the wait must not depend on when gRPC reports that.
+            while any(not call.is_long_running for call in self._calls_by_id.values()):
                 seconds_left = grace_deadline - time.monotonic()
                 if seconds_left <= 0:
                     break
@@ -1263,7 +1322,7 @@ class _BridgeConnection:
             elif is_stream is None:
                 refusal = (
                     grpc.StatusCode.UNIMPLEMENTED,
-                    f"Unknown method: {method_name}",
+                    f"Unknown method: {_shortened_method_name(method_name)}",
                 )
             elif len(call_start.request) > self._bridge.max_request_bytes(method_name):
                 refusal = (
@@ -1282,11 +1341,14 @@ class _BridgeConnection:
                     f"Too many SendCommand calls on this connection (the limit is "
                     f"{MAX_COMMANDS_PER_CONNECTION})",
                 )
-            elif is_stream and self._stream_count >= MAX_STREAMS_PER_CONNECTION:
+            elif (
+                is_long_running
+                and self._long_running_call_count >= MAX_LONG_RUNNING_CALLS_PER_CONNECTION
+            ):
                 refusal = (
                     grpc.StatusCode.RESOURCE_EXHAUSTED,
-                    f"Too many streams on this connection (the limit is "
-                    f"{MAX_STREAMS_PER_CONNECTION})",
+                    f"Too many streams and WaitComplete calls on this connection "
+                    f"(the limit is {MAX_LONG_RUNNING_CALLS_PER_CONNECTION})",
                 )
             else:
                 call = _BridgedCall(self, call_id, method_name, is_stream)
@@ -1400,8 +1462,8 @@ class _BridgeConnection:
         self._calls_by_id[call.call_id] = call
         if call.is_command:
             self._command_count += 1
-        if call.is_stream:
-            self._stream_count += 1
+        if call.is_long_running:
+            self._long_running_call_count += 1
         if call.is_stop:
             # The connection's lock before the bridge's, as for the counts.
             self._bridge.watch_stop_in_flight(call.grpc_call)
@@ -1524,8 +1586,7 @@ class _BridgeConnection:
                 response_bytes = call.grpc_call.result()
             else:
                 status_message = call.grpc_call.details() or ""
-                if status_code is grpc.StatusCode.UNAVAILABLE:
-                    reason = _reason_of_finished_call(call)
+                reason = _reason_of_finished_call(call, status_code)
         except Exception as error:
             logger.exception("WebSocket call %s failed in the bridge", call.method_name)
             status_code = grpc.StatusCode.INTERNAL
@@ -1621,9 +1682,9 @@ class _BridgeConnection:
         status_code = grpc_call.code()
         if status_code is grpc.StatusCode.OK:
             return status_code, "", ""
-        reason = (_reason_of_finished_call(call)
-                  if status_code is grpc.StatusCode.UNAVAILABLE else "")
-        return status_code, grpc_call.details() or "", reason
+        return (
+            status_code, grpc_call.details() or "", _reason_of_finished_call(call, status_code)
+        )
 
     def _finish_call(self, call: _BridgedCall, status_code, status_message: str,
                      response_bytes: bytes | None = None, reason: str = "") -> None:
@@ -1643,8 +1704,8 @@ class _BridgeConnection:
             self._bridge.release_call_slot(call.is_command, call.is_long_running, status_code)
             if call.is_command:
                 self._command_count -= 1
-            if call.is_stream:
-                self._stream_count -= 1
+            if call.is_long_running:
+                self._long_running_call_count -= 1
             if response_bytes is not None:
                 self._queue_frame_locked(
                     _QueuedFrame(call.call_id, response_bytes=response_bytes)
@@ -2322,9 +2383,9 @@ class WebSocketBridge:
     def close(self) -> None:
         """
         Stop accepting, end every connection, close the channel and join
-        every thread. Streams are cancelled at once; unary calls already
-        handed to gRPC get `peer_end_unary_grace_seconds` to finish, and
-        close() waits for them. A SendCommand that only stops something is
+        every thread. Streams and WaitComplete calls are cancelled at once;
+        the other unary calls already handed to gRPC get
+        `peer_end_unary_grace_seconds` to finish, and close() waits for them. A SendCommand that only stops something is
         not cancelled then: close() waits for its answer, until
         `STOP_ANSWER_WAIT_SECONDS` after it began, before it closes the
         channel. Safe to call more than once, and before or
@@ -2513,7 +2574,7 @@ class WebSocketBridge:
         _close_unused_library_descriptors(self._websocket_server)
 
     def _close_connections(self, connections) -> None:
-        # Frees the gRPC server's threads of the streams at once, keeps
+        # Frees the gRPC server's threads of the streams and waits at once, keeps
         # frames that are still to be read from starting anything, and has
         # each connection's sending thread close its WebSocket.
         for connection in connections:
