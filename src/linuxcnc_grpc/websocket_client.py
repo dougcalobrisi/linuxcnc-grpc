@@ -743,7 +743,13 @@ class WebSocketStream:
         return self
 
     def __exit__(self, exception_type, exception, traceback):
-        self.cancel()
+        try:
+            self.cancel()
+        except Exception:
+            if exception is None:
+                raise
+            # The error of the with block is the one to see.
+            logger.exception("Could not cancel a stream while leaving its with block")
         return False
 
 
@@ -1014,8 +1020,12 @@ class WebSocketClient:
         Raises:
             WebSocketRpcError: The call ended with a status other than OK.
                 RESOURCE_EXHAUSTED without anything sent if the request is
-                larger than `max_message_bytes` allows.
-            ValueError: `timeout` is negative or NaN.
+                larger than `max_message_bytes` allows. UNAVAILABLE when the
+                connection has closed, and when the request could not be
+                handed to the connection for another reason (the cause is
+                chained; nothing was sent).
+            TypeError, ValueError: `timeout` is not a number, is negative or
+                is NaN.
         """
         sent_calls = []
         try:
@@ -1172,7 +1182,10 @@ class WebSocketClient:
                 also if it passed during the hand-over, which can wait for a
                 closing handshake: the caller then cancels the call (see
                 `_give_up_on_start`).
-            Exception: what sending it raised; the call is withdrawn.
+            BaseException: an interrupt that came in the sender thread
+                while it sent the frame, as it was raised there. Any other
+                failure of the send is a WebSocketRpcError UNAVAILABLE
+                (`_request_not_sent`).
         """
         while True:
             pending_call.wait_for_start_outcome(send_deadline, or_final_status=True)
@@ -1284,7 +1297,7 @@ class WebSocketClient:
             )
             writer_is_stopped = self._writer.is_stopped
         except Exception as room_error:
-            self._end_start_unsent(pending_call, room_error)
+            self._end_start_unsent(pending_call, _request_not_sent(room_error))
             return True
         if not room_available and not writer_is_stopped:
             self._end_start_unsent(pending_call, _deadline_passed_before_sending())
@@ -1338,7 +1351,7 @@ class WebSocketClient:
         except Exception as send_error:
             # `websockets` either left the connection as it was or ended it:
             # the frame did not go out.
-            start_outcome = send_error
+            start_outcome = _request_not_sent(send_error)
         except BaseException as interruption:
             # Interrupted somewhere inside the send: the frame may be in the
             # writer's queue, from which the cancel below takes it back, or
@@ -1641,6 +1654,23 @@ class WebSocketClient:
             self._pending_calls_by_id.clear()
         for pending_call in abandoned_calls:
             pending_call.finish(grpc.StatusCode.UNAVAILABLE, closed_details)
+
+
+def _request_not_sent(send_error: Exception) -> WebSocketRpcError:
+    """
+    The error a call raises when its `start` could not be handed to the
+    connection for a reason other than the connection's end (which is
+    UNAVAILABLE with how it closed): UNAVAILABLE as well, with the cause
+    chained. A caller catching `WebSocketRpcError`, the one error a call is
+    documented to raise for what happens on the connection, sees it too.
+    """
+    unsent_error = WebSocketRpcError(
+        grpc.StatusCode.UNAVAILABLE,
+        f"The request could not be sent ({type(send_error).__name__}: {send_error}). "
+        f"Nothing was sent",
+    )
+    unsent_error.__cause__ = send_error
+    return unsent_error
 
 
 def _deadline_passed_before_sending() -> WebSocketRpcError:

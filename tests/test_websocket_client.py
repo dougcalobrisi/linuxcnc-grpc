@@ -2268,3 +2268,65 @@ class TestCancelDuringAClosingHandshake:
                     with contextlib.suppress(OSError):
                         accepted_socket.shutdown(socket.SHUT_RDWR)
             websocket_client_under_test.close()
+
+
+class TestSendFailuresAreRpcErrors:
+    """A send that fails for a reason of its own is UNAVAILABLE, not a raw exception."""
+
+    def test_send_error_is_unavailable_with_its_cause(self, scripted_server, monkeypatch):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            send_error = OSError("the send failed")
+
+            def send_that_fails(encoded_frame):
+                raise send_error
+
+            monkeypatch.setattr(websocket_client_under_test._websocket, "send", send_that_fails)
+            for start_call in (get_status_through, start_status_stream):
+                with pytest.raises(WebSocketRpcError) as call_error:
+                    start_call(websocket_client_under_test, timeout=STEP_TIMEOUT_SECONDS)
+                assert call_error.value.code is grpc.StatusCode.UNAVAILABLE
+                assert "OSError: the send failed" in call_error.value.details
+                assert "Nothing was sent" in call_error.value.details
+                assert call_error.value.__cause__ is send_error
+            assert websocket_client_under_test._pending_calls_by_id == {}
+
+    def test_error_while_waiting_for_room_is_unavailable_with_its_cause(
+        self, scripted_server, monkeypatch
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            room_error = RuntimeError("no room to look at")
+
+            def wait_for_room_that_fails(room_limit_bytes, timeout_seconds=None):
+                raise room_error
+
+            monkeypatch.setattr(
+                websocket_client_under_test._writer, "wait_for_room", wait_for_room_that_fails
+            )
+            with pytest.raises(WebSocketRpcError) as call_error:
+                get_status_through(websocket_client_under_test)
+            assert call_error.value.code is grpc.StatusCode.UNAVAILABLE
+            assert call_error.value.__cause__ is room_error
+            assert server.kinds_received() == []
+
+    def test_failed_cancel_does_not_replace_the_error_of_the_with_block(
+        self, scripted_server, monkeypatch, caplog
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stream = start_status_stream(websocket_client_under_test)
+
+            def cancel_that_fails():
+                raise RuntimeError("the cancel failed")
+
+            monkeypatch.setattr(stream, "cancel", cancel_that_fails)
+            with caplog.at_level("ERROR", logger=websocket_client.__name__):
+                with pytest.raises(LookupError, match="the with block's own error"):
+                    with stream:
+                        raise LookupError("the with block's own error")
+            assert any("Could not cancel" in record.message for record in caplog.records)
+            # Without an error of its own the block reports the failed cancel.
+            with pytest.raises(RuntimeError, match="the cancel failed"):
+                with stream:
+                    pass

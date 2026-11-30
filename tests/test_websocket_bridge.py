@@ -5619,8 +5619,10 @@ class TestClientWhenTheConnectionEnds:
 
         with monkeypatch.context() as patched:
             patched.setattr(client._websocket, "send", failing_send)
-            with pytest.raises(RuntimeError, match="the send failed"):
+            # A send failure is reported as the call's error, not as itself.
+            with pytest.raises(WebSocketRpcError, match="RuntimeError: the send failed") as error:
                 get_status_through(client)
+            assert error.value.code is grpc.StatusCode.UNAVAILABLE
 
         assert client._pending_calls_by_id == {}
         # The connection itself is untouched.
