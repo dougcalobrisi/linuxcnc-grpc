@@ -54,9 +54,11 @@ except ModuleNotFoundError as missing_module:
 
 from linuxcnc_pb import hal_pb2, linuxcnc_pb2, websocket_pb2
 
+from .stop_commands import encoded_request_only_stops_things
 from .websocket_bridge import (
     DEFAULT_MAX_MESSAGE_BYTES,
     SEND_BUFFER_BYTES,
+    SEND_COMMAND_METHOD,
     UNWAITED_WRITE_BUFFER_BYTES,
     WEBSOCKET_SUBPROTOCOL,
     WRITE_STALL_TIMEOUT_SECONDS,
@@ -104,6 +106,15 @@ _CONNECTION_CLOSED = "WebSocket connection closed"
 
 # The `start_outcome` of a call whose `start` frame is with the connection.
 _START_SENT = "start sent"
+
+# What a caller that stops waiting for a stop is told (see `_PendingCall.is_stop`).
+_STOP_STILL_SENT = (
+    "a stop is not taken back: it is still sent (or was sent) while the connection "
+    "stays open, and its answer will not be reported"
+)
+
+# Appended to the details of a stop that could not be sent at all.
+_STOP_NOT_SENT = "This stop was not sent"
 
 
 class WebSocketRpcError(Exception):
@@ -292,6 +303,19 @@ class _PendingCall:
 
     def __init__(self, call_id: int, max_buffered_messages: int, is_unary: bool = False):
         self.call_id = call_id
+        # True for a SendCommand that only stops something (an E-stop, a
+        # jog stop, ...; `encoded_request_only_stops_things`) and has a
+        # timeout other than 0. Judged once, in `_start_call`. Nothing its
+        # caller does once the call is made decides whether it is sent: a
+        # timeout, an interrupt, `cancel()` or a dropped stream only decide
+        # whether the caller hears the answer. Its `start` is never
+        # withdrawn or taken back and no `cancel` frame is sent for it; it
+        # waits for room without a deadline, and its id stays taken until
+        # its `end` or the end of the connection. Only the end of the
+        # connection keeps it from going out ("This stop was not sent").
+        self.is_stop = False
+        # True once `_start_call` has put the `start` in the sender's queue.
+        self.start_queued = False
         self._max_buffered_messages = max_buffered_messages
         # A unary call keeps its first response message and counts every
         # one (`response_message_count`), so that the caller can tell one
@@ -745,9 +769,19 @@ class WebSocketStream:
         this never waits for the connection (a send can wait for a closing
         handshake the server holds open). The call keeps its id until the
         server's `end`, as for any call given up.
+
+        A stream of a stop (`SendCommand` through `call_stream`) ends here
+        for the caller in the same way, but the stop is not taken back: it
+        is still sent, and no `cancel` frame goes out for it.
         """
         pending_call = self._pending_call
         if pending_call.is_over:
+            return
+        if pending_call.is_stop:
+            # Ends here for the caller only; see `_PendingCall.is_stop`.
+            pending_call.end_locally(
+                grpc.StatusCode.CANCELLED, f"The call was cancelled; {_STOP_STILL_SENT}"
+            )
             return
         if self._client._take_back_unsent_start(pending_call):
             # Nothing went out, and the id is free again.
@@ -1164,10 +1198,16 @@ class WebSocketClient:
         still finds the call there and cancels it. Before that, a failure
         here deals with the call itself (`_give_up_on_start`).
         """
-        call_start = websocket_pb2.CallStart(
-            method=method, request=request.SerializeToString()
-        )
+        request_bytes = request.SerializeToString()
+        call_start = websocket_pb2.CallStart(method=method, request=request_bytes)
         timeout_milliseconds = timeout_to_milliseconds(timeout)
+        # Judged once, as the bridge does. A timeout of 0 is never sent, a
+        # stop's included: the bridge would refuse it unsent anyway.
+        is_stop = (
+            method == SEND_COMMAND_METHOD
+            and timeout_milliseconds != 0
+            and encoded_request_only_stops_things(request_bytes)
+        )
         call_started_at = time.monotonic()
         send_deadline = None
         local_deadline = None
@@ -1183,9 +1223,14 @@ class WebSocketClient:
         try:
             with self._lock:
                 if self._connection_closed:
-                    raise WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, self._closed_details)
+                    raise WebSocketRpcError(
+                        grpc.StatusCode.UNAVAILABLE,
+                        _with_stop_not_sent(self._closed_details) if is_stop
+                        else self._closed_details,
+                    )
                 call_id = self._unused_call_id()
                 pending_call = _PendingCall(call_id, max_buffered_messages, is_unary)
+                pending_call.is_stop = is_stop
                 pending_call.send_deadline = send_deadline
                 pending_call.local_deadline = local_deadline
                 self._pending_calls_by_id[call_id] = pending_call
@@ -1199,7 +1244,10 @@ class WebSocketClient:
                     f"the limit is {self._max_message_bytes}. Nothing was sent",
                 )
             pending_call.encoded_start_frame = encoded_frame
-            self._starts_to_send.put((pending_call, send_deadline))
+            # A stop waits for room without a deadline (see
+            # `_PendingCall.is_stop`); its caller still waits only until it.
+            self._starts_to_send.put((pending_call, None if is_stop else send_deadline))
+            pending_call.start_queued = True
             self._wait_until_start_sent(pending_call, send_deadline)
             sent_calls.append(pending_call)
         except BaseException:
@@ -1220,7 +1268,9 @@ class WebSocketClient:
                 call is withdrawn then and nothing was sent. DEADLINE_EXCEEDED
                 also if it passed during the hand-over, which can wait for a
                 closing handshake: the caller then cancels the call (see
-                `_give_up_on_start`).
+                `_give_up_on_start`). For a stop the same DEADLINE_EXCEEDED,
+                but nothing is withdrawn or cancelled: the call has ended
+                for its caller, and the stop is still sent.
             BaseException: an interrupt that came in the sender thread
                 while it sent the frame, as it was raised there. Any other
                 failure of the send is a WebSocketRpcError UNAVAILABLE
@@ -1237,6 +1287,15 @@ class WebSocketClient:
                         self._withdraw_start(pending_call)
                         raise WebSocketRpcError(*final_status)
                     if send_deadline is not None and time.monotonic() >= send_deadline:
+                        if pending_call.is_stop:
+                            # Not withdrawn: the sender sends it once there
+                            # is room. Only the caller stops waiting.
+                            raise self._caller_leaves_a_stop(
+                                pending_call,
+                                grpc.StatusCode.DEADLINE_EXCEEDED,
+                                f"The timeout passed while the stop waited to be sent; "
+                                f"{_STOP_STILL_SENT}",
+                            )
                         self._withdraw_start(pending_call)
                         raise _deadline_passed_before_sending()
                     continue
@@ -1249,6 +1308,13 @@ class WebSocketClient:
                     and send_deadline is not None
                     and time.monotonic() >= send_deadline
                 ):
+                    if pending_call.is_stop:
+                        raise self._caller_leaves_a_stop(
+                            pending_call,
+                            grpc.StatusCode.DEADLINE_EXCEEDED,
+                            f"The timeout passed while the stop was being sent; "
+                            f"{_STOP_STILL_SENT}",
+                        )
                     raise WebSocketRpcError(
                         grpc.StatusCode.DEADLINE_EXCEEDED,
                         "The timeout passed while the request was being sent; "
@@ -1280,7 +1346,12 @@ class WebSocketClient:
         connection has not begun to write it and otherwise sends a cancel;
         the call then keeps its id until its `end` or the end of the
         connection.
+
+        A stop is neither withdrawn nor cancelled (`_keep_stop_whose_caller_left`).
         """
+        if pending_call.is_stop:
+            self._keep_stop_whose_caller_left(pending_call)
+            return
         with self._lock:
             if not pending_call.start_handed_over:
                 self._withdraw_start(pending_call)
@@ -1300,6 +1371,44 @@ class WebSocketClient:
         # Otherwise the sender thread has dealt with it, or will right after
         # the hand-over (cancel_after_start).
 
+    def _keep_stop_whose_caller_left(self, pending_call: _PendingCall) -> None:
+        """
+        `_start_call` of a stop is leaving with an exception (its timeout
+        passed while it waited to be sent, or an interrupt): the call ends
+        for the caller, and the stop stays with the sender, or with the
+        connection, and keeps its id until its `end` or the end of the
+        connection. A stop that cannot be sent (too large, the connection
+        over) is not kept.
+        """
+        with self._lock:
+            if (
+                pending_call.start_withdrawn
+                or self._pending_calls_by_id.get(pending_call.call_id) is not pending_call
+            ):
+                return  # its sending failed, the connection ended, or its `end` came
+            if not pending_call.start_handed_over and pending_call.encoded_start_frame is None:
+                self._withdraw_start(pending_call)  # never queued: too large
+                return
+            # Interrupted between the queue's `put` and the flag: it may
+            # not be in the queue. Queued twice, it is sent once (the
+            # sender skips a start already handed over).
+            queue_it_again = not pending_call.start_handed_over and not pending_call.start_queued
+        pending_call.let_go_of_unread_messages()
+        pending_call.finish(grpc.StatusCode.CANCELLED, f"The call was interrupted; {_STOP_STILL_SENT}")
+        if queue_it_again:
+            self._starts_to_send.put((pending_call, None))
+            pending_call.start_queued = True
+
+    def _caller_leaves_a_stop(
+        self, pending_call: _PendingCall, status_code: grpc.StatusCode, details: str
+    ) -> WebSocketRpcError:
+        """
+        End a stop for its caller only and return the error to raise; the
+        stop is still sent. Needs `_lock`.
+        """
+        pending_call.end_locally(status_code, details)
+        return WebSocketRpcError(status_code, details)
+
     def _send_next_queued_start(self, queued_start) -> bool:
         """
         Sender thread: send a `start` taken from the queue, once there is
@@ -1317,12 +1426,17 @@ class WebSocketClient:
             # and callers wait only as long as their timeouts allow. Nor
             # does this thread wait for a call beyond its timeout: the
             # next one in the queue may be content with less room later.
-            room_available = self._writer.wait_for_room(
-                SEND_BUFFER_BYTES,
-                None if send_deadline is None
-                else max(0.0, send_deadline - time.monotonic()),
-            )
-            writer_is_stopped = self._writer.is_stopped
+            # A stop is queued without a deadline and waits until there is
+            # room or nothing will be written any more.
+            while True:
+                room_available = self._writer.wait_for_room(
+                    SEND_BUFFER_BYTES,
+                    None if send_deadline is None
+                    else max(0.0, send_deadline - time.monotonic()),
+                )
+                writer_is_stopped = self._writer.is_stopped
+                if room_available or writer_is_stopped or not pending_call.is_stop:
+                    break
         except Exception as room_error:
             self._end_start_unsent(pending_call, _request_not_sent(room_error))
             return True
@@ -1353,9 +1467,13 @@ class WebSocketClient:
         return True
 
     def _start_is_wanted(self, pending_call: _PendingCall) -> bool:
-        """Needs `_lock`."""
+        """
+        Needs `_lock`. False also for a start already handed over (a stop
+        can be in the queue twice, see `_keep_stop_whose_caller_left`).
+        """
         return (
             not pending_call.start_withdrawn
+            and pending_call.encoded_start_frame is not None
             and self._pending_calls_by_id.get(pending_call.call_id) is pending_call
         )
 
@@ -1364,7 +1482,7 @@ class WebSocketClient:
         with self._lock:
             if self._start_is_wanted(pending_call):
                 self._withdraw_start(pending_call)
-                pending_call.set_start_outcome(failure)
+                pending_call.set_start_outcome(_stop_not_sent_failure(pending_call, failure))
 
     def _hand_over_start(self, pending_call: _PendingCall, encoded_frame: bytes) -> None:
         """Sender thread: hand the `start` to the connection and report the outcome."""
@@ -1393,6 +1511,7 @@ class WebSocketClient:
         with self._lock:
             if not start_may_have_gone_out:
                 self._withdraw_start(pending_call)
+                start_outcome = _stop_not_sent_failure(pending_call, start_outcome)
             cancel_after_start = pending_call.cancel_after_start
             pending_call.set_start_outcome(start_outcome)
         try:
@@ -1433,7 +1552,11 @@ class WebSocketClient:
 
         A frame that waits there sits behind up to `SEND_BUFFER_BYTES` that
         a slow server has not taken yet.
+
+        Never for a stop: False, and the frame stays (see `_PendingCall.is_stop`).
         """
+        if pending_call.is_stop:
+            return False
         write_ticket = pending_call.write_ticket
         if write_ticket is None or not self._writer.withdraw(write_ticket):
             return False
@@ -1478,7 +1601,17 @@ class WebSocketClient:
         a send can wait for a closing handshake the server holds open (up to
         `CLOSE_HANDSHAKE_TIMEOUT_SECONDS`), and the caller is told at its
         local deadline, not after that.
+
+        A stop ends for the caller in the same way, and no cancel is sent.
         """
+        if pending_call.is_stop:
+            # Not cancelled: only the caller stops waiting.
+            pending_call.finish(
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+                f"No answer from the WebSocket bridge within the timeout; {_STOP_STILL_SENT}",
+            )
+            pending_call.abandoned = True
+            return
         pending_call.finish(
             grpc.StatusCode.DEADLINE_EXCEEDED,
             "No answer from the WebSocket bridge within the timeout",
@@ -1498,9 +1631,13 @@ class WebSocketClient:
         `status_code` and have the canceller thread cancel it. Takes no lock
         and sends nothing in the caller's thread. Nobody reads the call's
         messages any more, so they are let go. A call whose `end` already
-        arrived keeps that status, and no cancel goes out for it.
+        arrived keeps that status, and no cancel goes out for it. Nor for a
+        stop, which is not taken back (see `_PendingCall.is_stop`).
         """
         pending_call.let_go_of_unread_messages()
+        if pending_call.is_stop:
+            pending_call.finish(status_code, f"{details}; {_STOP_STILL_SENT}")
+            return
         pending_call.finish(status_code, details)
         self._calls_to_cancel.put(pending_call)
 
@@ -1514,7 +1651,13 @@ class WebSocketClient:
         While the frame is being handed over the call's id is not given to a
         new call, even if the call's `end` arrives meanwhile: the cancel goes
         out before any `start` that reuses the id.
+
+        Never for a stop: the one place every cancel goes through, so no
+        path (a dropped or overflowed stream, an interrupt, a deadline)
+        cancels one or takes it back.
         """
+        if pending_call.is_stop:
+            return
         call_id = pending_call.call_id
         if self._take_back_unsent_start(pending_call):
             pending_call.abandoned = True
@@ -1640,10 +1783,19 @@ class WebSocketClient:
             if closed_details is not None and self._closed_details == _CONNECTION_CLOSED:
                 self._closed_details = closed_details
             closed_details = self._closed_details
-            abandoned_calls = list(self._pending_calls_by_id.values())
+            # Whether each `start` was handed over, decided under the lock
+            # the sender hands it over under.
+            abandoned_calls = [
+                (pending_call, pending_call.is_stop and not pending_call.start_handed_over)
+                for pending_call in self._pending_calls_by_id.values()
+            ]
             self._pending_calls_by_id.clear()
-        for pending_call in abandoned_calls:
-            pending_call.finish(grpc.StatusCode.UNAVAILABLE, closed_details)
+        for pending_call, stop_was_not_sent in abandoned_calls:
+            if stop_was_not_sent:
+                _report_stop_not_sent(pending_call, closed_details)
+                pending_call.finish(grpc.StatusCode.UNAVAILABLE, _with_stop_not_sent(closed_details))
+            else:
+                pending_call.finish(grpc.StatusCode.UNAVAILABLE, closed_details)
 
 
 # Put on the cancel queue by the finalizer of a client that was dropped
@@ -1802,6 +1954,39 @@ def _request_not_sent(send_error: Exception) -> WebSocketRpcError:
     )
     unsent_error.__cause__ = send_error
     return unsent_error
+
+
+def _with_stop_not_sent(details: str) -> str:
+    return f"{details}. {_STOP_NOT_SENT}"
+
+
+def _report_stop_not_sent(pending_call: _PendingCall, details: str) -> None:
+    """
+    Log a stop that will never be sent once its caller has stopped waiting
+    for it: the caller was told it is still sent, and nobody else hears.
+    """
+    if pending_call.is_over:
+        logger.warning(
+            "A stop (call %d) whose caller had stopped waiting for its answer was not "
+            "sent: %s",
+            pending_call.call_id,
+            details,
+        )
+
+
+def _stop_not_sent_failure(pending_call: _PendingCall, failure: BaseException) -> BaseException:
+    """
+    `failure`, a reason a `start` was not sent, with "This stop was not
+    sent" added for a stop (the cause kept). Anything else as it is.
+    """
+    if not pending_call.is_stop or not isinstance(failure, WebSocketRpcError):
+        return failure
+    _report_stop_not_sent(pending_call, failure.details)
+    stop_failure = WebSocketRpcError(
+        failure.code, _with_stop_not_sent(failure.details), failure.reason
+    )
+    stop_failure.__cause__ = failure.__cause__
+    return stop_failure
 
 
 def _deadline_passed_before_sending() -> WebSocketRpcError:

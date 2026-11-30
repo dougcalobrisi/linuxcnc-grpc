@@ -2536,3 +2536,456 @@ class TestClientDroppedWithoutClose:
         assert connection_closed_for_the_server.wait(PROMPT_SECONDS)
         assert server.kinds_received() == ["start", "cancel"]
         assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
+
+
+# =============================================================================
+# A stop is sent whatever its caller does
+# =============================================================================
+
+SEND_COMMAND_METHOD = "/linuxcnc.LinuxCNCService/SendCommand"
+
+STOP_SERIAL = 99
+
+
+def estop_command(serial=STOP_SERIAL):
+    return linuxcnc_pb2.LinuxCNCCommand(
+        serial=serial, state=linuxcnc_pb2.StateCommand(state=linuxcnc_pb2.STATE_ESTOP)
+    )
+
+
+def send_stop_through(websocket_client_under_test, **call_options):
+    return websocket_client_under_test.call_unary(
+        SEND_COMMAND_METHOD, estop_command(), linuxcnc_pb2.CommandResponse, **call_options
+    )
+
+
+def start_stop_stream(websocket_client_under_test, **call_options):
+    """A stop made with `call_stream`, as a caller of the generic API can."""
+    return websocket_client_under_test.call_stream(
+        SEND_COMMAND_METHOD, estop_command(), linuxcnc_pb2.CommandResponse, **call_options
+    )
+
+
+def stop_starts_received(server):
+    return [
+        client_frame
+        for client_frame in server.frames_received
+        if client_frame.WhichOneof("kind") == "start"
+        and client_frame.start.method == SEND_COMMAND_METHOD
+    ]
+
+
+def frames_up_to_a_cancelled_marker(server, websocket_client_under_test):
+    """
+    Every frame the server has read once a marker stream, started now, has
+    arrived and its cancel has followed it. Cancels go out from one thread,
+    in the order they were queued, so a cancel queued for a call before
+    this would be among the frames.
+    """
+    marker_stream = start_status_stream(websocket_client_under_test)
+    marker_call_id = marker_stream._pending_call.call_id
+
+    def marker_frame_arrived(kind):
+        return any(
+            client_frame.call_id == marker_call_id and client_frame.WhichOneof("kind") == kind
+            for client_frame in server.frames_received
+        )
+
+    assert wait_until(lambda: marker_frame_arrived("start"))
+    marker_stream.cancel()
+    assert wait_until(lambda: marker_frame_arrived("cancel"))
+    return [
+        client_frame for client_frame in server.frames_received
+        if client_frame.call_id != marker_call_id
+    ]
+
+
+def assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call):
+    """The stop's id is not given to a new call until the server ends the stop."""
+    stop_call_id = stop_call.call_id
+    assert websocket_client_under_test._pending_calls_by_id.get(stop_call_id) is stop_call
+    websocket_client_under_test._call_id_counter = itertools.count(stop_call_id)
+    kept_stream = start_status_stream(websocket_client_under_test)  # held, or it is cancelled
+    assert kept_stream._pending_call.call_id != stop_call_id
+    send_server_frame(server.connection, call_id=stop_call_id, end=end_of_call())
+    assert wait_until(
+        lambda: stop_call_id not in websocket_client_under_test._pending_calls_by_id
+    )
+    return kept_stream
+
+
+class TestStopIsJudgedLikeTheBridge:
+    """The client and the bridge use one judgement of an encoded request."""
+
+    def test_the_client_uses_the_shared_judgement(self):
+        from linuxcnc_grpc import stop_commands, websocket_bridge
+
+        assert websocket_client.encoded_request_only_stops_things is (
+            stop_commands.encoded_request_only_stops_things
+        )
+        assert websocket_bridge.encoded_request_only_stops_things is (
+            stop_commands.encoded_request_only_stops_things
+        )
+
+    def test_the_shared_judgement_gives_the_recorded_answers(self):
+        import json
+
+        from linuxcnc_grpc.stop_commands import encoded_request_only_stops_things
+
+        vectors_path = Path(__file__).parent / "fixtures" / "stop_command_vectors.json"
+        for case in json.loads(vectors_path.read_text(encoding="utf-8"))["cases"]:
+            assert (
+                encoded_request_only_stops_things(bytes.fromhex(case["hex"]))
+                is case["only_stops_things"]
+            ), case["name"]
+
+    def test_only_a_send_command_stop_with_a_timeout_other_than_0_counts(self, scripted_server):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stop_stream = start_stop_stream(websocket_client_under_test)
+            command_stream = websocket_client_under_test.call_stream(
+                SEND_COMMAND_METHOD,
+                linuxcnc_pb2.LinuxCNCCommand(
+                    state=linuxcnc_pb2.StateCommand(state=linuxcnc_pb2.STATE_ON)
+                ),
+                linuxcnc_pb2.CommandResponse,
+            )
+            status_stream = start_status_stream(websocket_client_under_test)
+            assert stop_stream._pending_call.is_stop
+            assert not command_stream._pending_call.is_stop
+            assert not status_stream._pending_call.is_stop
+
+
+class TestStopIsSentWhateverItsCallerDoes:
+    """
+    Nothing the caller does after making a stop decides whether it is sent:
+    a timeout, an interrupt, `cancel()`, leaving a `with` block or dropping a
+    stream only decide whether the caller hears the answer. No `cancel`
+    frame is sent for a stop, and its id stays taken until its `end`.
+    """
+
+    def test_stop_whose_timeout_passes_while_it_waits_for_room_is_still_sent(
+        self, scripted_server, monkeypatch
+    ):
+        server = scripted_server(reads_and_never_answers)
+        room_given = threading.Event()
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            waiting_for_room = hold_the_room_until(
+                websocket_client_under_test, monkeypatch, room_given
+            )
+            try:
+                call_started = time.monotonic()
+                outcome_kind, call_error = outcome_within(
+                    STEP_TIMEOUT_SECONDS,
+                    lambda: send_stop_through(websocket_client_under_test, timeout=0.3),
+                )
+                seconds_taken = time.monotonic() - call_started
+                assert outcome_kind == "raised"
+                assert call_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+                assert "it is still sent" in call_error.details
+                assert "Nothing was sent" not in call_error.details
+                assert seconds_taken >= 0.3
+                # The sender waits on for room, without a deadline.
+                assert waiting_for_room.waits_in_progress == [None]
+                stop_call = newest_pending_call(websocket_client_under_test)
+                assert stop_call.is_stop
+                assert not stop_call.start_withdrawn
+            finally:
+                room_given.set()
+
+            assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+            [stop_start] = stop_starts_received(server)
+            assert stop_start.call_id == stop_call.call_id
+            assert stop_start.start.timeout_ms == 300
+            assert linuxcnc_pb2.LinuxCNCCommand.FromString(
+                stop_start.start.request
+            ).serial == STOP_SERIAL
+            assert stop_call.write_ticket.expires_at is None
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == ["start"]
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
+
+    def test_stop_still_in_the_writer_queue_at_its_timeout_is_not_taken_back(
+        self, scripted_server, monkeypatch
+    ):
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 0.2)
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            filler_streams = stall_the_writer(websocket_client_under_test)
+            stop_call_in_the_background = BackgroundCall(
+                lambda: send_stop_through(websocket_client_under_test, timeout=0.3)
+            )
+            assert wait_until(
+                lambda: len(websocket_client_under_test._pending_calls_by_id)
+                == len(filler_streams) + 1
+            )
+            stop_call = newest_pending_call(websocket_client_under_test)
+            assert wait_until(lambda: start_is_in_the_writer_queue(stop_call))
+
+            outcome_kind, call_error = stop_call_in_the_background.result_within(
+                STEP_TIMEOUT_SECONDS
+            )
+            assert outcome_kind == "raised"
+            assert call_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            assert "it is still sent" in call_error.details
+            assert not stop_call.write_ticket.withdrawn
+            assert websocket_client_under_test._pending_calls_by_id[stop_call.call_id] is stop_call
+
+            server.may_read.set()
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == (
+                ["start"] * (len(filler_streams) + 1)
+            )
+            assert frames_read[-1].call_id == stop_call.call_id
+            assert frames_read[-1].start.method == SEND_COMMAND_METHOD
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
+            del filler_streams
+
+    def test_stop_given_up_at_its_local_deadline_is_not_cancelled(
+        self, scripted_server, monkeypatch
+    ):
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 0.2)
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            outcome_kind, call_error = outcome_within(
+                STEP_TIMEOUT_SECONDS,
+                lambda: send_stop_through(websocket_client_under_test, timeout=0.2),
+            )
+            assert outcome_kind == "raised"
+            assert call_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            assert "No answer" in call_error.details
+            assert "it is still sent" in call_error.details
+            stop_call = newest_pending_call(websocket_client_under_test)
+
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == ["start"]
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
+
+    def test_stop_interrupted_while_it_waits_for_room_is_still_sent(
+        self, scripted_server, monkeypatch
+    ):
+        server = scripted_server(reads_and_never_answers)
+        room_given = threading.Event()
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            waiting_for_room = hold_the_room_until(
+                websocket_client_under_test, monkeypatch, room_given
+            )
+
+            def interrupted_once_the_sender_waits(pending_call, until, or_final_status):
+                assert waiting_for_room.wait(STEP_TIMEOUT_SECONDS)
+                raise KeyboardInterrupt
+
+            try:
+                with monkeypatch.context() as patched:
+                    patched.setattr(
+                        websocket_client._PendingCall,
+                        "wait_for_start_outcome",
+                        interrupted_once_the_sender_waits,
+                    )
+                    with pytest.raises(KeyboardInterrupt):
+                        send_stop_through(websocket_client_under_test)
+                stop_call = newest_pending_call(websocket_client_under_test)
+                assert not stop_call.start_withdrawn
+                assert stop_call.final_status[0] is grpc.StatusCode.CANCELLED
+                assert "it is still sent" in stop_call.final_status[1]
+            finally:
+                room_given.set()
+
+            assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == ["start"]
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
+
+    def test_stop_interrupted_before_it_was_queued_is_queued_again(
+        self, scripted_server, monkeypatch
+    ):
+        """
+        Interrupted between the queue's `put` and the flag that says it was
+        queued: put again, and sent once.
+        """
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            starts_to_send = websocket_client_under_test._starts_to_send
+            stop_in_the_queue = []
+
+            class QueueThatInterruptsAfterTheStop:
+                """The sender's queue, whose first `put` of a stop raises once it has put."""
+
+                def put(self, queued_start):
+                    starts_to_send.put(queued_start)
+                    if not stop_in_the_queue and queued_start and queued_start[0].is_stop:
+                        stop_in_the_queue.append(queued_start[0])
+                        raise KeyboardInterrupt
+
+            with monkeypatch.context() as patched:
+                patched.setattr(
+                    websocket_client_under_test, "_starts_to_send", QueueThatInterruptsAfterTheStop()
+                )
+                with pytest.raises(KeyboardInterrupt):
+                    send_stop_through(websocket_client_under_test)
+            [stop_call] = stop_in_the_queue
+            assert stop_call.start_queued
+
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == ["start"]
+            assert frames_read[0].call_id == stop_call.call_id
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
+
+    def test_stop_interrupted_while_it_waits_for_its_answer_is_not_cancelled(
+        self, scripted_server, monkeypatch
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_next_frame = websocket_client._PendingCall.next_frame
+
+            def interrupted_once_the_stop_arrived(pending_call, local_deadline=None):
+                if pending_call.is_stop:
+                    assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+                    raise KeyboardInterrupt
+                return real_next_frame(pending_call, local_deadline)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(
+                    websocket_client._PendingCall, "next_frame", interrupted_once_the_stop_arrived
+                )
+                with pytest.raises(KeyboardInterrupt):
+                    send_stop_through(websocket_client_under_test)
+            stop_call = newest_pending_call(websocket_client_under_test)
+            assert stop_call.final_status[0] is grpc.StatusCode.CANCELLED
+            assert "it is still sent" in stop_call.final_status[1]
+
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == ["start"]
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
+
+    @pytest.mark.parametrize("make_the_call", [send_stop_through, start_stop_stream])
+    def test_stop_interrupted_as_it_is_handed_to_its_caller_is_not_cancelled(
+        self, scripted_server, monkeypatch, make_the_call
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_start_call = websocket_client_under_test._start_call
+
+            def start_call_interrupted_on_its_return(*start_arguments, **start_options):
+                real_start_call(*start_arguments, **start_options)
+                raise KeyboardInterrupt
+
+            with monkeypatch.context() as patched:
+                patched.setattr(
+                    websocket_client_under_test, "_start_call", start_call_interrupted_on_its_return
+                )
+                with pytest.raises(KeyboardInterrupt):
+                    make_the_call(websocket_client_under_test)
+            stop_call = newest_pending_call(websocket_client_under_test)
+            assert stop_call.final_status[0] is grpc.StatusCode.CANCELLED
+
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == ["start"]
+            assert frames_read[0].call_id == stop_call.call_id
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
+
+    @pytest.mark.parametrize("leave_the_stream", ["cancel", "with block", "drop"])
+    def test_stream_of_a_stop_left_by_its_caller_sends_no_cancel(
+        self, scripted_server, leave_the_stream
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stop_stream = start_stop_stream(websocket_client_under_test)
+            stop_call = stop_stream._pending_call
+            assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+            if leave_the_stream == "cancel":
+                stop_stream.cancel()
+                with pytest.raises(WebSocketRpcError) as stream_error:
+                    next(stop_stream)
+                assert stream_error.value.code is grpc.StatusCode.CANCELLED
+                assert "it is still sent" in stream_error.value.details
+            elif leave_the_stream == "with block":
+                with stop_stream:
+                    pass
+                assert stop_call.final_status[0] is grpc.StatusCode.CANCELLED
+            else:
+                stop_stream_reference = weakref.ref(stop_stream)
+            del stop_stream
+            if leave_the_stream == "drop":
+                gc.collect()
+                assert stop_stream_reference() is None
+                assert stop_call.reader_gone
+
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == ["start"]
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
+
+    def test_stop_with_a_timeout_of_0_is_not_sent(self, scripted_server):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            with pytest.raises(WebSocketRpcError) as call_error:
+                send_stop_through(websocket_client_under_test, timeout=0)
+            assert call_error.value.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            assert "Nothing was sent" in call_error.value.details
+            assert websocket_client_under_test._pending_calls_by_id == {}
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert frames_read == []
+
+
+class TestStopThatCannotBeSent:
+    """Only the end of the connection keeps a stop from going out, and the caller is told."""
+
+    def test_stop_on_a_closed_connection_says_it_was_not_sent(self, scripted_server):
+        server = scripted_server(reads_and_never_answers)
+        websocket_client_under_test = WebSocketClient(server.url)
+        websocket_client_under_test.close()
+        with pytest.raises(WebSocketRpcError) as call_error:
+            send_stop_through(websocket_client_under_test)
+        assert call_error.value.code is grpc.StatusCode.UNAVAILABLE
+        assert call_error.value.details.endswith("This stop was not sent")
+        # A call that is not a stop says nothing of the kind.
+        with pytest.raises(WebSocketRpcError) as status_error:
+            get_status_through(websocket_client_under_test)
+        assert "stop" not in status_error.value.details
+
+    def test_stop_still_waiting_for_room_when_the_client_closes_says_it_was_not_sent(
+        self, scripted_server, monkeypatch
+    ):
+        server = scripted_server(reads_and_never_answers)
+        room_given = threading.Event()
+        websocket_client_under_test = WebSocketClient(server.url)
+        try:
+            waiting_for_room = hold_the_room_until(
+                websocket_client_under_test, monkeypatch, room_given
+            )
+            stop_call_in_the_background = BackgroundCall(
+                lambda: send_stop_through(websocket_client_under_test)
+            )
+            assert waiting_for_room.wait(STEP_TIMEOUT_SECONDS)
+            closing = BackgroundCall(websocket_client_under_test.close)
+            outcome_kind, call_error = stop_call_in_the_background.result_within(
+                STEP_TIMEOUT_SECONDS
+            )
+        finally:
+            room_given.set()
+        assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
+        assert outcome_kind == "raised"
+        assert call_error.code is grpc.StatusCode.UNAVAILABLE
+        assert call_error.details.endswith("This stop was not sent")
+        assert stop_starts_received(server) == []
+
+    def test_stop_whose_caller_left_and_that_was_never_sent_is_logged(
+        self, scripted_server, monkeypatch, caplog
+    ):
+        server = scripted_server(reads_and_never_answers)
+        room_given = threading.Event()
+        websocket_client_under_test = WebSocketClient(server.url)
+        try:
+            hold_the_room_until(websocket_client_under_test, monkeypatch, room_given)
+            with pytest.raises(WebSocketRpcError) as call_error:
+                send_stop_through(websocket_client_under_test, timeout=0.2)
+            assert "it is still sent" in call_error.value.details
+            with caplog.at_level("WARNING", logger=websocket_client.__name__):
+                closing = BackgroundCall(websocket_client_under_test.close)
+                assert wait_until(
+                    lambda: any("was not sent" in record.getMessage() for record in caplog.records)
+                )
+        finally:
+            room_given.set()
+        assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
+        assert stop_starts_received(server) == []
