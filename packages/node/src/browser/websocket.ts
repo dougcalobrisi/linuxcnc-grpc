@@ -67,13 +67,23 @@ export interface CallEnd {
   statusMessage: string;
   /**
    * The value of the server's `linuxcnc-grpc-reason` trailing metadata, empty
-   * when there was none: "not-connected" (the server is waiting for
-   * LinuxCNC) or "linuxcnc-gone" (the LinuxCNC it was attached to has gone,
-   * and the server is stopping), on an UNAVAILABLE status. It is what a gRPC
-   * client reads from the trailing metadata; no other metadata is passed on.
-   * A transport failure, a refusal by the bridge itself and a call the
-   * bridge ended (cancel, deadline, end of the connection) never set it, so
-   * an UNAVAILABLE without it says nothing about LinuxCNC.
+   * when there was none. It is what a gRPC client reads from the trailing
+   * metadata; no other metadata is passed on. The values, and the status
+   * each comes with:
+   *   "not-connected", UNAVAILABLE: the server is waiting for LinuxCNC.
+   *   "linuxcnc-gone", UNAVAILABLE: the LinuxCNC the server was attached to
+   *     has gone, and the server is stopping.
+   *   "status-unreadable", UNAVAILABLE: LinuxCNC is connected, but its
+   *     status cannot be read right now; the server keeps trying. Commands
+   *     still go out.
+   *   "ini-not-read-in-cycle", FAILED_PRECONDITION (GetMachineConfig only):
+   *     the server has not read LinuxCNC's INI file, because the machine
+   *     has been in cycle since it connected. Call again when it is idle.
+   * Only the first two mean that LinuxCNC is not there: do not take any
+   * value for "disconnected". The bridge passes the value on with these two
+   * statuses only. A transport failure, a refusal by the bridge itself and
+   * a call the bridge ended (cancel, deadline, end of the connection) never
+   * set it, so an UNAVAILABLE without it says nothing about LinuxCNC.
    */
   reason: string;
 }
