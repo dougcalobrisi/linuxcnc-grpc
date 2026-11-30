@@ -161,6 +161,9 @@ jobs:
   test-python:
     runs-on: ubuntu-latest
     needs: [lint]
+    # pytest-timeout fails a hanging test (120 s); this bounds a hang it
+    # cannot interrupt (a C call that never returns to the interpreter).
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -194,6 +197,7 @@ jobs:
     name: test-python (3.10, websockets 15.0)
     runs-on: ubuntu-latest
     needs: [lint]
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

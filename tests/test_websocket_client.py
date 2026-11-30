@@ -320,6 +320,46 @@ def interrupt_the_main_thread():
     signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
 
 
+class MainThreadInterrupts:
+    """
+    SIGINT for a test that sends itself one: a KeyboardInterrupt only inside
+    `expected()`. One that lands anywhere else is recorded and fails the test,
+    instead of reaching pytest, which takes it for the user's Ctrl+C and ends
+    the whole session.
+    """
+
+    def __init__(self):
+        self.expecting_interrupt = False
+        self.stray_interrupts = 0
+
+    def handle(self, signal_number, frame):
+        if self.expecting_interrupt:
+            raise KeyboardInterrupt
+        self.stray_interrupts += 1
+
+    @contextlib.contextmanager
+    def expected(self):
+        self.expecting_interrupt = True
+        try:
+            yield
+        finally:
+            self.expecting_interrupt = False
+
+
+@pytest.fixture
+def main_thread_interrupts():
+    interrupts = MainThreadInterrupts()
+    previous_handler = signal.signal(signal.SIGINT, interrupts.handle)
+    try:
+        yield interrupts
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
+    if interrupts.stray_interrupts:
+        pytest.fail(
+            f"{interrupts.stray_interrupts} SIGINT arrived outside the block that expected it"
+        )
+
+
 def hold_the_room_until(websocket_client_under_test, monkeypatch, room_given):
     """
     Make the client's writer report no room until `room_given` is set, as
@@ -771,7 +811,7 @@ class TestInterruptedSend:
             )
 
     def test_caller_interrupted_while_its_start_is_handed_over_cancels_the_call(
-        self, scripted_server, monkeypatch
+        self, scripted_server, monkeypatch, main_thread_interrupts
     ):
         """Ctrl+C in the calling thread while the frame is on its way."""
         server = scripted_server(reads_and_never_answers)
@@ -793,7 +833,7 @@ class TestInterruptedSend:
                     websocket_client_under_test._websocket, "send", send_and_interrupt_the_caller
                 )
                 try:
-                    with pytest.raises(KeyboardInterrupt):
+                    with main_thread_interrupts.expected(), pytest.raises(KeyboardInterrupt):
                         start_status_stream(websocket_client_under_test)
                 finally:
                     interrupt_caught.set()
@@ -804,7 +844,7 @@ class TestInterruptedSend:
             assert interrupted_call_id in websocket_client_under_test._pending_calls_by_id
 
     def test_caller_interrupted_before_its_start_went_out_frees_the_id_and_sends_nothing(
-        self, scripted_server, monkeypatch
+        self, scripted_server, monkeypatch, main_thread_interrupts
     ):
         server = scripted_server(reads_and_never_answers)
         room_given = threading.Event()
@@ -824,7 +864,7 @@ class TestInterruptedSend:
                     writer, "wait_for_room", interrupt_the_caller_while_there_is_no_room
                 )
                 try:
-                    with pytest.raises(KeyboardInterrupt):
+                    with main_thread_interrupts.expected(), pytest.raises(KeyboardInterrupt):
                         start_status_stream(websocket_client_under_test)
                 finally:
                     room_given.set()
@@ -869,7 +909,9 @@ class TestInterruptedSend:
             interrupted_call = websocket_client_under_test._pending_calls_by_id[interrupted_call_id]
             assert interrupted_call.final_status[0] is grpc.StatusCode.CANCELLED
 
-    def test_interrupt_while_waiting_for_the_answer_cancels_the_call(self, scripted_server):
+    def test_interrupt_while_waiting_for_the_answer_cancels_the_call(
+        self, scripted_server, main_thread_interrupts
+    ):
         def interrupts_the_caller_once_the_call_started(server, websocket):
             server.read_client_frame(websocket)
             interrupt_the_main_thread()
@@ -877,7 +919,7 @@ class TestInterruptedSend:
 
         server = scripted_server(interrupts_the_caller_once_the_call_started)
         with WebSocketClient(server.url) as websocket_client_under_test:
-            with pytest.raises(KeyboardInterrupt):
+            with main_thread_interrupts.expected(), pytest.raises(KeyboardInterrupt):
                 get_status_through(websocket_client_under_test)
 
             assert wait_until(lambda: server.kinds_received() == ["start", "cancel"])

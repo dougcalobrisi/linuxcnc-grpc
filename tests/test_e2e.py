@@ -39,6 +39,12 @@ from linuxcnc_pb import (
     linuxcnc_pb2_grpc,
 )
 
+# Above the suite's 120 s (pyproject.toml): an e2e test waits for a real
+# LinuxCNC. The tests that hunt for a stop of the task or run frozen rounds
+# carry a larger mark of their own. A timeout fails the test, and CI's JUnit
+# check still runs.
+pytestmark = pytest.mark.timeout(300)
+
 E2E_PORT = 50051
 E2E_TARGET = os.environ.get("E2E_GRPC_TARGET", f"localhost:{E2E_PORT}")
 
@@ -2705,6 +2711,8 @@ class TestE2EStatusBufferHeldByStoppedTask:
     reconnect.
     """
 
+    # Up to HUNT_SECONDS of hunting, then the held calls and waits of 10 to 30 s.
+    @pytest.mark.timeout(600)
     def test_status_unreadable_without_stall_or_reconnect(self, linuxcnc_stub, grpc_channel):
         import random
 
@@ -2960,6 +2968,9 @@ def frozen_stop_round(linuxcnc_stub, ini_filename):
 class TestE2EStopsFirst:
     """A stop is answered within its bound, goes first, and holds the other commands."""
 
+    # FROZEN_STOP_ROUNDS rounds, each up to HUNT_SECONDS to freeze the task
+    # holding nothing, LinuxCNC's 5 s waits, 60 s RPC deadlines and SETTLE_SECONDS.
+    @pytest.mark.timeout(900)
     def test_e_stop_behind_a_command_the_frozen_task_has_not_taken(
         self, linuxcnc_stub
     ):

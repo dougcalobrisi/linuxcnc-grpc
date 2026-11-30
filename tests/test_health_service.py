@@ -486,6 +486,8 @@ class TestWatchInternals:
 
 
 class TestWatchStorm:
+    # The child's own hard timeout names the failure; this one only covers the rest.
+    @pytest.mark.timeout(STORM_HARD_TIMEOUT + 30)
     def test_clients_starting_and_cancelling_watch_do_not_freeze_the_server(self):
         """
         Eight threads start and cancel Watch while the status flips and the

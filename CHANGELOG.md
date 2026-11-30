@@ -63,6 +63,7 @@ These do not affect users of the packages.
 - `scripts/generate-protos.sh --node` runs ts-proto a second time, without service code, into `packages/node/src/browser/`, and its 64-bit decoding step also covers those files. `tests/mock_server.py --websocket-port PORT` starts the bridge in front of the mock and prints `WEBSOCKET_READY:<port>`; with `--port 0` and `--websocket-port 0` it prints the ports it bound. Its signal handler only records the signal, and the main thread stops the bridge and then the server. CI runs both `websocket_status` examples against the mock, and the e2e workflow starts the server with `--websocket-port` and runs `TestE2EWebSocketBridge`.
 - CI's Python tests run on 3.10, 3.12, 3.13 and 3.14, and a new job runs the WebSocket tests on Python 3.10 with `websockets` 15.0, the oldest version allowed.
 - The stop list is checked against one shared file, `tests/fixtures/stop_command_vectors.json` (encoded requests and whether each only stops something), by the Python tests and the browser client's tests, so the two lists cannot drift apart.
+- A Python test that hangs now fails after 120 s (pytest-timeout, in the `dev` extra) and the run goes on to the other tests; CI's Python test jobs stop after 20 minutes.
 
 ## 1.1.0-rc.1
 

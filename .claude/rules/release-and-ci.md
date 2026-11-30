@@ -113,6 +113,11 @@ with `websockets==15.0`, the lowest version `pyproject.toml` allows: `uv sync`, 
 the bridge and the Python client rely on websockets internals checked on 15, 16 and 17 only;
 raise the bound only after running the WebSocket tests on the new major version.
 
+`test-python` and `test-python-websockets-minimum` have `timeout-minutes: 20` (`e2e.yml`'s
+job has 30). pytest-timeout fails a hanging test after 120 s (see `tests.md`, "Per-test
+timeout"); the job limit is for what it cannot interrupt, a C call that never returns to the
+interpreter. The full suite takes about 3 minutes.
+
 ### CI Caching Strategy
 
 The CI workflow uses aggressive caching to minimize build times:
@@ -140,6 +145,12 @@ hand, one package at a time (`uv lock --upgrade-package <name>`, `npm update <na
 `cargo update -p <name> --precise <version>`), never a full re-resolve: `grpcio-tools`,
 `protobuf` (Python) and `ts-proto` decide what the generated code looks like, and CI's proto
 check fails if it changes. Run the generator afterwards and check nothing generated changed.
+- **Adding a package to an extra** (pytest-timeout was one): `uv lock` with CI's uv
+  (`uvx uv@<version in ci.yml> lock`) adds the package, and also rewrites lines that have
+  nothing to do with it: `revision = 3` became 5 with uv 0.13.10, and `exceptiongroup`'s
+  `typing-extensions` marker changed with both 0.11 and 0.13. Put those back by hand, check that
+  `git diff uv.lock` shows additions only, and run `uv lock --check` with the local uv and
+  with CI's (`uvx uv@<version> lock --check`); both must pass.
 - `@grpc/grpc-js` is held to one minor series with `~` on purpose: 1.14.x crashed with the
   ts-proto client ("Incorrect arguments passed"). Test the client against the mock server
   before moving to a new series.
