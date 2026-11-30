@@ -261,7 +261,7 @@ paths:
     wait behind one `UploadFile` frame (up to 11,535,360 bytes) on a slow link. The docs
     advise a second client for stops. Tests: `describe('the outgoing queue')` in
     `websocket-client.test.ts` (`BufferingFakeWebSocket`, fake timers, `vi.getTimerCount()`).
-  - **Deadlines: `timeoutMs` counts from the call, queue time included** (the review's M3: a
+  - **Deadlines: `timeoutMs` counts from the call, queue time included** (before this, a
     start queued behind an upload or before the open was sent later with its whole timeout,
     and a jog start the caller took for expired could still run). A start in the queue
     carries `timedStart` (deadline on the client's monotonic clock, `now()`, and what the
@@ -280,7 +280,7 @@ paths:
   - **Size: `maxMessageBytes`** (default `DEFAULT_MAX_MESSAGE_BYTES`, 11,535,360, the
     bridge's default; a whole number of at least 1, `RangeError` otherwise). A start frame
     larger than it is not queued: the call fails `RESOURCE_EXHAUSTED` "... Nothing was sent",
-    instead of the bridge closing the whole connection with 1009 (the review's L16: 4 Mi `€`
+    instead of the bridge closing the whole connection with 1009 (measured: 4 Mi `€`
     characters pass the server's character limit at 12 MiB of UTF-8).
     `describe('the message size limit')`.
   Unread stream messages are bounded:

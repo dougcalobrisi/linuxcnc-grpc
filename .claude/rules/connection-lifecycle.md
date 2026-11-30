@@ -400,8 +400,8 @@ of this without re-measuring):
     cancelled with the streams, one pending WaitComplete with a long `timeout` made it the
     full 5.00 s, which was the common case of a page waiting on a move.
   - **Up to 3 s** (`CONNECTION_CLOSE_TIMEOUT_SECONDS` + 1, from the code) while a WebSocket
-    client does not answer the closing handshake; the review of the bridge measured 2.01 s
-    with 12 stalled streams.
+    client does not answer the closing handshake; measured on macOS: 2.01 s with 12
+    stalled streams.
   - **Up to 5 s** (`PEER_END_UNARY_GRACE_SECONDS`) while a short unary call or a command
     that is not a stop, handed on by the bridge, is unanswered: measured 5.01 s with a
     GetStatus whose handler did not return. In that time a command of a WebSocket client
@@ -420,7 +420,7 @@ of this without re-measuring):
   - **No total bound is claimed.** `close()` has joins without a timeout (the accepting
     thread, the dispatcher, the stream pool, each connection's writer), each of which ends
     once the sockets are shut and the channel is closed; if one hung, `server.stop` would
-    never be called. None was produced (the review: 0.00 s after 240 abrupt disconnects).
+    never be called. None was produced (measured: 0.00 s after 240 abrupt disconnects).
   A failure of `close()` (an interrupt included) does not skip `server.stop`
   (`websocket-bridge.md`, "Order in `serve()`"). Do not move `server.stop` ahead of the
   bridge's `close()`. Not built: a way to tell the servicer that shutdown has begun before

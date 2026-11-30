@@ -300,7 +300,7 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     **A delayed refusal holds back what is queued behind it.** `_frames_to_send` is one
     FIFO per connection and the sender waits for the `not_before` of the frame at its head,
     so every later frame of that connection, the answer to a stop included, waits up to
-    `REFUSAL_DELAY_SECONDS` (0.05) behind a delayed refusal (measured by the review, macOS,
+    `REFUSAL_DELAY_SECONDS` (0.05) behind a delayed refusal (measured on macOS against a
     stand-in backend: a stop's answer after 1.6 ms alone and 53.9 ms right behind one). Only
     the answer: the stop itself was handed to gRPC when its frame was read. A connection
     that never gets one of the three delayed refusals is not affected. Not changed (by
