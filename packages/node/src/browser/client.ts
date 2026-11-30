@@ -10,7 +10,7 @@
  * ```typescript
  * import { LinuxCNCWebSocketClient } from 'linuxcnc-grpc/browser';
  *
- * const client = new LinuxCNCWebSocketClient('ws://localhost:50052');
+ * const client = new LinuxCNCWebSocketClient('ws://localhost:8080');
  * const status = await client.linuxcnc.getStatus({}, { timeoutMs: 5000 });
  * for await (const update of client.linuxcnc.streamStatus({ intervalMs: 200 })) {
  *   console.log(update.position?.actualPosition);
@@ -96,6 +96,29 @@ export const GrpcStatusCode = {
 
 /** Largest value of CallStart.timeout_ms, a uint32. */
 const MAX_TIMEOUT_MS = 0xffffffff;
+
+/**
+ * How long after its deadline a call that was sent is given up locally, in
+ * milliseconds, if no answer has come (as LOCAL_DEADLINE_MARGIN_SECONDS in
+ * the Python client). The server ends a call at its deadline, so its own
+ * answer normally arrives first; this is for a connection that no longer
+ * carries anything (a peer gone without closing).
+ */
+export const LOCAL_DEADLINE_MARGIN_MS = 1000;
+
+/** The longest delay setTimeout keeps; a longer one fires at once. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/**
+ * The largest ClientFrame the client sends, in bytes, unless the client
+ * option maxMessageBytes says otherwise: the bridge's default message limit
+ * (the server's 10 MiB upload cap plus 1 MiB, plus 1 KiB for the frame
+ * around the request; DEFAULT_MAX_MESSAGE_BYTES in websocket_bridge.py). The
+ * bridge closes the whole connection (code 1009) on a larger message, so a
+ * call whose frame is larger fails alone, with RESOURCE_EXHAUSTED, and
+ * nothing is sent.
+ */
+export const DEFAULT_MAX_MESSAGE_BYTES = 10 * 1024 * 1024 + 1024 * 1024 + 1024;
 
 /**
  * How many received messages a stream keeps for a reader that has not read
@@ -196,15 +219,41 @@ export interface LinuxCNCWebSocketClientOptions {
    * CallOptions.maxBufferedMessages overrides it for one call.
    */
   maxBufferedStreamMessages?: number;
+  /**
+   * The largest ClientFrame this client sends, in bytes, a whole number of
+   * at least 1. Defaults to DEFAULT_MAX_MESSAGE_BYTES, the bridge's default;
+   * set it to the bridge's limit if that was changed. A call whose start
+   * frame is larger fails with RESOURCE_EXHAUSTED and nothing is sent.
+   */
+  maxMessageBytes?: number;
 }
 
 export interface CallOptions {
   /**
-   * Deadline in milliseconds, sent as CallStart.timeout_ms; the server ends
-   * the call with DEADLINE_EXCEEDED when it passes. A whole number from 0 to
-   * 4294967295; 0 ends the call at once with DEADLINE_EXCEEDED. Unset means
-   * no deadline. Only the server enforces it; the
-   * client keeps no timer of its own.
+   * Deadline in milliseconds, counted from when the method is called. A
+   * whole number from 0 to 4294967295; unset means no deadline.
+   *
+   * The time a call's start frame waits in the client (for the connection to
+   * open, or in the outgoing queue behind a large frame) counts: the frame
+   * carries the time that is left as CallStart.timeout_ms, and the server
+   * ends the call with DEADLINE_EXCEEDED when that passes. A start still
+   * waiting when the deadline passes is never sent: the call fails with
+   * DEADLINE_EXCEEDED ("Nothing was sent"). 0 always ends there.
+   *
+   * A call that was sent and has no answer LOCAL_DEADLINE_MARGIN_MS after
+   * its deadline (a connection that no longer carries anything) is given up
+   * locally: it fails with DEADLINE_EXCEEDED and a cancel frame is sent; it
+   * may have been carried out all the same.
+   *
+   * A linuxcnc.sendCommand that only stops something (see
+   * LinuxCNCWebSocketClient) is never withdrawn or cancelled over its
+   * deadline, since sending a stop late is safe and dropping it is not. Its
+   * start always carries the whole timeoutMs. If it still waits in the client
+   * at its deadline, the call fails with DEADLINE_EXCEEDED then and the stop
+   * is still sent once the connection lets it through; if it was sent, the
+   * call is given up as above but no cancel frame is sent. A timeoutMs of 0
+   * is the exception: the bridge refuses such a start unsent, so it is not
+   * sent at all.
    */
   timeoutMs?: number;
   /**
@@ -288,6 +337,24 @@ interface OutgoingFrame {
    * that goes ahead of it takes it out of the queue (see startCall).
    */
   isCommandAStopWouldOvertake: boolean;
+  /**
+   * A start whose call has a deadline and is not a stop: when the deadline
+   * passes (on the client's clock, see now()) and what the frame is made of,
+   * so that it can be sent with the time that is left (see sendQueuedFrames).
+   */
+  timedStart?: { deadline: number; method: string; request: Uint8Array; timeoutMs: number };
+}
+
+/** A monotonic clock in milliseconds. */
+function now(): number {
+  return globalThis.performance?.now?.() ?? Date.now();
+}
+
+function deadlinePassedBeforeSendingError(timeoutMs: number): WebSocketRpcError {
+  return new WebSocketRpcError(
+    GrpcStatusCode.DEADLINE_EXCEEDED,
+    `The timeout (${timeoutMs} ms) passed while the request waited in the client to be sent. Nothing was sent`
+  );
 }
 
 /** Returns an error for a timeoutMs that CallStart.timeout_ms cannot carry, or undefined. */
@@ -742,6 +809,12 @@ export class LinuxCNCWebSocketClient {
   /** Set while frames wait for the socket's buffer to drain. */
   private outgoingQueuePollTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly defaultMaxBufferedStreamMessages: number;
+  private readonly maxMessageBytes: number;
+  /**
+   * The deadline timer of each call that has one, by call id, from the
+   * call's start until its end, its withdrawal or the local give-up.
+   */
+  private readonly callDeadlineTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private nextCallId = 1;
   private connectionError: WebSocketRpcError | undefined;
   private readonly openedPromise: Promise<void>;
@@ -749,7 +822,7 @@ export class LinuxCNCWebSocketClient {
   private rejectOpened: (error: Error) => void = () => {};
 
   /**
-   * @param url The bridge's address, for example `ws://localhost:50052`.
+   * @param url The bridge's address, for example `ws://localhost:8080`.
    */
   constructor(url: string, options: LinuxCNCWebSocketClientOptions = {}) {
     const WebSocketConstructor =
@@ -768,6 +841,11 @@ export class LinuxCNCWebSocketClient {
     }
     this.defaultMaxBufferedStreamMessages =
       options.maxBufferedStreamMessages ?? DEFAULT_MAX_BUFFERED_STREAM_MESSAGES;
+    const messageLimitError = invalidBufferBoundError('maxMessageBytes', options.maxMessageBytes);
+    if (messageLimitError !== undefined) {
+      throw messageLimitError;
+    }
+    this.maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
 
     this.openedPromise = new Promise<void>((resolve, reject) => {
       this.resolveOpened = resolve;
@@ -998,11 +1076,19 @@ export class LinuxCNCWebSocketClient {
    * caller has given up on the call, so a late frame can never be taken for
    * another call's.
    *
+   * A start frame larger than maxMessageBytes is not queued: the call fails
+   * with RESOURCE_EXHAUSTED and nothing is sent (the bridge would close the
+   * whole connection). A timeoutMs of 0 likewise fails at once with
+   * DEADLINE_EXCEEDED, unsent (the bridge refuses it unsent anyway).
+   *
    * The start of a stop goes in the priority lane, and takes every waiting
    * SendCommand start that is not a stop out of the queue: those calls fail
    * with ABORTED and their ids are free again. Otherwise the stop would
    * reach the server before a command made ahead of it, and the server,
    * seeing that command arrive after the stop, would carry it out.
+   *
+   * With a timeoutMs the call's deadline counts from here (see
+   * watchCallDeadline and sendQueuedFrames).
    *
    * The handle's cancel queues a cancel frame (in the priority lane) for a
    * call whose start was handed to the socket. For a call whose start still
@@ -1016,19 +1102,36 @@ export class LinuxCNCWebSocketClient {
     timeoutMs: number | undefined,
     listener: CallListener
   ): CallHandle {
+    const calledAt = now();
     const existingConnectionError = this.connectionError;
     if (existingConnectionError !== undefined) {
       // Asynchronously, as for every other outcome of a call.
       queueMicrotask(() => listener.onEnd(existingConnectionError));
       return { cancel: () => {} };
     }
+    if (timeoutMs === 0) {
+      queueMicrotask(() => listener.onEnd(deadlinePassedBeforeSendingError(0)));
+      return { cancel: () => {} };
+    }
 
     const callId = this.allocateCallId();
-    this.activeCalls.set(callId, listener);
+    // The frame as it would be sent first; a later one carries a smaller
+    // timeout_ms, so it is never larger.
     const startFrameBytes = ClientFrame.encode({
       callId,
       start: { method, request: requestBytes, timeoutMs },
     }).finish();
+    if (startFrameBytes.length > this.maxMessageBytes) {
+      const tooLargeError = new WebSocketRpcError(
+        GrpcStatusCode.RESOURCE_EXHAUSTED,
+        `The request makes a WebSocket message of ${startFrameBytes.length} bytes; ` +
+          `the limit is ${this.maxMessageBytes}. Nothing was sent`
+      );
+      queueMicrotask(() => listener.onEnd(tooLargeError));
+      return { cancel: () => {} };
+    }
+
+    this.activeCalls.set(callId, listener);
     const isStop = callOnlyStopsThings(method, requestBytes);
     if (isStop) {
       this.withdrawCommandsOvertakenByAStop();
@@ -1038,8 +1141,22 @@ export class LinuxCNCWebSocketClient {
       frameBytes: startFrameBytes,
       isStart: true,
       isCommandAStopWouldOvertake: method === SEND_COMMAND_METHOD && !isStop,
+      // A stop is sent with the whole timeoutMs, never with what is left of
+      // it, and never withdrawn at its deadline: sending a stop late is safe,
+      // dropping it is not. The bridge refuses unsent a call whose deadline
+      // has passed before it hands it on, so a stop sent with the few
+      // milliseconds left could be dropped there by a moment's stall; and the
+      // server writes a stop it has received whatever its deadline, so the
+      // whole value costs nothing.
+      timedStart:
+        timeoutMs === undefined || isStop
+          ? undefined
+          : { deadline: calledAt + timeoutMs, method, request: requestBytes, timeoutMs },
     };
     (isStop ? this.priorityOutgoingFrames : this.otherOutgoingFrames).push(startFrame);
+    if (timeoutMs !== undefined) {
+      this.watchCallDeadline(callId, listener, calledAt + timeoutMs, timeoutMs, isStop);
+    }
     this.sendQueuedFrames();
     if (this.connectionError !== undefined) {
       // A send() threw, for this start or one queued before it. This call
@@ -1056,6 +1173,7 @@ export class LinuxCNCWebSocketClient {
           return;
         }
         cancelHandled = true;
+        this.stopWatchingCallDeadline(callId);
         if (this.withdrawQueuedStart(callId)) {
           // Never sent: nothing for the server to cancel, and no frame for this id can come.
           this.activeCalls.delete(callId);
@@ -1065,27 +1183,134 @@ export class LinuxCNCWebSocketClient {
         // cancellation itself, so nothing that follows (the end, or a send()
         // that throws and ends the connection) may reach its listener.
         this.activeCalls.set(callId, IGNORING_LISTENER);
-        this.priorityOutgoingFrames.push({
-          callId,
-          frameBytes: ClientFrame.encode({ callId, cancel: {} }).finish(),
-          isStart: false,
-          isCommandAStopWouldOvertake: false,
-        });
-        this.sendQueuedFrames();
+        this.queueCancelFrame(callId);
       },
     };
   }
 
-  /** Takes a call's start frame out of the outgoing queue; false if it is not there (it was sent). */
-  private withdrawQueuedStart(callId: number): boolean {
+  private queueCancelFrame(callId: number): void {
+    this.priorityOutgoingFrames.push({
+      callId,
+      frameBytes: ClientFrame.encode({ callId, cancel: {} }).finish(),
+      isStart: false,
+      isCommandAStopWouldOvertake: false,
+    });
+    this.sendQueuedFrames();
+  }
+
+  /**
+   * Starts the deadline timer of a call (deadline on the now() clock). At the
+   * deadline, a start that still waits in the queue is taken out and the
+   * call fails with DEADLINE_EXCEEDED, nothing sent; a stop's start stays
+   * queued and is still sent, but the call fails all the same. A call that
+   * was sent gets LOCAL_DEADLINE_MARGIN_MS more for the server's answer;
+   * then it fails with DEADLINE_EXCEEDED, keeps its id until its end, and is
+   * cancelled (a stop is not: nothing withdraws a stop).
+   *
+   * The timer is only a backstop for a start that waits: sendQueuedFrames
+   * checks the deadline itself before it sends one, since a page in the
+   * background may run its timers late.
+   */
+  private watchCallDeadline(
+    callId: number,
+    listener: CallListener,
+    deadline: number,
+    timeoutMs: number,
+    isStop: boolean
+  ): void {
+    const callIsStillThis = () => this.activeCalls.get(callId) === listener;
+    const giveUpAt = deadline + LOCAL_DEADLINE_MARGIN_MS;
+
+    const atTheDeadline = () => {
+      if (!callIsStillThis()) {
+        return;
+      }
+      const startStillWaits = this.queuedStartIndex(callId) !== undefined;
+      if (startStillWaits && !isStop) {
+        this.withdrawQueuedStart(callId);
+        this.failStartAtItsDeadline(callId, timeoutMs);
+        return;
+      }
+      if (startStillWaits) {
+        // A stop: sent once the connection lets it through, its end ignored.
+        this.activeCalls.set(callId, IGNORING_LISTENER);
+        listener.onEnd(
+          new WebSocketRpcError(
+            GrpcStatusCode.DEADLINE_EXCEEDED,
+            `The timeout (${timeoutMs} ms) passed while the stop waited in the client to be sent; ` +
+              'it is still sent, but its answer will not be reported'
+          )
+        );
+        return;
+      }
+      this.armCallDeadlineTimer(callId, giveUpAt, atTheLocalGiveUp);
+    };
+
+    const atTheLocalGiveUp = () => {
+      if (!callIsStillThis()) {
+        return;
+      }
+      this.activeCalls.set(callId, IGNORING_LISTENER);
+      if (!isStop) {
+        this.queueCancelFrame(callId);
+      }
+      listener.onEnd(
+        new WebSocketRpcError(
+          GrpcStatusCode.DEADLINE_EXCEEDED,
+          `No answer from the server within the timeout (${timeoutMs} ms) and ` +
+            `${LOCAL_DEADLINE_MARGIN_MS} ms more; the call was given up` +
+            (isStop ? '' : ' and cancelled') +
+            ', and may have been carried out'
+        )
+      );
+    };
+
+    this.armCallDeadlineTimer(callId, deadline, atTheDeadline);
+  }
+
+  /** Runs onDue at `dueAt` (now() clock), in steps if that is beyond what setTimeout can wait. */
+  private armCallDeadlineTimer(callId: number, dueAt: number, onDue: () => void): void {
+    const delay = Math.max(0, dueAt - now());
+    this.callDeadlineTimers.set(
+      callId,
+      setTimeout(() => {
+        this.callDeadlineTimers.delete(callId);
+        if (now() < dueAt) {
+          this.armCallDeadlineTimer(callId, dueAt, onDue);
+        } else {
+          onDue();
+        }
+      }, Math.min(delay, MAX_TIMER_DELAY_MS))
+    );
+  }
+
+  private stopWatchingCallDeadline(callId: number): void {
+    const timer = this.callDeadlineTimers.get(callId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.callDeadlineTimers.delete(callId);
+    }
+  }
+
+  /** Where a call's start frame waits in the outgoing queue, or undefined if it is not there (it was sent). */
+  private queuedStartIndex(callId: number): { lane: OutgoingFrame[]; frameIndex: number } | undefined {
     for (const lane of [this.priorityOutgoingFrames, this.otherOutgoingFrames]) {
       const frameIndex = lane.findIndex((queuedFrame) => queuedFrame.isStart && queuedFrame.callId === callId);
       if (frameIndex >= 0) {
-        lane.splice(frameIndex, 1);
-        return true;
+        return { lane, frameIndex };
       }
     }
-    return false;
+    return undefined;
+  }
+
+  /** Takes a call's start frame out of the outgoing queue; false if it is not there (it was sent). */
+  private withdrawQueuedStart(callId: number): boolean {
+    const queuedStart = this.queuedStartIndex(callId);
+    if (queuedStart === undefined) {
+      return false;
+    }
+    queuedStart.lane.splice(queuedStart.frameIndex, 1);
+    return true;
   }
 
   /**
@@ -1105,6 +1330,7 @@ export class LinuxCNCWebSocketClient {
     for (const overtakenCallId of overtakenCallIds) {
       const listener = this.activeCalls.get(overtakenCallId);
       this.activeCalls.delete(overtakenCallId);
+      this.stopWatchingCallDeadline(overtakenCallId);
       listener?.onEnd(overtakenByAStopError());
     }
   }
@@ -1117,6 +1343,13 @@ export class LinuxCNCWebSocketClient {
    * before its send(), so a send() that calls back into the client (a
    * cancel, a new call) finds the queue as it is; a call back in while this
    * runs only queues, and this loop sends in turn.
+   *
+   * A start whose deadline has passed is not sent: its call fails with
+   * DEADLINE_EXCEEDED and its id is free again. Any other start with a
+   * deadline is sent with the time that is left, rounded up to whole
+   * milliseconds (so at least 1), since the server counts timeout_ms from
+   * the frame's arrival. A stop's start carries its whole timeoutMs (see
+   * startCall).
    *
    * Before the open nothing is sent (handleOpen calls this). On a closing
    * socket nothing is sent either; the close event fails the calls and
@@ -1142,7 +1375,23 @@ export class LinuxCNCWebSocketClient {
           return;
         }
         const nextFrame = lane.shift() as OutgoingFrame;
-        const sendFailure = this.sendFrame(nextFrame.frameBytes);
+        let frameBytes = nextFrame.frameBytes;
+        const timedStart = nextFrame.timedStart;
+        if (timedStart !== undefined) {
+          const timeLeftMs = timedStart.deadline - now();
+          if (timeLeftMs <= 0) {
+            this.failStartAtItsDeadline(nextFrame.callId, timedStart.timeoutMs);
+            continue;
+          }
+          const timeoutToSendMs = Math.min(Math.ceil(timeLeftMs), timedStart.timeoutMs);
+          if (timeoutToSendMs !== timedStart.timeoutMs) {
+            frameBytes = ClientFrame.encode({
+              callId: nextFrame.callId,
+              start: { method: timedStart.method, request: timedStart.request, timeoutMs: timeoutToSendMs },
+            }).finish();
+          }
+        }
+        const sendFailure = this.sendFrame(frameBytes);
         if (sendFailure !== undefined) {
           // Nothing after it is sent; opened() and every call fail with it.
           this.failSend(sendFailure);
@@ -1152,6 +1401,14 @@ export class LinuxCNCWebSocketClient {
     } finally {
       this.sendingQueuedFrames = false;
     }
+  }
+
+  /** A start taken from the queue after its deadline: the call fails, unsent, and its id is free. */
+  private failStartAtItsDeadline(callId: number, timeoutMs: number): void {
+    const listener = this.activeCalls.get(callId);
+    this.activeCalls.delete(callId);
+    this.stopWatchingCallDeadline(callId);
+    listener?.onEnd(deadlinePassedBeforeSendingError(timeoutMs));
   }
 
   /** Whether the socket's own buffer is below the threshold; always, for a socket without bufferedAmount. */
@@ -1247,6 +1504,7 @@ export class LinuxCNCWebSocketClient {
     }
     if (serverFrame.kind === 'end') {
       this.activeCalls.delete(serverFrame.callId);
+      this.stopWatchingCallDeadline(serverFrame.callId);
       const statusCode = serverFrame.end.statusCode;
       listener.onEnd(
         statusCode === GrpcStatusCode.OK
@@ -1286,6 +1544,10 @@ export class LinuxCNCWebSocketClient {
     this.priorityOutgoingFrames.length = 0;
     this.otherOutgoingFrames.length = 0;
     this.stopOutgoingQueuePoll();
+    for (const timer of this.callDeadlineTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.callDeadlineTimers.clear();
     if (closeCode !== undefined) {
       try {
         this.socket.close(closeCode, closeReason);

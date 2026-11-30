@@ -17,7 +17,9 @@ import {
 } from '../browser';
 import {
   DEFAULT_MAX_BUFFERED_STREAM_MESSAGES,
+  DEFAULT_MAX_MESSAGE_BYTES,
   GrpcStatusCode,
+  LOCAL_DEADLINE_MARGIN_MS,
   LinuxCNCWebSocketClient,
   OUTGOING_BUFFER_THRESHOLD_BYTES,
   OUTGOING_QUEUE_POLL_INTERVAL_MS,
@@ -190,16 +192,15 @@ describe('connecting', () => {
 describe('unary calls', () => {
   it('send the method, the encoded request and no timeout unless one is given', () => {
     const { client, socket } = connectedClient();
-    void client.linuxcnc.getStatus();
-    void client.linuxcnc.getStatus({}, { timeoutMs: 2500 });
-    void client.linuxcnc.getStatus({}, { timeoutMs: 0 });
+    void client.linuxcnc.getStatus().catch(() => {});
+    void client.linuxcnc.getStatus({}, { timeoutMs: 2500 }).catch(() => {});
 
-    const [withoutTimeout, withTimeout, withZeroTimeout] = socket.sentFrames;
+    const [withoutTimeout, withTimeout] = socket.sentFrames;
     expect(withoutTimeout.start?.method).toBe('/linuxcnc.LinuxCNCService/GetStatus');
     expect(GetStatusRequest.decode(withoutTimeout.start!.request)).toEqual(GetStatusRequest.create());
     expect(withoutTimeout.start?.timeoutMs).toBeUndefined();
     expect(withTimeout.start?.timeoutMs).toBe(2500);
-    expect(withZeroTimeout.start?.timeoutMs).toBe(0);
+    client.close();
   });
 
   it('encode the request fields given as an object literal', () => {
@@ -249,8 +250,9 @@ describe('unary calls', () => {
     for (const badTimeout of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 32]) {
       await expect(client.linuxcnc.getStatus({}, { timeoutMs: badTimeout })).rejects.toBeInstanceOf(RangeError);
     }
-    void client.linuxcnc.getStatus({}, { timeoutMs: 2 ** 32 - 1 });
+    void client.linuxcnc.getStatus({}, { timeoutMs: 2 ** 32 - 1 }).catch(() => {});
     expect(socket.sentFrames.map((frame) => frame.start?.timeoutMs)).toEqual([2 ** 32 - 1]);
+    client.close();
   });
 
   it('are cancelled by an AbortSignal: CANCELLED at once, one cancel frame, listener removed', async () => {
@@ -1096,5 +1098,297 @@ describe('the outgoing queue', () => {
     await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
     await expectRpcError(listCall, GrpcStatusCode.CANCELLED);
     expect(describeSent(socket)).toEqual(['UploadFile', 'GetStatus']);
+  });
+});
+
+/** The ids of the calls the client still holds. */
+function activeCallIdsOf(client: LinuxCNCWebSocketClient): number[] {
+  return [...(client as unknown as { activeCalls: Map<number, unknown> }).activeCalls.keys()].sort();
+}
+
+describe('deadlines', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** An open client with fake timers; its socket has a bufferedAmount if `buffering`. */
+  async function clientWithFakeTimers(buffering = true): Promise<{ client: LinuxCNCWebSocketClient; socket: BufferingFakeWebSocket }> {
+    vi.useFakeTimers();
+    const client = new LinuxCNCWebSocketClient('ws://bridge.test', {
+      WebSocket: buffering ? BufferingFakeWebSocket : FakeWebSocket,
+    });
+    const socket = FakeWebSocket.createdSockets[FakeWebSocket.createdSockets.length - 1] as BufferingFakeWebSocket;
+    socket.acceptConnection();
+    await client.opened();
+    return { client, socket };
+  }
+
+  /** Puts the socket's buffer over the threshold, as a large upload does. */
+  function fillSocketBuffer(client: LinuxCNCWebSocketClient, socket: BufferingFakeWebSocket): void {
+    client.linuxcnc
+      .uploadFile({ filename: 'large.ngc', content: 'G0 X0\n'.repeat(Math.ceil((OUTGOING_BUFFER_THRESHOLD_BYTES + 1024) / 6)) })
+      .catch(() => {});
+    expect(socket.bufferedAmount).toBeGreaterThanOrEqual(OUTGOING_BUFFER_THRESHOLD_BYTES);
+  }
+
+  const sentMethods = (socket: FakeWebSocket) =>
+    socket.sentFrames.map((frame) => (frame.cancel !== undefined ? `cancel ${frame.callId}` : frame.start?.method));
+
+  it('the local margin is 1 s', () => {
+    expect(LOCAL_DEADLINE_MARGIN_MS).toBe(1000);
+  });
+
+  it('a timeout of 0 fails with DEADLINE_EXCEEDED and sends nothing, a stop included', async () => {
+    const { client, socket } = connectedClient();
+    const statusError = await expectRpcError(client.linuxcnc.getStatus({}, { timeoutMs: 0 }), GrpcStatusCode.DEADLINE_EXCEEDED);
+    expect(statusError.details).toMatch(/Nothing was sent/);
+    await expectRpcError(
+      client.linuxcnc.sendCommand({ state: { state: TaskState.STATE_ESTOP } }, { timeoutMs: 0 }),
+      GrpcStatusCode.DEADLINE_EXCEEDED
+    );
+    await expectRpcError(
+      client.linuxcnc.streamStatus({}, { timeoutMs: 0 })[Symbol.asyncIterator]().next(),
+      GrpcStatusCode.DEADLINE_EXCEEDED
+    );
+    expect(socket.sentFrames).toEqual([]);
+    expect(activeCallIdsOf(client)).toEqual([]);
+  });
+
+  it('a start still queued at its deadline is never sent: DEADLINE_EXCEEDED, id free, no timer left', async () => {
+    const { client, socket } = await clientWithFakeTimers();
+    fillSocketBuffer(client, socket);
+    const jogStart = client.linuxcnc.sendCommand(
+      { jog: { type: JogType.JOG_CONTINUOUS, index: 0, velocity: 1 } },
+      { timeoutMs: 100 }
+    );
+    jogStart.catch(() => {});
+    const statusStream = client.linuxcnc.streamStatus({}, { timeoutMs: 100 });
+    const streamRead = statusStream[Symbol.asyncIterator]().next();
+    streamRead.catch(() => {});
+    await vi.advanceTimersByTimeAsync(99);
+    expect(activeCallIdsOf(client)).toEqual([1, 2, 3]);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const jogError = await expectRpcError(jogStart, GrpcStatusCode.DEADLINE_EXCEEDED);
+    expect(jogError.details).toMatch(/Nothing was sent/);
+    await expectRpcError(streamRead, GrpcStatusCode.DEADLINE_EXCEEDED);
+    expect(activeCallIdsOf(client)).toEqual([1]);
+
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS * 3);
+    expect(sentMethods(socket)).toEqual(['/linuxcnc.LinuxCNCService/UploadFile']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('the deadline is checked when the start leaves the queue, also if its timer has not run', async () => {
+    const { client, socket } = await clientWithFakeTimers();
+    fillSocketBuffer(client, socket);
+    const statusCall = client.linuxcnc.getStatus({}, { timeoutMs: 100 });
+    statusCall.catch(() => {});
+    // As a page in the background whose timers run late: the call's own timer never fires.
+    const deadlineTimers = (client as unknown as { callDeadlineTimers: Map<number, ReturnType<typeof setTimeout>> })
+      .callDeadlineTimers;
+    clearTimeout(deadlineTimers.get(2));
+    deadlineTimers.delete(2);
+    vi.advanceTimersByTime(150);
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
+
+    const error = await expectRpcError(statusCall, GrpcStatusCode.DEADLINE_EXCEEDED);
+    expect(error.details).toMatch(/Nothing was sent/);
+    expect(sentMethods(socket)).toEqual(['/linuxcnc.LinuxCNCService/UploadFile']);
+    expect(activeCallIdsOf(client)).toEqual([1]);
+  });
+
+  it('a start that waited is sent with the time that is left', async () => {
+    const { client, socket } = await clientWithFakeTimers();
+    fillSocketBuffer(client, socket);
+    const statusCall = client.linuxcnc.getStatus({}, { timeoutMs: 1000 });
+    await vi.advanceTimersByTimeAsync(300);
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
+    const statusStart = socket.sentFrames[1];
+    expect(statusStart.start?.method).toBe('/linuxcnc.LinuxCNCService/GetStatus');
+    expect(statusStart.start?.timeoutMs).toBe(1000 - 300 - OUTGOING_QUEUE_POLL_INTERVAL_MS);
+    expect(GetStatusRequest.decode(statusStart.start!.request)).toEqual(GetStatusRequest.create());
+
+    socket.deliverFrame({ callId: statusStart.callId, message: encodedStatus(TaskMode.MODE_MDI) });
+    socket.deliverFrame({ callId: statusStart.callId, end: { statusCode: 0 } });
+    expect((await statusCall).task?.taskMode).toBe(TaskMode.MODE_MDI);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a stop still queued at its deadline fails, but is sent later with its whole timeout', async () => {
+    const { client, socket } = await clientWithFakeTimers();
+    fillSocketBuffer(client, socket);
+    const jogStop = client.linuxcnc.sendCommand({ jog: { type: JogType.JOG_STOP, index: 0 } }, { timeoutMs: 100 });
+    jogStop.catch(() => {});
+    await vi.advanceTimersByTimeAsync(100);
+    const error = await expectRpcError(jogStop, GrpcStatusCode.DEADLINE_EXCEEDED);
+    expect(error.details).toMatch(/still sent/);
+    expect(activeCallIdsOf(client)).toEqual([1, 2]);
+
+    await vi.advanceTimersByTimeAsync(5000);
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
+    expect(sentMethods(socket)).toEqual([
+      '/linuxcnc.LinuxCNCService/UploadFile',
+      '/linuxcnc.LinuxCNCService/SendCommand',
+    ]);
+    expect(socket.sentFrames[1].start?.timeoutMs).toBe(100);
+    // Its id stays taken until its end, which is ignored; nothing cancels it.
+    socket.deliverFrame({ callId: 2, end: { statusCode: GrpcStatusCode.DEADLINE_EXCEEDED } });
+    expect(activeCallIdsOf(client)).toEqual([1]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a stop that waited keeps its whole timeout, also with time left', async () => {
+    const { client, socket } = await clientWithFakeTimers();
+    fillSocketBuffer(client, socket);
+    client.linuxcnc.sendCommand({ state: { state: TaskState.STATE_ESTOP } }, { timeoutMs: 1000 }).catch(() => {});
+    await vi.advanceTimersByTimeAsync(400);
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(OUTGOING_QUEUE_POLL_INTERVAL_MS);
+    expect(socket.sentFrames[1].start?.timeoutMs).toBe(1000);
+  });
+
+  it('a sent call with no answer is given up LOCAL_DEADLINE_MARGIN_MS after its deadline, and cancelled', async () => {
+    const { client, socket } = await clientWithFakeTimers(false);
+    const statusCall = client.linuxcnc.getStatus({}, { timeoutMs: 100 });
+    let outcome: unknown;
+    statusCall.then(
+      () => (outcome = 'resolved'),
+      (failure) => (outcome = failure)
+    );
+    await vi.advanceTimersByTimeAsync(100 + LOCAL_DEADLINE_MARGIN_MS - 1);
+    expect(outcome).toBeUndefined();
+    expect(sentMethods(socket)).toEqual(['/linuxcnc.LinuxCNCService/GetStatus']);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const error = await expectRpcError(statusCall, GrpcStatusCode.DEADLINE_EXCEEDED);
+    expect(error.details).toMatch(/may have been carried out/);
+    expect(sentMethods(socket)).toEqual(['/linuxcnc.LinuxCNCService/GetStatus', 'cancel 1']);
+    // The id stays taken until the server's end, which no longer reaches the call.
+    expect(activeCallIdsOf(client)).toEqual([1]);
+    socket.deliverFrame({ callId: 1, message: encodedStatus(TaskMode.MODE_AUTO) });
+    socket.deliverFrame({ callId: 1, end: { statusCode: 0 } });
+    expect(activeCallIdsOf(client)).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a sent stop with no answer is given up too, but not cancelled', async () => {
+    const { client, socket } = await clientWithFakeTimers(false);
+    const estop = client.linuxcnc.sendCommand({ state: { state: TaskState.STATE_ESTOP } }, { timeoutMs: 100 });
+    estop.catch(() => {});
+    await vi.advanceTimersByTimeAsync(100 + LOCAL_DEADLINE_MARGIN_MS);
+    await expectRpcError(estop, GrpcStatusCode.DEADLINE_EXCEEDED);
+    expect(sentMethods(socket)).toEqual(['/linuxcnc.LinuxCNCService/SendCommand']);
+    expect(activeCallIdsOf(client)).toEqual([1]);
+  });
+
+  it('a stream with no end is given up the same way', async () => {
+    const { client, socket } = await clientWithFakeTimers(false);
+    const statusStream = client.linuxcnc.streamStatus({}, { timeoutMs: 200 });
+    const iterator = statusStream[Symbol.asyncIterator]();
+    socket.deliverFrame({ callId: 1, message: encodedStatus(TaskMode.MODE_AUTO) });
+    expect((await iterator.next()).done).toBe(false);
+    const waitingRead = iterator.next();
+    waitingRead.catch(() => {});
+    await vi.advanceTimersByTimeAsync(200 + LOCAL_DEADLINE_MARGIN_MS);
+    await expectRpcError(waitingRead, GrpcStatusCode.DEADLINE_EXCEEDED);
+    expect(sentMethods(socket)).toEqual(['/linuxcnc.LinuxCNCService/StreamStatus', 'cancel 1']);
+  });
+
+  it('the server answer, a cancel, a stop that overtakes and the close each stop the timer', async () => {
+    const { client, socket } = await clientWithFakeTimers();
+    const answered = client.linuxcnc.getStatus({}, { timeoutMs: 5000 });
+    socket.deliverFrame({ callId: 1, message: encodedStatus(TaskMode.MODE_AUTO) });
+    socket.deliverFrame({ callId: 1, end: { statusCode: 0 } });
+    await answered;
+    expect(vi.getTimerCount()).toBe(0);
+
+    const abortController = new AbortController();
+    const aborted = client.linuxcnc.getStatus({}, { timeoutMs: 5000, signal: abortController.signal });
+    abortController.abort();
+    await expectRpcError(aborted, GrpcStatusCode.CANCELLED);
+    expect(vi.getTimerCount()).toBe(0);
+
+    fillSocketBuffer(client, socket);
+    const overtaken = client.linuxcnc.sendCommand({ mdi: { command: 'G0 X1' } }, { timeoutMs: 5000 });
+    client.linuxcnc.sendCommand({ jog: { type: JogType.JOG_STOP, index: 0 } }).catch(() => {});
+    await expectRpcError(overtaken, GrpcStatusCode.ABORTED);
+    // Only the outgoing queue's poll is left.
+    expect(vi.getTimerCount()).toBe(1);
+
+    const closed = client.linuxcnc.getStatus({}, { timeoutMs: 5000 });
+    client.close();
+    await expectRpcError(closed, GrpcStatusCode.UNAVAILABLE);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a timeout beyond what setTimeout can wait is waited out in steps', async () => {
+    const { client, socket } = await clientWithFakeTimers(false);
+    const longCall = client.linuxcnc.getStatus({}, { timeoutMs: 2 ** 32 - 1 });
+    let outcome: unknown;
+    longCall.then(
+      () => (outcome = 'resolved'),
+      (failure) => (outcome = failure)
+    );
+    await vi.advanceTimersByTimeAsync(2 ** 31);
+    expect(outcome).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2 ** 32 - 1 - 2 ** 31 + LOCAL_DEADLINE_MARGIN_MS);
+    await expectRpcError(longCall, GrpcStatusCode.DEADLINE_EXCEEDED);
+    expect(sentMethods(socket)).toEqual(['/linuxcnc.LinuxCNCService/GetStatus', 'cancel 1']);
+  });
+});
+
+describe('the message size limit', () => {
+  it('is the bridge default, 11,535,360 bytes', () => {
+    expect(DEFAULT_MAX_MESSAGE_BYTES).toBe(11_535_360);
+  });
+
+  it('a request over the limit fails alone with RESOURCE_EXHAUSTED and nothing is sent', async () => {
+    const client = new LinuxCNCWebSocketClient('ws://bridge.test', { WebSocket: FakeWebSocket, maxMessageBytes: 200 });
+    const socket = FakeWebSocket.createdSockets[0];
+    socket.acceptConnection();
+    const statusStream = client.linuxcnc.streamStatus();
+    const upload = client.linuxcnc.uploadFile({ filename: 'big.ngc', content: 'G0 X1\n'.repeat(40) });
+    const error = await expectRpcError(upload, GrpcStatusCode.RESOURCE_EXHAUSTED);
+    expect(error.details).toMatch(/limit is 200\. Nothing was sent/);
+    const stopBehind = client.linuxcnc.sendCommand({ state: { state: TaskState.STATE_ESTOP } });
+    expect(socket.sentFrames.map((frame) => frame.start?.method)).toEqual([
+      '/linuxcnc.LinuxCNCService/StreamStatus',
+      '/linuxcnc.LinuxCNCService/SendCommand',
+    ]);
+    expect(client.isClosed).toBe(false);
+    expect(activeCallIdsOf(client)).toEqual([1, 3]);
+    statusStream.cancel();
+    stopBehind.catch(() => {});
+    client.close();
+  });
+
+  it('a frame of exactly the limit is sent', () => {
+    const probeFrame = ClientFrame.encode({
+      callId: 1,
+      start: { method: '/linuxcnc.LinuxCNCService/GetStatus', request: new Uint8Array(), timeoutMs: undefined },
+    }).finish();
+    const client = new LinuxCNCWebSocketClient('ws://bridge.test', {
+      WebSocket: FakeWebSocket,
+      maxMessageBytes: probeFrame.length,
+    });
+    const socket = FakeWebSocket.createdSockets[0];
+    socket.acceptConnection();
+    client.linuxcnc.getStatus().catch(() => {});
+    expect(socket.sentFrames).toHaveLength(1);
+    client.close();
+  });
+
+  it('refuses a limit that is not a whole number of at least 1', () => {
+    for (const badLimit of [0, -1, 1.5, Number.NaN]) {
+      expect(() => new LinuxCNCWebSocketClient('ws://bridge.test', { WebSocket: FakeWebSocket, maxMessageBytes: badLimit })).toThrow(
+        RangeError
+      );
+    }
   });
 });

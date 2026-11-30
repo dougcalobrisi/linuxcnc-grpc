@@ -226,6 +226,21 @@ describe('LinuxCNCWebSocketClient against the mock server', () => {
     );
     await expectRpcError(watchStream[Symbol.asyncIterator]().next(), GrpcStatusCode.DEADLINE_EXCEEDED);
   });
+
+  it('a request larger than the bridge takes fails alone, and the connection stays open', async () => {
+    const statusStream = client.linuxcnc.streamStatus({ intervalMs: 50 });
+    const iterator = statusStream[Symbol.asyncIterator]();
+    expect((await iterator.next()).done).toBe(false);
+    // 4 Mi characters, under the server's upload cap in characters, but 12 MiB of UTF-8.
+    const upload = client.linuxcnc.uploadFile({ filename: 'too-large.ngc', content: '\u20ac'.repeat(4 * 1024 * 1024) });
+    const error = await expectRpcError(upload, GrpcStatusCode.RESOURCE_EXHAUSTED);
+    expect(error.details).toMatch(/Nothing was sent/);
+    expect((await iterator.next()).done).toBe(false);
+    const serverInfo = await client.linuxcnc.getServerInfo({}, { timeoutMs: 5000 });
+    expect(serverInfo.serverVersion).not.toBe('');
+    expect(client.isClosed).toBe(false);
+    await iterator.return?.();
+  });
 });
 
 describe('LinuxCNCWebSocketClient when the server goes away', () => {
