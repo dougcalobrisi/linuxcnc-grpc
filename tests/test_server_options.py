@@ -255,9 +255,7 @@ def test_bridge_gets_the_servers_own_address_when_it_is_specific(server_module):
     "host, expected_target",
     [
         ("0.0.0.0", "127.0.0.1:50051"),
-        ("::", "127.0.0.1:50051"),
         ("[::]", "127.0.0.1:50051"),
-        ("", "127.0.0.1:50051"),
         ("127.0.0.1", "127.0.0.1:50051"),
         ("192.168.1.50", "192.168.1.50:50051"),
         ("localhost", "localhost:50051"),
@@ -269,6 +267,56 @@ def test_websocket_grpc_target(host, expected_target):
     from linuxcnc_grpc import websocket_bridge
 
     assert websocket_bridge.websocket_grpc_target(host, 50051) == expected_target
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "[::]"])
+def test_every_interface_host_is_one_a_grpc_server_can_bind(host):
+    """The hosts the bridge reaches through 127.0.0.1 are ones a server can listen on."""
+    from concurrent import futures
+
+    import grpc
+
+    from linuxcnc_grpc import websocket_bridge
+
+    assert host in websocket_bridge.ALL_INTERFACES_HOSTS
+    assert websocket_bridge.ALL_INTERFACES_HOSTS == ("0.0.0.0", "[::]")
+    worker_threads = futures.ThreadPoolExecutor(max_workers=1)
+    grpc_server = grpc.server(worker_threads)
+    try:
+        try:
+            bound_port = grpc_server.add_insecure_port(f"{host}:0")
+        except RuntimeError:
+            if host == "[::]":
+                pytest.skip("this machine has no IPv6")
+            raise
+        assert bound_port > 0
+    finally:
+        worker_threads.shutdown(wait=False)
+
+
+def test_hosts_grpc_cannot_bind_are_not_treated_as_every_interface():
+    """
+    create_server binds "<host>:<port>", and gRPC refuses ":<port>" and
+    ":::<port>", so no server listens under the names "" and "::" and the
+    bridge has no target to work out for them. Only "" is tried here: gRPC
+    takes ":::<port>" for a host name and looks it up, which took 10 s
+    before it failed where this was measured.
+    """
+    from concurrent import futures
+
+    import grpc
+
+    from linuxcnc_grpc import websocket_bridge
+
+    assert "" not in websocket_bridge.ALL_INTERFACES_HOSTS
+    assert "::" not in websocket_bridge.ALL_INTERFACES_HOSTS
+    worker_threads = futures.ThreadPoolExecutor(max_workers=1)
+    grpc_server = grpc.server(worker_threads)
+    try:
+        with pytest.raises(RuntimeError):
+            grpc_server.add_insecure_port(":0")
+    finally:
+        worker_threads.shutdown(wait=False)
 
 
 def test_bridge_sizes_agree_with_the_server(server_module):

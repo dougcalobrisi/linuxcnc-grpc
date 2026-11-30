@@ -224,8 +224,15 @@ ACCEPT_FAILURE_LOG_INTERVAL_SECONDS = 30.0
 # and the time for their unary calls has passed.
 HANDLER_JOIN_TIMEOUT_SECONDS = 5.0
 
-# Host values that mean "every interface", as given to the gRPC server.
-ALL_INTERFACES_HOSTS = ("", "0.0.0.0", "::", "[::]")
+# Host values that mean "every interface" among those a gRPC server can be
+# given. Not "" and not an unbracketed "::": the server binds "<host>:<port>",
+# and gRPC refuses ":<port>" ("unparsable host:port") and ":::<port>"
+# (measured with grpcio 1.76, port 0 and a real port alike), so no server
+# this bridge forwards to listens under either name.
+ALL_INTERFACES_HOSTS = ("0.0.0.0", "[::]")
+# For the bridge's own listening address (`--websocket-host`), which goes to
+# `socket.create_server` and not to gRPC: there an unbracketed "::" is the
+# usual spelling.
 _ALL_INTERFACES_IPV6_HOSTS = ("::", "[::]")
 
 # Largest piece handed to the socket in one send: one TLS record, so that on
@@ -261,9 +268,9 @@ def websocket_grpc_target(host: str, port: int) -> str:
     The address at which a bridge reaches the gRPC server listening on
     `host`:`port`.
 
-    A server listening on every interface is reached through 127.0.0.1; one
-    bound to a specific address only answers there. An IPv6 address is put in
-    brackets, as a gRPC target needs.
+    A server listening on every interface (`ALL_INTERFACES_HOSTS`) is reached
+    through 127.0.0.1; one bound to a specific address only answers there.
+    An IPv6 address is put in brackets, as a gRPC target needs.
     """
     if host in ALL_INTERFACES_HOSTS:
         return f"127.0.0.1:{port}"
