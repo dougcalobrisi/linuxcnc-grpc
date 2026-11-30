@@ -3617,6 +3617,35 @@ class TestAnswerOfAStopWhoseCallerLeft:
                     "was answered RCS_ERROR" in record.getMessage() for record in caplog.records
                 ))
 
+    def test_an_answer_that_arrived_before_the_caller_left_is_not_reported_missing(
+        self, scripted_server, caplog
+    ):
+        """The `message` comes, the caller cancels, then the `end`: RCS_DONE, no warning."""
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stop_stream = start_stop_stream(websocket_client_under_test)
+            stop_call = stop_stream._pending_call
+            assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+            send_server_frame(
+                server.connection,
+                call_id=stop_call.call_id,
+                message=linuxcnc_pb2.CommandResponse(
+                    serial=STOP_SERIAL, status=linuxcnc_pb2.RCS_DONE
+                ).SerializeToString(),
+            )
+            assert wait_until(lambda: buffered_message_count(stop_call) == 1)
+            stop_stream.cancel()
+            with caplog.at_level("DEBUG", logger=websocket_client.__name__):
+                send_server_frame(server.connection, call_id=stop_call.call_id, end=end_of_call())
+                assert wait_until(lambda: any(
+                    f"A stop (call {stop_call.call_id})" in record.getMessage()
+                    for record in caplog.records
+                ))
+            assert [record for record in caplog.records if record.levelname == "WARNING"] == []
+            assert any("was answered with status 1" in record.getMessage()
+                       for record in caplog.records)
+            del stop_stream
+
     def test_a_call_that_is_not_a_stop_left_the_same_way_logs_nothing(
         self, scripted_server, monkeypatch, caplog
     ):

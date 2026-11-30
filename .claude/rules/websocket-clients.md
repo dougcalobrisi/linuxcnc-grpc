@@ -141,7 +141,8 @@ paths:
     `LOCAL_DEADLINE_MARGIN_SECONDS` (1.0) after it (`DEADLINE_EXCEEDED`, and the call is
     handed to the canceller, as `_abandon_call` does; `_give_up_locally` sends nothing in the
     caller's thread, `TestLocalDeadlineDuringAClosingHandshake`), so the server's own
-    `DEADLINE_EXCEEDED` normally arrives first. The id stays taken
+    `DEADLINE_EXCEEDED` normally arrives first (not for a stop, which the bridge forwards with
+    no deadline: the local margin is what ends a stop for its caller). The id stays taken
     until the server's `end`. `wait_for_headers` ends at the same local deadline and gives
     up the call the same way (`TestWaitForHeadersDeadline`).
   - **The timeout bounds the send** (not for a stop: see "A stop is sent whatever its caller
@@ -285,7 +286,9 @@ paths:
       timeout, an interrupt, `cancel()`) or one for a stop whose reader is gone (a dropped
       stream) goes to `_report_unheard_stop_answer`, in the reader thread. Its first
       `message`, which `deliver_message` would drop, is kept on the call
-      (`unheard_answer`, under `_state`). WARNING on the module's logger, one line: a
+      (`unheard_answer`, under `_state`; kept for every stop, also when it arrived while the
+      caller still waited, so a stream left between its `message` and its `end` is not
+      reported as unanswered: `test_an_answer_that_arrived_before_the_caller_left_is_not_reported_missing`). WARNING on the module's logger, one line: a
       status other than OK ("... ended with UNAVAILABLE: ... (reason 'not-connected'); it
       may not have been carried out"), an `RCS_ERROR` ("... was answered RCS_ERROR (not_sent
       True): <error_message>"), OK with no message or one that does not decode; `RCS_DONE`

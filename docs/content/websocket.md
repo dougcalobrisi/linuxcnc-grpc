@@ -835,7 +835,9 @@ module raises `ModuleNotFoundError` with the command to install it
 - `timeout` is in seconds. `None` or infinity means no deadline; a negative
   number or NaN raises `ValueError`, and a bool or anything else that is
   not a number raises `TypeError`. It is sent as `timeout_ms`, rounded up to whole
-  milliseconds, and the server enforces it. A timeout longer than a frame
+  milliseconds, and the server enforces it (not for a stop, which the bridge
+  forwards with no deadline: the client's own one-second margin below then
+  ends the call for its caller). A timeout longer than a frame
   can carry (2^32 - 1 ms, about 49.7 days) is sent as that. If no answer has
   arrived one second after the timeout, the client ends the call itself with
   `DEADLINE_EXCEEDED` and sends a `cancel` (not for a stop, see below). The caller gets the error at

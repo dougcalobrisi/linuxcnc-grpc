@@ -333,9 +333,9 @@ class _PendingCall:
         self.is_stop = False
         # True once `_start_call` has put the `start` in the sender's queue.
         self.start_queued = False
-        # A stop's first response message that arrived once its caller had
-        # stopped waiting, kept so that its `end` can report it (see
-        # `_report_unheard_stop_answer`). Under `_state`.
+        # A stop's first response message, kept whether or not its caller
+        # read it, so that its `end` can report it if the caller has left
+        # by then (see `_report_unheard_stop_answer`). Under `_state`.
         self.unheard_answer = None
         self._max_buffered_messages = max_buffered_messages
         # A unary call keeps its first response message and counts every
@@ -425,10 +425,11 @@ class _PendingCall:
         server still has to be told to cancel it.
         """
         with self._state:
+            if self.is_stop and self.unheard_answer is None:
+                # Also when it arrives before the caller leaves (a stream
+                # left between its `message` and its `end`).
+                self.unheard_answer = payload
             if self.abandoned or self._final_status is not None:
-                if self.is_stop and self.unheard_answer is None:
-                    # Nobody reads it, but the stop's `end` reports it.
-                    self.unheard_answer = payload
                 return True
             if self._is_unary:
                 self.response_message_count += 1
@@ -1216,8 +1217,9 @@ class WebSocketClient:
             request: The request message.
             response_type: The class of the response message.
             timeout: Deadline in seconds. None or infinity means no deadline.
-                It is sent to the server, which enforces it, rounded up to
-                whole milliseconds (see `timeout_to_milliseconds`). It also
+                It is sent to the server, which enforces it (not for a
+                stop, see below), rounded up to whole milliseconds (see
+                `timeout_to_milliseconds`). It also
                 bounds the wait to send the request: one that the connection
                 has not begun to write within it (the server is behind with
                 reading) fails with DEADLINE_EXCEEDED and is never sent; a
