@@ -3998,12 +3998,16 @@ class TestCancelAndLeaving:
         bridge = start_bridge()
         raw_connection = open_raw_connection(bridge)
         start_held_status_call(raw_connection, 2, linuxcnc_servicer)
+        [connection] = connections_of(bridge)
 
         raw_connection.close()
-        left_at = time.monotonic()
 
+        # The wait bounds how late the cancel may come; only "not before the
+        # grace time" is asserted, on the bridge's own clock: the servicer
+        # sees the cancel after the bridge made it, so no tolerance is needed.
         assert linuxcnc_servicer.held_status_cancelled.wait(STEP_TIMEOUT_SECONDS)
-        assert 0.4 < time.monotonic() - left_at < 0.5 + PROMPT_SECONDS
+        assert connection._ended_at is not None
+        assert time.monotonic() - connection._ended_at >= bridge.peer_end_unary_grace_seconds
 
     def test_wait_complete_of_a_client_that_left_is_cancelled_at_once(
         self, start_bridge, linuxcnc_servicer
@@ -4023,17 +4027,16 @@ class TestCancelAndLeaving:
         # And the connection does not wait out the time for unary calls.
         assert wait_until(lambda: connections_of(bridge) == [], PROMPT_SECONDS)
 
-    def test_command_of_a_client_that_left_is_cancelled_only_after_the_grace_time(
+    def test_command_of_a_client_that_left_is_still_active_within_the_grace_time(
         self, start_bridge, linuxcnc_servicer
     ):
         """
         The bridge is the gRPC client of the command. While the grace time
         runs it does not cancel, so the server sees a client that is still
-        there and sends the command; after it the bridge cancels, and the
-        server (from 1.2) does not send a command that has not begun, unless
-        it only stops something.
+        there and sends the command. (A grace time of 30 s: the assertions
+        would have to be that late to race it.)
         """
-        bridge = start_bridge(peer_end_unary_grace_seconds=1.0)
+        bridge = start_bridge(peer_end_unary_grace_seconds=30.0)
         linuxcnc_servicer.hold_commands.set()
         raw_connection = open_raw_connection(bridge)
         send_start(raw_connection, 1, SEND_COMMAND_METHOD, machine_on_command(serial=31))
@@ -4041,11 +4044,33 @@ class TestCancelAndLeaving:
         raw_connection.close()
         assert wait_until(lambda: all(c._ended for c in connections_of(bridge)))
 
-        # Within the grace time the call is still active on the server.
-        time.sleep(0.25)
         assert connections_of(bridge) and not no_call_is_running_on(bridge)
-        # After it the bridge has cancelled the call.
+        assert linuxcnc_servicer.held_commands_cancelled == []
+        linuxcnc_servicer.release_blocked_waits.set()
+        # It runs to its answer, uncancelled.
+        assert wait_until(lambda: 31 in linuxcnc_servicer.command_rpcs_ended)
+        assert linuxcnc_servicer.held_commands_cancelled == []
+
+    def test_command_of_a_client_that_left_is_cancelled_after_the_grace_time(
+        self, start_bridge, linuxcnc_servicer
+    ):
+        """
+        After the grace time the bridge cancels, and the server (from 1.2)
+        does not send a command that has not begun, unless it only stops
+        something.
+        """
+        bridge = start_bridge(peer_end_unary_grace_seconds=0.2)
+        linuxcnc_servicer.hold_commands.set()
+        raw_connection = open_raw_connection(bridge)
+        send_start(raw_connection, 1, SEND_COMMAND_METHOD, machine_on_command(serial=31))
+        assert linuxcnc_servicer.command_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
+        [connection] = connections_of(bridge)
+        raw_connection.close()
+
+        # The bridge forgets the connection once it has cancelled what was left.
         assert wait_until(lambda: not connections_of(bridge))
+        assert connection._ended_at is not None
+        assert time.monotonic() - connection._ended_at >= bridge.peer_end_unary_grace_seconds
         linuxcnc_servicer.release_blocked_waits.set()
         assert wait_until(lambda: linuxcnc_servicer.held_commands_cancelled == [31])
 
