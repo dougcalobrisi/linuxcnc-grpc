@@ -1513,9 +1513,28 @@ describe('a stop is sent whatever its caller does', () => {
     await expectStopCancelled(estop);
     expect(sentMethods(socket)).toEqual([SEND_COMMAND]);
     expect(activeCallIdsOf(client)).toEqual([1]);
+    // The next call gets another id, and the id is not handed out again
+    // while the stop holds it, even once the counter comes round.
+    client.linuxcnc.getStatus().catch(() => {});
+    expect(socket.sentFrames[1].callId).toBe(2);
+    (client as unknown as { nextCallId: number }).nextCallId = 1;
+    client.linuxcnc.getStatus().catch(() => {});
+    expect(socket.sentFrames[2].callId).toBe(3);
 
     socket.deliverFrame({ callId: 1, end: { statusCode: GrpcStatusCode.OK } });
-    expect(activeCallIdsOf(client)).toEqual([]);
+    expect(activeCallIdsOf(client)).toEqual([2, 3]);
+    expect(sentMethods(socket).filter((method) => method?.startsWith('cancel'))).toEqual([]);
+  });
+
+  it("a stop's start is never withdrawn from the queue, by any caller", async () => {
+    const { client, socket } = connectingClient();
+    client.linuxcnc.sendCommand({ state: { state: TaskState.STATE_ESTOP } }).catch(() => {});
+    client.linuxcnc.getStatus().catch(() => {});
+    const internals = client as unknown as { withdrawQueuedStart(callId: number): boolean };
+    expect(internals.withdrawQueuedStart(1)).toBe(false);
+    expect(internals.withdrawQueuedStart(2)).toBe(true);
+    socket.acceptConnection();
+    await client.opened();
     expect(sentMethods(socket)).toEqual([SEND_COMMAND]);
   });
 
@@ -1620,7 +1639,8 @@ describe('a stop is sent whatever its caller does', () => {
     socket.deliverFrame({ callId: 1, message: new Uint8Array([8, 2]) });
     const iterator = estopStream[Symbol.asyncIterator]();
     expect((await iterator.next()).done).toBe(false);
-    await expectRpcError(iterator.next(), GrpcStatusCode.RESOURCE_EXHAUSTED);
+    const overflow = await expectRpcError(iterator.next(), GrpcStatusCode.RESOURCE_EXHAUSTED);
+    expect(overflow.details).toMatch(/a stop is still sent/);
     expect(sentMethods(socket)).toEqual([SEND_COMMAND]);
     expect(activeCallIdsOf(client)).toEqual([1]);
   });

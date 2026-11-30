@@ -1017,6 +1017,11 @@ not exported.
   `timeoutMs` of 0 (above), or when the connection is over or ends before
   its `start` went out; the call then fails with `UNAVAILABLE` whose
   details end with "This stop was not sent", so a page can raise an alarm.
+  A caller that has already been answered (`CANCELLED` after an abort,
+  `DEADLINE_EXCEEDED` at its deadline) is not told again: if the connection
+  then ends before its stop went out, nothing reports it. Check
+  `client.isClosed`, or keep the call's `signal` unaborted, where that
+  matters.
 - A unary method returns a `Promise`. A call that ends with a status other
   than OK rejects with a `WebSocketRpcError`, whose `code` is a number (see
   `GrpcStatusCode`) and whose `details` is the status message. Its `reason`

@@ -308,7 +308,10 @@ paths:
     gets the same). `close()` on an open socket first hands every queued stop start to
     `send()` whatever `bufferedAmount` says (`sendQueuedStopStarts`; the WebSocket sends
     its buffer before the close frame, and the bridge does not cancel a stop because its
-    connection ended); before the open they fail as not sent. Tests:
+    connection ended); before the open they fail as not sent. A caller that already got
+    `CANCELLED` or `DEADLINE_EXCEEDED` is not told (its listener is `IGNORING_LISTENER`), and
+    `failProtocol` (an unreadable frame) and a `send()` that throws end the connection
+    without the flush, as the design allows ("the connection is over"). Tests:
     `describe('a stop is sent whatever its caller does')` in `websocket-client.test.ts`.
   - **Outgoing queue** (#41: a stop must not wait behind a large upload in the browser's
     buffer). Every frame goes through `priorityOutgoingFrames` (cancels, starts of stops) or
@@ -334,8 +337,9 @@ paths:
     parse are not a stop. Each occurrence of the judged member is read on its own before
     the occurrences are joined (two malformed halves must not join into a stop, as Python
     refuses them), and a tag written in more than five bytes is refused (upb reads a tag
-    from at most five). It parses only the top level and the member it judges, so a
-    malformed earlier member or invalid UTF-8 (a decode error, so no stop, in Python) can
+    from at most five). It parses only the top level and the member it judges, and checks
+    no UTF-8, so a malformed other member or invalid UTF-8 anywhere (also in
+    `ProgramCommand.open` before an abort) is a decode error, so no stop, in Python and can
     still read as a stop here; only hand-built `callUnary` bytes can do that. That is the
     one allowed direction of a divergence: the server says no, the browser says stop (the
     request jumps the queue and the server refuses it); the other direction would leave a

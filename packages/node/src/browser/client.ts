@@ -267,6 +267,11 @@ export interface CallOptions {
    * sent may have been carried out all the same, since the server hands a
    * LinuxCNCService.SendCommand on as soon as it arrives, and other calls
    * when it has room for them.
+   *
+   * A stop (a SendCommand that only stops something) is the exception: it
+   * is still sent, also when the signal had already fired when the call was
+   * made, and no cancel frame is sent for it; the call fails with CANCELLED
+   * all the same.
    */
   signal?: AbortSignalLike;
   /**
@@ -557,7 +562,8 @@ function describeThrownValue(thrownValue: unknown): string {
 
 /**
  * A server-streaming call. Iterate it with `for await`; leaving the loop
- * early (break, return, an exception) cancels the call. If the call fails,
+ * early (break, return, an exception) cancels the call (a stop made with
+ * callStream is still sent; only its answer is no longer read). If the call fails,
  * the iteration throws a WebSocketRpcError after the messages that came
  * before the failure.
  *
@@ -704,7 +710,8 @@ export class ServerStream<T> implements AsyncIterable<T> {
         new WebSocketRpcError(
           GrpcStatusCode.RESOURCE_EXHAUSTED,
           `The stream's consumer fell behind: ${this.maxBufferedMessages} messages were waiting ` +
-            'to be read when another arrived, so the call was cancelled'
+            'to be read when another arrived, so ' +
+            (this.callHandle?.isStop ? 'its answer is no longer read (a stop is still sent)' : 'the call was cancelled')
         )
       );
       return;
