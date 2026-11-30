@@ -49,7 +49,8 @@
 //     point are carried out too, if the server gets to them within a few
 //     seconds. A `cancel` frame received earlier, or the call's own deadline,
 //     still stops a call. The answers are lost.
-//   - Streams are cancelled.
+//   - Streams and WaitComplete calls are cancelled. A cancelled WaitComplete
+//     stops nothing: the command it waited for runs on.
 //   - No `start` received after that point is acted on.
 // So a client whose connection ended does not know whether its unanswered
 // unary calls were carried out.
