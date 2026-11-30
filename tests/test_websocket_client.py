@@ -368,6 +368,11 @@ def hold_the_room_until(websocket_client_under_test, monkeypatch, room_given):
     for every wait that has not returned. A wait ends without room, as the
     real one does, once its `stop_waiting` returns True (the client is
     closing), which it looks at every 10 ms.
+
+    Only waits for the room a start needs before close()
+    (`SEND_BUFFER_BYTES`) are held: the server is behind, but by less than
+    the writer can hold. A wait for more room (a stop flushed by close())
+    is the real one.
     """
     writer = websocket_client_under_test._writer
     real_wait_for_room = writer.wait_for_room
@@ -376,6 +381,8 @@ def hold_the_room_until(websocket_client_under_test, monkeypatch, room_given):
 
     def wait_for_room_held_by_the_test(room_limit_bytes, timeout_seconds=None,
                                        stop_waiting=None):
+        if room_limit_bytes > websocket_client.SEND_BUFFER_BYTES:
+            return real_wait_for_room(room_limit_bytes, timeout_seconds, stop_waiting)
         waiting_for_room.waits_in_progress.append(timeout_seconds)
         waiting_for_room.set()
         try:
@@ -3624,18 +3631,20 @@ class TestCloseFlushesTheStops:
 class PutRaisesTwice:
     """
     Stands in for a client's `_starts_to_send`: `put` raises KeyboardInterrupt
-    (before it puts) on its first two calls, then forwards. The sender and the
-    finalizer hold the real queue, so only the client's own puts go through
-    this. Exact where a line tracer is not: a tracer that raises is removed
-    for its thread, so a second injection through it never fires.
+    (before it puts) on its first two calls (or `raise_count`), then
+    forwards. The sender and the finalizer hold the real queue, so only the
+    client's own puts go through this. Exact where a line tracer is not: a
+    tracer that raises is removed for its thread, so a second injection
+    through it never fires.
     """
 
-    def __init__(self, real_queue):
+    def __init__(self, real_queue, raise_count=2):
         self.real_queue = real_queue
+        self.raise_count = raise_count
         self.raised = []
 
     def put(self, queued_item):
-        if len(self.raised) < 2:
+        if len(self.raised) < self.raise_count:
             self.raised.append(queued_item)
             raise KeyboardInterrupt(f"put #{len(self.raised)}")
         self.real_queue.put(queued_item)
@@ -3677,6 +3686,36 @@ def make_a_stop_registered_in_no_queue(websocket_client_under_test):
     assert not stop_call.start_queued
     assert not stop_call.start_handed_over
     return stop_call
+
+
+def make_stops_registered_in_no_queue(websocket_client_under_test, stop_count):
+    """
+    `stop_count` stops, each left registered with its frame and in no queue
+    by two interrupts (see `make_a_stop_registered_in_no_queue`), made with
+    a timeout of 0 in a caller thread of their own. Returns their calls.
+    """
+    real_queue = websocket_client_under_test._starts_to_send
+    put_raises = PutRaisesTwice(real_queue, raise_count=2 * stop_count)
+    websocket_client_under_test._starts_to_send = put_raises
+    interrupts = []
+
+    def make_the_stops():
+        for _ in range(stop_count):
+            try:
+                send_stop_through(websocket_client_under_test, timeout=0)
+            except KeyboardInterrupt:
+                interrupts.append(None)  # the interrupt itself is let go
+
+    caller = threading.Thread(target=make_the_stops, name="test-stop-caller", daemon=True)
+    caller.start()
+    caller.join(STEP_TIMEOUT_SECONDS)
+    assert not caller.is_alive()
+    websocket_client_under_test._starts_to_send = real_queue
+    assert len(interrupts) == stop_count
+    stop_calls = registered_stops_of(websocket_client_under_test)
+    assert len(stop_calls) == stop_count
+    assert not any(stop_call.start_queued for stop_call in stop_calls)
+    return stop_calls
 
 
 class TestAStopRegisteredInNoQueue:
@@ -3990,6 +4029,167 @@ class TestInterruptedClose:
         self._close_interrupted_at(
             scripted_server, monkeypatch, [(FLUSH, wake_line)], [(FLUSH, wake_line)]
         )
+
+
+# Stops made while the server reads nothing, more than fit in the writer's
+# room as the tests below cut it down.
+STOP_BACKLOG_COUNT = 40
+# What the tests below leave of `UNWAITED_WRITE_BUFFER_BYTES`: far less than
+# the stop backlog takes, enough for a few cancels and the close frame.
+SMALL_UNWAITED_RESERVE_BYTES = 512
+
+
+def encoded_stop_frame_bytes(call_id=1, timeout_ms=0):
+    return len(websocket_pb2.ClientFrame(
+        call_id=call_id,
+        start=websocket_pb2.CallStart(
+            method=SEND_COMMAND_METHOD,
+            request=estop_command().SerializeToString(),
+            timeout_ms=timeout_ms,
+        ),
+    ).SerializeToString())
+
+
+def cut_the_writers_room_to_ten_stops(websocket_client_under_test, monkeypatch):
+    """
+    With the writer stalled: shrink its cap to what is waiting, plus a small
+    reserve for unwaited writes, plus room for about ten stops, so that a
+    flush of `STOP_BACKLOG_COUNT` stops handed over without pacing fails it.
+    """
+    writer = websocket_client_under_test._writer
+    monkeypatch.setattr(
+        websocket_client, "UNWAITED_WRITE_BUFFER_BYTES", SMALL_UNWAITED_RESERVE_BYTES
+    )
+    monkeypatch.setattr(
+        writer,
+        "_max_pending_bytes",
+        writer.pending_bytes + SMALL_UNWAITED_RESERVE_BYTES
+        + 10 * encoded_stop_frame_bytes(call_id=2**32 - 1),
+    )
+    return writer
+
+
+class TestFlushNeverFailsTheWriter:
+    """
+    A stop flushed at close() (or by a client dropped without close()) waits
+    for room under the writer's cap less `UNWAITED_WRITE_BUFFER_BYTES`, until
+    the flush deadline: the flush never overflows the writer, which would
+    drop every stop handed over before.
+    """
+
+    def test_flush_of_a_stop_backlog_never_fails_the_writer(
+        self, scripted_server, monkeypatch, caplog
+    ):
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        websocket_client_under_test = WebSocketClient(server.url)
+        filler_streams = stall_the_writer(websocket_client_under_test)
+        # Before close(): no stop is handed over while anything waits.
+        monkeypatch.setattr(websocket_client, "SEND_BUFFER_BYTES", 0)
+        writer = cut_the_writers_room_to_ten_stops(websocket_client_under_test, monkeypatch)
+        calls_made = record_the_calls_made(monkeypatch)
+        for _ in range(STOP_BACKLOG_COUNT):
+            with pytest.raises(WebSocketRpcError):
+                send_stop_through(websocket_client_under_test, timeout=0)
+        assert len(calls_made) == STOP_BACKLOG_COUNT
+        assert not any(stop_call.start_handed_over for stop_call in calls_made)
+        with caplog.at_level("WARNING", logger=websocket_client.__name__):
+            closing = BackgroundCall(websocket_client_under_test.close)
+            time.sleep(1.0)
+            server.may_read.set()
+            assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
+        assert not writer.stalled
+        assert wait_until(lambda: len(stop_starts_received(server)) == STOP_BACKLOG_COUNT)
+        assert [frame.call_id for frame in stop_starts_received(server)] == [
+            stop_call.call_id for stop_call in calls_made
+        ]
+        assert not [record for record in caplog.records if "stop" in record.getMessage()]
+        del filler_streams
+
+    def test_stops_left_at_the_flush_deadline_are_reported_not_sent(
+        self, scripted_server, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(websocket_client, "STOP_FLUSH_TIMEOUT_SECONDS", 1.0)
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        websocket_client_under_test = WebSocketClient(server.url)
+        filler_streams = stall_the_writer(websocket_client_under_test)
+        monkeypatch.setattr(websocket_client, "SEND_BUFFER_BYTES", 0)
+        writer = cut_the_writers_room_to_ten_stops(websocket_client_under_test, monkeypatch)
+        calls_made = record_the_calls_made(monkeypatch)
+        for _ in range(STOP_BACKLOG_COUNT):
+            with pytest.raises(WebSocketRpcError):
+                send_stop_through(websocket_client_under_test, timeout=0)
+        with caplog.at_level("WARNING", logger=websocket_client.__name__):
+            websocket_client_under_test.close()
+        # The flush filled the room it had and never failed the writer.
+        assert not writer.stalled
+        handed_over_count = sum(stop_call.start_handed_over for stop_call in calls_made)
+        assert 0 < handed_over_count < STOP_BACKLOG_COUNT
+        warnings = [record.getMessage() for record in caplog.records]
+        assert (
+            f"{STOP_BACKLOG_COUNT} stop(s) were not written to the connection within 1.0 s "
+            "of close(); closing drops them"
+        ) in warnings
+        not_sent_warnings = [
+            warning for warning in warnings
+            if "whose caller had stopped waiting for its answer was not sent" in warning
+        ]
+        assert len(not_sent_warnings) == STOP_BACKLOG_COUNT
+        for stop_call in calls_made:
+            assert stop_call.final_status[0] is grpc.StatusCode.DEADLINE_EXCEEDED
+        server.may_read.set()
+        del filler_streams
+
+    def test_largest_stop_frame_fits_the_closing_room(self, scripted_server):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url, max_message_bytes=4096) as websocket_client_under_test:
+            writer = websocket_client_under_test._writer
+            assert writer.max_pending_bytes == (
+                websocket_client.SEND_BUFFER_BYTES + 4096
+                + websocket_client.UNWAITED_WRITE_BUFFER_BYTES
+            )
+            # A frame is never larger than max_message_bytes, so even the
+            # largest one fits once the queue holds no more than the room a
+            # start needs before close().
+            assert websocket_client._room_limit_for_a_flushed_stop(writer, 4096) == (
+                websocket_client.SEND_BUFFER_BYTES
+            )
+
+    def test_dropped_client_stops_are_paced(self, scripted_server, monkeypatch, caplog):
+        connection_closed_for_the_server = threading.Event()
+
+        def reads_when_told_and_reports_the_close(scripted_server, websocket):
+            try:
+                reads_nothing_until_told(scripted_server, websocket)
+            except ConnectionClosed:
+                connection_closed_for_the_server.set()
+                raise
+
+        server = scripted_server(reads_when_told_and_reports_the_close, max_queue=1)
+        dropped_client = WebSocketClient(server.url)
+        filler_streams = stall_the_writer(dropped_client)
+        writer = cut_the_writers_room_to_ten_stops(dropped_client, monkeypatch)
+        stop_call_ids = [
+            stop_call.call_id
+            for stop_call in make_stops_registered_in_no_queue(dropped_client, STOP_BACKLOG_COUNT)
+        ]
+        dropped_client_reference = weakref.ref(dropped_client)
+        with caplog.at_level("WARNING", logger=websocket_client.__name__):
+            del dropped_client, filler_streams
+            assert wait_until(lambda: (gc.collect(), dropped_client_reference() is None)[1])
+            time.sleep(1.0)
+            server.may_read.set()
+            assert wait_until(
+                lambda: len(stop_starts_received(server)) == STOP_BACKLOG_COUNT
+            )
+            assert connection_closed_for_the_server.wait(STEP_TIMEOUT_SECONDS)
+        assert not writer.stalled
+        assert sorted(frame.call_id for frame in stop_starts_received(server)) == sorted(
+            stop_call_ids
+        )
+        assert not [
+            record for record in caplog.records if "could not be sent" in record.getMessage()
+        ]
+        assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
 
 
 def leave_a_stop_by(how, websocket_client_under_test, server, monkeypatch):

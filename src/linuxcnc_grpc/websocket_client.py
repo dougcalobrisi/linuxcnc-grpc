@@ -1249,12 +1249,14 @@ class WebSocketClient:
         """
         with self._lock:
             unsent_stops = [
-                pending_call
+                (pending_call, len(pending_call.encoded_start_frame))
                 for pending_call in self._pending_calls_by_id.values()
                 if pending_call.is_stop and self._start_is_wanted(pending_call)
             ]
-        for pending_call in sorted(unsent_stops, key=lambda stop_call: stop_call.call_id):
-            self._hand_over_if_wanted(pending_call, None)
+        for pending_call, frame_length in sorted(
+            unsent_stops, key=lambda unsent_stop: unsent_stop[0].call_id
+        ):
+            self._hand_over_stop_when_there_is_room(pending_call, frame_length)
 
     def _is_closing(self) -> bool:
         return self._closing
@@ -1662,19 +1664,20 @@ class WebSocketClient:
         room for it, unless its caller has withdrawn it or its timeout has
         passed by then. Always True (the thread goes on).
 
-        Once the client is closing (`_closing`), a stop is handed over at
-        once, without waiting for room, and any other start is ended unsent.
+        A stop waits for room as `_wait_for_room_for_stop` says. Once the
+        client is closing (`_closing`), any other start is ended unsent.
         """
         pending_call, send_deadline = queued_start
         with self._lock:
             start_is_wanted = self._start_is_wanted(pending_call)
+            encoded_frame = pending_call.encoded_start_frame
         if not start_is_wanted:
             return True
+        if pending_call.is_stop:
+            self._hand_over_stop_when_there_is_room(pending_call, len(encoded_frame))
+            return True
         if self._closing:
-            if pending_call.is_stop:
-                self._hand_over_if_wanted(pending_call, None)
-            else:
-                self._end_start_unsent(pending_call, _closed_before_sending())
+            self._end_start_unsent(pending_call, _closed_before_sending())
             return True
         try:
             # While the server is behind with reading, wait here rather
@@ -1682,42 +1685,82 @@ class WebSocketClient:
             # and callers wait only as long as their timeouts allow. Nor
             # does this thread wait for a call beyond its timeout: the
             # next one in the queue may be content with less room later.
-            # A stop is queued without a deadline and waits until there is
-            # room, nothing will be written any more, or the client closes.
-            while True:
-                room_available = self._writer.wait_for_room(
-                    SEND_BUFFER_BYTES,
-                    None if send_deadline is None
-                    else max(0.0, send_deadline - time.monotonic()),
-                    stop_waiting=self._is_closing,
-                )
-                writer_is_stopped = self._writer.is_stopped
-                if (
-                    room_available or writer_is_stopped or not pending_call.is_stop
-                    or self._closing
-                ):
-                    break
+            room_available = self._writer.wait_for_room(
+                SEND_BUFFER_BYTES,
+                None if send_deadline is None
+                else max(0.0, send_deadline - time.monotonic()),
+                stop_waiting=self._is_closing,
+            )
         except Exception as room_error:
             self._end_start_unsent(pending_call, _request_not_sent(room_error))
             return True
         if not room_available:
-            if writer_is_stopped:
-                with self._lock:
-                    closed_details = self._closed_details
-                self._end_start_unsent(
-                    pending_call, WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, closed_details)
-                )
-                return True
-            if not pending_call.is_stop:
+            if self._writer.is_stopped:
+                self._end_start_unsent_as_closed(pending_call)
+            else:
                 self._end_start_unsent(
                     pending_call,
                     _closed_before_sending() if self._closing
                     else _deadline_passed_before_sending(),
                 )
-                return True
-            # A stop, and the client is closing: handed over without room.
+            return True
         self._hand_over_if_wanted(pending_call, send_deadline)
         return True
+
+    def _hand_over_stop_when_there_is_room(self, pending_call: _PendingCall,
+                                           frame_length: int) -> None:
+        """
+        Sender thread: hand a stop over once `_wait_for_room_for_stop`
+        allows. If the flush deadline passes first, the stop is left as it
+        is: registered with its frame, and reported as not sent when the
+        connection ends (and in the flush's WARNING). Nothing handed over
+        earlier is touched.
+        """
+        try:
+            room_available = self._wait_for_room_for_stop(frame_length)
+        except Exception as room_error:
+            self._end_start_unsent(pending_call, _request_not_sent(room_error))
+            return
+        if room_available:
+            self._hand_over_if_wanted(pending_call, None)
+        elif self._writer.is_stopped:
+            self._end_start_unsent_as_closed(pending_call)
+
+    def _wait_for_room_for_stop(self, frame_length: int) -> bool:
+        """
+        Sender thread: wait until a stop of `frame_length` bytes may be
+        handed to the writer. True once it may; False if the writer stopped
+        or the flush deadline passed.
+
+        Before close(): room under `SEND_BUFFER_BYTES`, as for any start,
+        with no deadline (a stop is never withdrawn). Once closing: room
+        under the writer's cap less `UNWAITED_WRITE_BUFFER_BYTES` (see
+        `_room_limit_for_a_flushed_stop`), until the flush deadline. A wait
+        that closing interrupts goes on under the closing rule. So a flush
+        never makes the writer fail, which would drop every stop handed over
+        before. Between the look and the hand-over only small writes can
+        come (cancels, pongs; the close frame comes after the flush), and
+        those fit in the reserve.
+        """
+        while True:
+            if self._closing:
+                return _wait_for_room_for_a_flushed_stop(
+                    self._writer,
+                    frame_length,
+                    max(0.0, self._flush_deadline - time.monotonic()),
+                )
+            if self._writer.wait_for_room(SEND_BUFFER_BYTES, None, stop_waiting=self._is_closing):
+                return True
+            if self._writer.is_stopped:
+                return False
+
+    def _end_start_unsent_as_closed(self, pending_call: _PendingCall) -> None:
+        """Sender thread: the writer stopped before the `start` could be handed over."""
+        with self._lock:
+            closed_details = self._closed_details
+        self._end_start_unsent(
+            pending_call, WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, closed_details)
+        )
 
     def _hand_over_if_wanted(self, pending_call: _PendingCall, send_deadline) -> None:
         """
@@ -2275,6 +2318,19 @@ def _send_stop_of_a_dropped_client(pending_call: _PendingCall, websocket) -> Non
     if not _stop_still_to_send(pending_call):
         return
     encoded_frame = pending_call.encoded_start_frame
+    try:
+        # No deadline: the canceller closes the connection at the end of
+        # the flush time, which stops the writer and ends this wait.
+        room_available = _wait_for_room_for_a_flushed_stop(websocket.socket, len(encoded_frame))
+    except Exception:
+        room_available = False
+    if not room_available:
+        logger.warning(
+            "A stop (call %d) of a WebSocket client dropped without close() could not be "
+            "sent: the connection's writer stopped before there was room for it",
+            pending_call.call_id,
+        )
+        return
     pending_call.encoded_start_frame = None
     pending_call.start_handed_over = True
     try:
@@ -2285,6 +2341,40 @@ def _send_stop_of_a_dropped_client(pending_call: _PendingCall, websocket) -> Non
             pending_call.call_id,
             exc_info=True,
         )
+
+
+def _room_limit_for_a_flushed_stop(writer: QueuedWriteSocket, frame_length: int) -> int | None:
+    """
+    How many bytes may wait in `writer` before a stop of `frame_length`
+    bytes is handed over while the stops are flushed (None: no limit).
+
+    The writer fails, dropping everything queued, once more than its cap
+    would wait (`QueuedWriteSocket.sendall`). The client's cap is
+    `SEND_BUFFER_BYTES + max_message_bytes + UNWAITED_WRITE_BUFFER_BYTES`,
+    so this lets the flush fill the queue up to `SEND_BUFFER_BYTES +
+    max_message_bytes` and keeps `UNWAITED_WRITE_BUFFER_BYTES` for what is
+    written without waiting (cancels, pongs, the close frame). A frame is
+    never larger than `max_message_bytes` (`_encoded_start_frame`), so the
+    limit is at least `SEND_BUFFER_BYTES`: every stop fits once the queue
+    has drained. Read from the writer on every call.
+    """
+    writer_cap = writer.max_pending_bytes
+    if writer_cap is None:
+        return None
+    return writer_cap - UNWAITED_WRITE_BUFFER_BYTES - frame_length
+
+
+def _wait_for_room_for_a_flushed_stop(writer: QueuedWriteSocket, frame_length: int,
+                                      timeout_seconds: float | None = None) -> bool:
+    """
+    Wait until a stop of `frame_length` bytes fits under
+    `_room_limit_for_a_flushed_stop`, for at most `timeout_seconds` (None:
+    until there is room or the writer stops). Returns whether it fits.
+    """
+    room_limit = _room_limit_for_a_flushed_stop(writer, frame_length)
+    if room_limit is None:
+        return not writer.is_stopped
+    return writer.wait_for_room(room_limit, timeout_seconds)
 
 
 def _send_queued_cancels(

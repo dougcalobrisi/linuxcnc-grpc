@@ -482,6 +482,11 @@ class QueuedWriteSocket:
         """Bytes handed to `sendall` that the peer's side has not taken yet."""
         return self._pending_bytes
 
+    @property
+    def max_pending_bytes(self) -> int | None:
+        """Bytes that may wait to be written before `sendall` fails the socket (None: no limit)."""
+        return self._max_pending_bytes
+
     def settimeout(self, timeout_seconds) -> None:
         """Set how long `recv` waits. None waits without limit."""
         self._receive_timeout_seconds = timeout_seconds
