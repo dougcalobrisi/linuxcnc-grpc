@@ -1180,6 +1180,23 @@ describe('deadlines', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('a call made while connecting fails at its deadline and is not sent when the connection opens', async () => {
+    vi.useFakeTimers();
+    const { client, socket } = connectingClient();
+    const statusCall = client.linuxcnc.getStatus({}, { timeoutMs: 100 });
+    statusCall.catch(() => {});
+    const laterCall = client.linuxcnc.getStatus({}, { timeoutMs: 5000 });
+    laterCall.catch(() => {});
+    await vi.advanceTimersByTimeAsync(100);
+    const error = await expectRpcError(statusCall, GrpcStatusCode.DEADLINE_EXCEEDED);
+    expect(error.details).toMatch(/Nothing was sent/);
+
+    socket.acceptConnection();
+    await client.opened();
+    expect(socket.sentFrames.map((frame) => [frame.callId, frame.start?.timeoutMs])).toEqual([[2, 4900]]);
+    client.close();
+  });
+
   it('the deadline is checked when the start leaves the queue, also if its timer has not run', async () => {
     const { client, socket } = await clientWithFakeTimers();
     fillSocketBuffer(client, socket);

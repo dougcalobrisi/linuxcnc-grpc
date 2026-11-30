@@ -757,8 +757,8 @@ export interface HalServiceWebSocketMethods {
 /**
  * One WebSocket connection to the bridge, carrying any number of calls at
  * once. The connection opens when the client is constructed; calls made
- * before it is open are sent once it is, unless they are cancelled first
- * (then they are never sent).
+ * before it is open are sent once it is, unless they are cancelled or their
+ * deadline passes first (then they are never sent; see CallOptions.timeoutMs).
  *
  * Outgoing frames wait in the client's own queue before the connection is
  * open, and while the socket has OUTGOING_BUFFER_THRESHOLD_BYTES or more
