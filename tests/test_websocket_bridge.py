@@ -6906,3 +6906,55 @@ def test_mock_server_bridge_reaches_a_server_bound_to_an_ipv6_address(no_threads
                 linuxcnc_pb2.GetStatusRequest(), timeout=STEP_TIMEOUT_SECONDS
             )
             assert status.task.task_mode == linuxcnc_pb2.MODE_MANUAL
+
+
+# =============================================================================
+# A `cancel` frame for a stop
+# =============================================================================
+
+
+class TestCancelFrameForAStop:
+    """
+    A `cancel` frame from the client does nothing to a stop: cancelled while
+    it waits for one of the server's command threads, gRPC would drop it
+    before its handler runs, and the stop would never reach LinuxCNC.
+    """
+
+    def test_cancel_frame_does_not_drop_a_stop_that_waits_for_a_command_thread(
+        self, no_threads_left_behind
+    ):
+        with stop_queued_behind_busy_command_threads() as (servicer, bridge, raw_connection):
+            send_cancel(raw_connection, 2)  # the stop
+            send_cancel(raw_connection, 1)  # the command that is not a stop
+            # The bridge reads frames in order, so once this call has ended
+            # it has acted on both cancels.
+            send_start(raw_connection, 3, GET_STATUS_METHOD)
+            frames_before_the_release = receive_frames_until_end(raw_connection, 3)
+            assert 2 not in [server_frame.call_id for server_frame in frames_before_the_release]
+            assert stops_in_flight_of(bridge) == 1
+
+            servicer.release_blocked_waits.set()
+            frames_after_the_release = receive_frames_until_end(raw_connection, 2)
+            assert wait_until(lambda: QUEUED_STOP_SERIAL in servicer.received_command_serials)
+            assert QUEUED_STOP_SERIAL not in servicer.held_commands_cancelled
+
+            frames_by_call_id = collections.defaultdict(list)
+            for server_frame in frames_before_the_release + frames_after_the_release:
+                frames_by_call_id[server_frame.call_id].append(server_frame)
+            # The stop's `end` is its own answer, not CANCELLED.
+            assert frame_kinds(frames_by_call_id[2]) == ["message", "end"]
+            assert frames_by_call_id[2][-1].end.status_code == status_code_number(
+                grpc.StatusCode.OK
+            )
+            stop_response = linuxcnc_pb2.CommandResponse.FromString(
+                frames_by_call_id[2][0].message
+            )
+            assert stop_response.serial == QUEUED_STOP_SERIAL
+            # The command that is not a stop is cancelled as before.
+            if not frames_by_call_id[1]:
+                frames_by_call_id[1] = receive_frames_until_end(raw_connection, 1)
+            assert frames_by_call_id[1][-1].end.status_code == status_code_number(
+                grpc.StatusCode.CANCELLED
+            )
+            assert wait_until(lambda: stops_in_flight_of(bridge) == 0)
+            assert QUEUED_COMMAND_SERIAL not in servicer.received_command_serials

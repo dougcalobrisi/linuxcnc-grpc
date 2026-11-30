@@ -51,7 +51,7 @@ from websockets.sync.server import ServerConnection, serve as serve_websocket
 
 from linuxcnc_pb import hal_pb2, linuxcnc_pb2, websocket_pb2
 
-from .stop_commands import only_stops_things
+from .stop_commands import encoded_request_only_stops_things
 
 logger = logging.getLogger(__name__)
 
@@ -860,8 +860,9 @@ class _BridgedCall:
         # (`only_stops_things`). The bridge never cancels it because its
         # connection ended: cancelled while it waits for a thread of the
         # server's command pool, gRPC drops it before its handler runs, and
-        # the stop the client sent is lost. Only the client's own `cancel`
-        # frame, its deadline and the closing of the channel end it early.
+        # the stop the client sent is lost. For the same reason a `cancel`
+        # frame from the client does nothing to it (`_cancel_call`). Only its
+        # own deadline and the closing of the channel end it early.
         self.is_stop = False
         # None until the call is handed to gRPC.
         self.grpc_call = None
@@ -996,19 +997,6 @@ def _shortened_method_name(method_name: str) -> str:
     if len(method_name) <= MAX_UNKNOWN_METHOD_NAME_CHARACTERS:
         return method_name
     return method_name[:MAX_UNKNOWN_METHOD_NAME_CHARACTERS] + "..."
-
-
-def _request_only_stops_things(request_bytes: bytes) -> bool:
-    """
-    Whether an encoded LinuxCNCService.SendCommand request only stops
-    something (`only_stops_things`). A request that does not decode is not a
-    stop.
-    """
-    try:
-        command = linuxcnc_pb2.LinuxCNCCommand.FromString(request_bytes)
-    except DecodeError:
-        return False
-    return only_stops_things(command)
 
 
 class _QueuedClose:
@@ -1303,7 +1291,7 @@ class _BridgeConnection:
         is_stop = (
             is_command
             and len(call_start.request) <= self._bridge.max_request_bytes(method_name)
-            and _request_only_stops_things(call_start.request)
+            and encoded_request_only_stops_things(call_start.request)
         )
         call = None
         # Decided under the lock and not read from the call afterwards: the
@@ -1571,6 +1559,15 @@ class _BridgeConnection:
         with self._state:
             call = self._calls_by_id.get(call_id)
         if call is None:
+            return
+        if call.is_stop:
+            # A stop is not taken back, by a `cancel` frame no more than by
+            # the end of its connection: cancelled while it still waits for
+            # one of the server's command threads, gRPC drops it before its
+            # handler runs, and it never reaches LinuxCNC. It runs on to its
+            # answer or its own deadline, and its `end` is that answer. (A
+            # stop never waits in the bridge: `take_call_slot` hands every
+            # SendCommand on at once.)
             return
         if not self._end_waiting_call(
             call, grpc.StatusCode.CANCELLED, "Cancelled while the call waited in the WebSocket bridge"

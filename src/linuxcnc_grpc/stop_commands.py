@@ -1,12 +1,14 @@
 """
 The one list of commands that can only stop something.
 
-Imported by the LinuxCNC servicer and by the WebSocket bridge, so it imports
-neither `linuxcnc` nor the services.
+Imported by the LinuxCNC servicer, the WebSocket bridge and the Python
+WebSocket client, so it imports neither `linuxcnc`, the services nor grpc.
 
 The browser client has a copy in TypeScript, read from the encoded request
 (packages/node/src/browser/stop-commands.ts): change the two together.
 """
+
+from google.protobuf.message import DecodeError
 
 from linuxcnc_pb import linuxcnc_pb2
 
@@ -39,3 +41,21 @@ def only_stops_things(request: linuxcnc_pb2.LinuxCNCCommand) -> bool:
         if program_command == "pause":
             return request.program.pause
     return False
+
+
+def encoded_request_only_stops_things(request_bytes: bytes) -> bool:
+    """
+    Whether an encoded LinuxCNCService.SendCommand request only stops
+    something (`only_stops_things`). A request that does not decode is not a
+    stop.
+
+    The one judgement of encoded requests: the WebSocket bridge decides with
+    it which calls its connection's end must not cancel and which `cancel`
+    frames it ignores, and the Python WebSocket client which calls nothing
+    its caller does takes back.
+    """
+    try:
+        command = linuxcnc_pb2.LinuxCNCCommand.FromString(request_bytes)
+    except DecodeError:
+        return False
+    return only_stops_things(command)
