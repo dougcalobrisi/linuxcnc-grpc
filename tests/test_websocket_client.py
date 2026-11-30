@@ -2372,3 +2372,39 @@ class TestWithoutTheWebsocketsPackage:
         assert child.returncode == 1
         assert "Traceback" not in child.stderr
         assert "pip install 'linuxcnc-grpc[websocket]'" in child.stderr
+
+
+def floods_every_stream(scripted_server, websocket):
+    """Sends messages on the first call for as long as the connection lasts."""
+    client_frame = scripted_server.read_client_frame(websocket)
+    status_message = linuxcnc_pb2.LinuxCNCStatus(version="x" * 1000).SerializeToString()
+    while not scripted_server.released.is_set():
+        send_server_frame(websocket, call_id=client_frame.call_id, message=status_message)
+
+
+class TestCloseUnderAStreamNobodyReads:
+    """
+    `websockets` stops reading the socket once 16 frames wait for `recv()`,
+    and its closing handshake then waits the close timeout. The client's
+    reader takes every frame at once whatever the caller does, so close()
+    does not wait for that, with the stream's buffer room left or overflowed.
+    """
+
+    @pytest.mark.parametrize("max_buffered_messages", [10**6, None])
+    def test_close_is_prompt_while_the_server_floods_an_unread_stream(
+        self, scripted_server, max_buffered_messages
+    ):
+        server = scripted_server(floods_every_stream)
+        websocket_client_under_test = WebSocketClient(server.url)
+        unread_stream = start_status_stream(
+            websocket_client_under_test, max_buffered_messages=max_buffered_messages
+        )
+        pending_call = unread_stream._pending_call
+        if max_buffered_messages is None:
+            assert wait_until(lambda: pending_call.is_over)  # overflowed
+        else:
+            assert wait_until(lambda: buffered_message_count(pending_call) > 2000)
+        close_started = time.monotonic()
+        websocket_client_under_test.close()
+        # Far below the 2 s handshake timeout the close would otherwise wait.
+        assert time.monotonic() - close_started < 1.0
