@@ -60,4 +60,7 @@ All generated code is **committed** so users don't need protoc:
   service code), and `packages/node/src/browser/linuxcnc.ts`, `hal.ts`, `websocket.ts` (messages
   only, for `linuxcnc-grpc/browser`). `browser/client.ts`, `browser/index.ts`,
   `browser/stop-commands.ts` and `browser/wire-reader.ts` are written by hand.
+  `stop-commands.ts` hard-codes field numbers and wire types (the `command` oneof range,
+  the state/jog/spindle/program members, `ProgramCommand`'s table): a proto change that moves
+  them fails `tests/test_stop_command_vectors.py`, which reads the constants from the file.
 - **Python** also gets `websocket_pb2.py` (no `_grpc` file: `websocket.proto` has no service).

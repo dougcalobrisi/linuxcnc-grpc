@@ -10,17 +10,17 @@
  *   last member on the wire wins, repeated `end` members merge), so the
  *   browser client and Python's WhichOneof agree on every frame.
  * - The client's list of stops (stop-commands.ts) gives the answers of the
- *   server's only_stops_things, also for hand-built requests.
+ *   server's only_stops_things on the shared vectors in
+ *   tests/fixtures/stop_command_vectors.json, hand-built requests included.
  */
 
+import * as fs from 'fs';
+import * as path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  BrakeState,
   GetStatusRequest,
-  JogType,
   LinuxCNCCommand,
   LinuxCNCStatus,
-  SpindleCommand,
   TaskMode,
   TaskState,
 } from '../browser';
@@ -30,7 +30,6 @@ import {
   WebSocketLike,
   WebSocketRpcError,
   type AbortSignalLike,
-  type DeepPartial,
 } from '../browser/client';
 import { callOnlyStopsThings, encodedCommandOnlyStopsThings } from '../browser/stop-commands';
 import { ClientFrame } from '../browser/websocket';
@@ -515,78 +514,51 @@ describe('a ServerFrame that protobuf parsers refuse', () => {
 });
 
 describe('which SendCommand requests only stop things (only_stops_things in stop_commands.py)', () => {
-  function encodedCommand(command: DeepPartial<LinuxCNCCommand>): Uint8Array {
-    return LinuxCNCCommand.encode(LinuxCNCCommand.fromPartial(command)).finish();
+  // The same vectors tests/test_stop_command_vectors.py runs through only_stops_things.
+  interface StopCommandVector {
+    name: string;
+    /** The request as proto3 JSON; absent for hand-built bytes. */
+    command?: unknown;
+    /** The request's encoding by linuxcnc_pb2 (or the hand-built bytes). */
+    hex: string;
+    only_stops_things: boolean;
   }
+  const vectors: StopCommandVector[] = JSON.parse(
+    fs.readFileSync(path.join(__dirname, '../../../../tests/fixtures/stop_command_vectors.json'), 'utf-8')
+  ).cases;
+  const cases = vectors.map((vector): [string, StopCommandVector] => [vector.name, vector]);
+  const typedCases = cases.filter(([, vector]) => vector.command !== undefined);
 
   function hexBytes(hex: string): Uint8Array {
-    const digits = hex.replace(/\s+/g, '');
-    return new Uint8Array((digits.match(/../g) ?? []).map((pair) => parseInt(pair, 16)));
+    return new Uint8Array((hex.match(/../g) ?? []).map((pair) => parseInt(pair, 16)));
   }
 
-  // The cases of tests/test_connection.py (STOP_COMMANDS, OTHER_COMMANDS), plus the defaults.
-  const stops: Array<[string, DeepPartial<LinuxCNCCommand>]> = [
-    ['estop', { state: { state: TaskState.STATE_ESTOP } }],
-    ['machine off', { state: { state: TaskState.STATE_OFF } }],
-    ['program abort', { program: { abort: true } }],
-    ['program pause', { program: { pause: true } }],
-    ['jog stop', { jog: { type: JogType.JOG_STOP, index: 0 } }],
-    ['spindle off', { spindle: { command: SpindleCommand.SPINDLE_CMD_OFF } }],
-    ['jog with every field unset (JOG_STOP is 0)', { jog: {} }],
-    ['spindle with every field unset (SPINDLE_CMD_OFF is 0)', { spindle: {} }],
-    ['a jog stop for joint 10', { jog: { type: JogType.JOG_STOP, isJoint: true, index: 10 } }],
-  ];
-  const others: Array<[string, DeepPartial<LinuxCNCCommand>]> = [
-    ['estop reset', { state: { state: TaskState.STATE_ESTOP_RESET } }],
-    ['machine on', { state: { state: TaskState.STATE_ON } }],
-    ['mdi', { mdi: { command: 'G0 X1' } }],
-    ['jog start', { jog: { type: JogType.JOG_CONTINUOUS, index: 0, velocity: 1.0 } }],
-    ['spindle forward', { spindle: { command: SpindleCommand.SPINDLE_CMD_FORWARD, speed: 100.0 } }],
-    ['program resume', { program: { resume: true } }],
-    ['program run', { program: { runFromLine: 0 } }],
-    ['brake engage', { brake: { state: BrakeState.BRAKE_ENGAGE } }],
-    ['brake release', { brake: { state: BrakeState.BRAKE_RELEASE } }],
-    ['pause flag false', { program: { pause: false } }],
-    ['state with every field unset (0 is not a stop state)', { state: {} }],
-    ['no command at all', {}],
-    // Encoded in field order (state 10, mdi 12): the server sees the MDI.
-    ['an E-stop given with an MDI as well', { state: { state: TaskState.STATE_ESTOP }, mdi: { command: 'G0 X1' } }],
-  ];
+  function hexOf(bytes: Uint8Array): string {
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  }
 
-  it.each(stops)('%s is a stop', (_name, command) => {
-    expect(encodedCommandOnlyStopsThings(encodedCommand(command))).toBe(true);
-    expect(callOnlyStopsThings('/linuxcnc.LinuxCNCService/SendCommand', encodedCommand(command))).toBe(true);
+  it('the vectors hold stops and other commands', () => {
+    expect(vectors.some((vector) => vector.only_stops_things)).toBe(true);
+    expect(vectors.some((vector) => !vector.only_stops_things)).toBe(true);
   });
 
-  it.each(others)('%s is not a stop', (_name, command) => {
-    expect(encodedCommandOnlyStopsThings(encodedCommand(command))).toBe(false);
+  it.each(cases)('%s', (_name, vector) => {
+    expect(encodedCommandOnlyStopsThings(hexBytes(vector.hex))).toBe(vector.only_stops_things);
+    expect(callOnlyStopsThings('/linuxcnc.LinuxCNCService/SendCommand', hexBytes(vector.hex))).toBe(
+      vector.only_stops_things
+    );
+  });
+
+  it.each(typedCases)('%s: the client encodes it as linuxcnc_pb2 does', (_name, vector) => {
+    expect(hexOf(LinuxCNCCommand.encode(LinuxCNCCommand.fromJSON(vector.command)).finish())).toBe(vector.hex);
   });
 
   it('only on LinuxCNCService.SendCommand', () => {
-    const estop = encodedCommand({ state: { state: TaskState.STATE_ESTOP } });
+    const estop = LinuxCNCCommand.encode(
+      LinuxCNCCommand.fromPartial({ state: { state: TaskState.STATE_ESTOP } })
+    ).finish();
+    expect(callOnlyStopsThings('/linuxcnc.LinuxCNCService/SendCommand', estop)).toBe(true);
     expect(callOnlyStopsThings('/hal.HalService/SendCommand', estop)).toBe(false);
     expect(callOnlyStopsThings('/linuxcnc.LinuxCNCService/WaitComplete', estop)).toBe(false);
-  });
-
-  // Hand-built bytes; each answer is the one only_stops_things gives on
-  // LinuxCNCCommand.FromString of the same bytes (checked with the repo's linuxcnc_pb2).
-  const handBuilt: Array<[string, string, boolean]> = [
-    ['a jog stop, then an MDI: the MDI is the command', '6a00 6207 0a05 4730205831', false],
-    ['an MDI, then a jog stop: the jog stop is the command', '6207 0a05 4730205831 6a00', true],
-    ['an E-stop, then an empty state: they merge into the E-stop', '5202 0801 5200', true],
-    ['an E-stop, then an E-stop reset: the last value wins', '5202 0801 5202 0802', false],
-    ['machine on, then machine off', '5202 0803 5202 0804', true],
-    ['program pause, then program abort false: abort false is the command', 'c20102 1801 c20102 3000', false],
-    ['abort false then pause in one program: pause is the command', 'c20104 3000 1801', true],
-    ['an E-stop, then field 10 as a varint (an unknown field)', '5202 0801 5000', true],
-    ['an E-stop, then an unknown field 103', '5202 0801 b80601', true],
-    ['a spindle off for spindle 3', '820102 1803', true],
-    ['an E-stop whose state varint has bits above 32 (truncated to int32 1)', '5206 08 8180808010', true],
-    ['bytes that are not protobuf', 'ff', false],
-    ['a length beyond the data', '5205 0801', false],
-  ];
-
-  it.each(handBuilt)('%s', (_name, hex, expectedOnlyStops) => {
-    expect(encodedCommandOnlyStopsThings(hexBytes(hex))).toBe(expectedOnlyStops);
   });
 });

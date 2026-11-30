@@ -51,3 +51,15 @@ can see that the helper and the probe use the private NML file); `block` waits o
 `make_channel`/`make_service` in `test_command_helper.py` close what they start. Requests are
 JSON, so the `service_module` fixture there gives every `linuxcnc` constant a handler passes
 on a real int (the shared mock module has MagicMocks for most of them).
+
+**Stop-list vectors** (`tests/fixtures/stop_command_vectors.json`): encoded `LinuxCNCCommand`
+requests (hex) with the answer of `only_stops_things` on `LinuxCNCCommand.FromString` of them
+(bytes that do not decode: not a stop). A case with `command` (its proto3 JSON) is a typed
+request, and its `hex` is linuxcnc_pb2's encoding; a case without it is hand-built bytes (two
+oneof members, merged occurrences, unknown fields, bad bytes). Both lists run them:
+`tests/test_stop_command_vectors.py` (also checks the JSON against linuxcnc_pb2, and the field
+numbers and wire types `stop-commands.ts` hard-codes against the descriptors) and
+`packages/node/src/__tests__/websocket-send-and-decode.test.ts` (`encodedCommandOnlyStopsThings`
+on every case, and `LinuxCNCCommand.fromJSON(command)` encoding to the same hex). A new case
+goes into the JSON only, with the answer `only_stops_things` gives; the Python test fails if
+the recorded answer or hex is wrong.

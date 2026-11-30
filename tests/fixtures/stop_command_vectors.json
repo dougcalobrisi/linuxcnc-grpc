@@ -1,0 +1,272 @@
+{
+  "description": "Encoded LinuxCNCCommand requests and the answer of only_stops_things (src/linuxcnc_grpc/stop_commands.py) on LinuxCNCCommand.FromString of them; bytes that do not decode are not a stop. The browser client's copy (packages/node/src/browser/stop-commands.ts) must give the same answer. 'command', where present, is the proto3 JSON of the request and 'hex' its encoding by linuxcnc_pb2; cases without 'command' are hand-built bytes. Checked by tests/test_stop_command_vectors.py and packages/node/src/__tests__/websocket-send-and-decode.test.ts.",
+  "cases": [
+    {
+      "name": "estop",
+      "command": {
+        "state": {
+          "state": "STATE_ESTOP"
+        }
+      },
+      "hex": "52020801",
+      "only_stops_things": true
+    },
+    {
+      "name": "machine off",
+      "command": {
+        "state": {
+          "state": "STATE_OFF"
+        }
+      },
+      "hex": "52020804",
+      "only_stops_things": true
+    },
+    {
+      "name": "program abort",
+      "command": {
+        "program": {
+          "abort": true
+        }
+      },
+      "hex": "c201023001",
+      "only_stops_things": true
+    },
+    {
+      "name": "program pause",
+      "command": {
+        "program": {
+          "pause": true
+        }
+      },
+      "hex": "c201021801",
+      "only_stops_things": true
+    },
+    {
+      "name": "jog stop",
+      "command": {
+        "jog": {}
+      },
+      "hex": "6a00",
+      "only_stops_things": true
+    },
+    {
+      "name": "spindle off",
+      "command": {
+        "spindle": {}
+      },
+      "hex": "820100",
+      "only_stops_things": true
+    },
+    {
+      "name": "jog with every field unset (JOG_STOP is 0)",
+      "command": {
+        "jog": {}
+      },
+      "hex": "6a00",
+      "only_stops_things": true
+    },
+    {
+      "name": "spindle with every field unset (SPINDLE_CMD_OFF is 0)",
+      "command": {
+        "spindle": {}
+      },
+      "hex": "820100",
+      "only_stops_things": true
+    },
+    {
+      "name": "a jog stop for joint 10",
+      "command": {
+        "jog": {
+          "isJoint": true,
+          "index": 10
+        }
+      },
+      "hex": "6a041001180a",
+      "only_stops_things": true
+    },
+    {
+      "name": "estop reset",
+      "command": {
+        "state": {
+          "state": "STATE_ESTOP_RESET"
+        }
+      },
+      "hex": "52020802",
+      "only_stops_things": false
+    },
+    {
+      "name": "machine on",
+      "command": {
+        "state": {
+          "state": "STATE_ON"
+        }
+      },
+      "hex": "52020803",
+      "only_stops_things": false
+    },
+    {
+      "name": "mdi",
+      "command": {
+        "mdi": {
+          "command": "G0 X1"
+        }
+      },
+      "hex": "62070a054730205831",
+      "only_stops_things": false
+    },
+    {
+      "name": "jog start",
+      "command": {
+        "jog": {
+          "type": "JOG_CONTINUOUS",
+          "velocity": 1.0
+        }
+      },
+      "hex": "6a0b080121000000000000f03f",
+      "only_stops_things": false
+    },
+    {
+      "name": "spindle forward",
+      "command": {
+        "spindle": {
+          "command": "SPINDLE_CMD_FORWARD",
+          "speed": 100.0
+        }
+      },
+      "hex": "82010b0801110000000000005940",
+      "only_stops_things": false
+    },
+    {
+      "name": "program resume",
+      "command": {
+        "program": {
+          "resume": true
+        }
+      },
+      "hex": "c201022001",
+      "only_stops_things": false
+    },
+    {
+      "name": "program run",
+      "command": {
+        "program": {
+          "runFromLine": 0
+        }
+      },
+      "hex": "c201021000",
+      "only_stops_things": false
+    },
+    {
+      "name": "brake engage",
+      "command": {
+        "brake": {
+          "state": "BRAKE_ENGAGE"
+        }
+      },
+      "hex": "9201020801",
+      "only_stops_things": false
+    },
+    {
+      "name": "brake release",
+      "command": {
+        "brake": {}
+      },
+      "hex": "920100",
+      "only_stops_things": false
+    },
+    {
+      "name": "pause flag false",
+      "command": {
+        "program": {
+          "pause": false
+        }
+      },
+      "hex": "c201021800",
+      "only_stops_things": false
+    },
+    {
+      "name": "state with every field unset (0 is not a stop state)",
+      "command": {
+        "state": {}
+      },
+      "hex": "5200",
+      "only_stops_things": false
+    },
+    {
+      "name": "no command at all",
+      "command": {},
+      "hex": "",
+      "only_stops_things": false
+    },
+    {
+      "name": "an E-stop given with an MDI as well, in field order: the MDI is the command",
+      "hex": "5202080162070a054730205831",
+      "only_stops_things": false
+    },
+    {
+      "name": "a jog stop, then an MDI: the MDI is the command",
+      "hex": "6a0062070a054730205831",
+      "only_stops_things": false
+    },
+    {
+      "name": "an MDI, then a jog stop: the jog stop is the command",
+      "hex": "62070a0547302058316a00",
+      "only_stops_things": true
+    },
+    {
+      "name": "an E-stop, then an empty state: they merge into the E-stop",
+      "hex": "520208015200",
+      "only_stops_things": true
+    },
+    {
+      "name": "an E-stop, then an E-stop reset: the last value wins",
+      "hex": "5202080152020802",
+      "only_stops_things": false
+    },
+    {
+      "name": "machine on, then machine off",
+      "hex": "5202080352020804",
+      "only_stops_things": true
+    },
+    {
+      "name": "program pause, then program abort false: abort false is the command",
+      "hex": "c201021801c201023000",
+      "only_stops_things": false
+    },
+    {
+      "name": "abort false then pause in one program: pause is the command",
+      "hex": "c2010430001801",
+      "only_stops_things": true
+    },
+    {
+      "name": "an E-stop, then field 10 as a varint (an unknown field)",
+      "hex": "520208015000",
+      "only_stops_things": true
+    },
+    {
+      "name": "an E-stop, then an unknown field 103",
+      "hex": "52020801b80601",
+      "only_stops_things": true
+    },
+    {
+      "name": "a spindle off for spindle 3",
+      "hex": "8201021803",
+      "only_stops_things": true
+    },
+    {
+      "name": "an E-stop whose state varint has bits above 32 (truncated to int32 1)",
+      "hex": "5206088180808010",
+      "only_stops_things": true
+    },
+    {
+      "name": "bytes that are not protobuf",
+      "hex": "ff",
+      "only_stops_things": false
+    },
+    {
+      "name": "a length beyond the data",
+      "hex": "52050801",
+      "only_stops_things": false
+    }
+  ]
+}
