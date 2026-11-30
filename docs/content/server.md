@@ -1134,7 +1134,10 @@ it is on:
 - A client that sends stops faster than LinuxCNC takes them, or a LinuxCNC
   task that has stopped, makes the bridge hold every unanswered stop: tens of
   KiB each, and about as much again in the server. The bridge logs a WARNING
-  every 1,000. Do not send stops in a loop; send one and read its answer.
+  when their number reaches 1,000, 2,000 and so on (a number warned about
+  warns again only after the count has fallen 1,000 below it: 1,000 once
+  every stop has been answered). Do not send stops in a loop; send one and
+  read its answer.
 
 Set `--websocket-origin` to the origin of your UI whenever the bridge is on.
 See [WebSocket Bridge](websocket.md#security).

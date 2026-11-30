@@ -15,6 +15,7 @@ import functools
 import gc
 import inspect
 import itertools
+import logging
 import pickle
 import queue
 import random
@@ -4206,9 +4207,9 @@ class TestCancelAndLeaving:
         self, no_threads_left_behind, monkeypatch, caplog
     ):
         """
-        Stops in flight are not bounded; each time their number reaches
-        another multiple of `STOPS_IN_FLIGHT_WARNING_STEP` (3 here), one
-        WARNING. Their answers warn about nothing.
+        Stops in flight are not bounded; each time their number reaches a
+        multiple of `STOPS_IN_FLIGHT_WARNING_STEP` (3 here) above the last
+        one warned about, one WARNING. Their answers warn about nothing.
         """
         monkeypatch.setattr(websocket_bridge, "STOPS_IN_FLIGHT_WARNING_STEP", 3)
         with caplog.at_level("WARNING", logger=websocket_bridge.__name__):
@@ -4289,6 +4290,35 @@ class TestCancelAndLeaving:
             add_stops(3)
             assert warned_counts() == [3, 6, 6, 3]
         assert bridge._stops_in_flight_warned_at == 3
+
+    def test_a_log_handler_that_raises_leaves_no_answered_stop_in_flight(self, monkeypatch):
+        """
+        The stop's done callback is added before the WARNING is logged: a
+        log handler that raises cannot leave an answered stop counted as in
+        flight, which close() would wait for until its stop answer time ran
+        out. (A bridge that was never started, and a stand-in for a gRPC
+        call that is over already, whose callback runs at once.)
+        """
+        monkeypatch.setattr(websocket_bridge, "STOPS_IN_FLIGHT_WARNING_STEP", 1)
+        bridge = WebSocketBridge("127.0.0.1:1", "127.0.0.1", 0)
+
+        class AnsweredStopCall:
+            def add_done_callback(self, callback):
+                callback(self)
+
+        class RaisingHandler(logging.Handler):
+            def emit(self, record):
+                raise RuntimeError("the log handler failed")
+
+        raising_handler = RaisingHandler(level=logging.WARNING)
+        bridge_logger = logging.getLogger(websocket_bridge.__name__)
+        bridge_logger.addHandler(raising_handler)
+        try:
+            with pytest.raises(RuntimeError, match="the log handler failed"):
+                bridge.watch_stop_in_flight(AnsweredStopCall())
+        finally:
+            bridge_logger.removeHandler(raising_handler)
+        assert stops_in_flight_of(bridge) == 0
 
     def test_close_waits_for_a_stop_that_waits_for_a_command_thread(
         self, no_threads_left_behind

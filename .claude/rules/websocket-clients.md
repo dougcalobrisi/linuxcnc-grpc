@@ -157,6 +157,32 @@ paths:
     registered, nothing is sent). Only `_lock` is checked; the other locks still hang. No
     code takes `_lock` twice. `close()` on the sender thread (a `__del__` the GC runs there)
     keeps its early return in the flush.
+    **The same guard on every call** (`_start_call`'s first statement, outside its `try`,
+    before the request is serialized): a call (`call_unary`, `call_stream`, every stub
+    method, a stop included) made on a thread that holds `_lock` raises `RuntimeError`
+    ("... called from code that interrupted the client ... Set a flag there ...") and makes
+    nothing. Without it the reentrant lock let a handler's stop past the lock: it then waited
+    in `_wait_until_start_sent` for a sender that needs `_lock` to hand it over, so it hung
+    (no timeout) or got `DEADLINE_EXCEEDED` with nothing sent, the stop going out only after
+    the handler returned. The class docstring and the docs say: do not use the client from a
+    signal handler, `__del__` or a finalizer; set a flag and act on it in the main loop
+    (`TestACallFromASignalHandler`: a stop and a stream from a handler that interrupted a
+    stop's `_start_call` at its `put`; the handler's call raises, registers nothing, and the
+    interrupted stop is sent once by the `with` exit).
+  - **Known limits, documented (class docstring, websocket.md, CHANGELOG Known issues), not
+    fixed:**
+    - Two `KeyboardInterrupt`s at exact points between a stop's registration and its
+      queueing (the `put`, then the recovery's) leave it registered with its frame and in no
+      queue. The sender looks at the registry only at the flush marker, so while the client
+      stays in use the stop is not sent; `close()` (or the collection of a dropped client)
+      sends it. Advice: after a `KeyboardInterrupt`, close the client.
+    - A client dropped without `close()` whose socket stays stalled can lose stops already
+      handed to its writer when the canceller's handshake ends the connection: there is no
+      caller and no reader left to tell. Advice: close clients explicitly (`with`).
+    - Two interrupts inside `close()` itself (one in its setup, a second inside
+      `_abort_close` before the socket is shut down) can leave the client half-closed: calls
+      refused, socket open, threads running, until `close()` is called again (which then
+      finishes the teardown).
   - `WebSocketRpcError(code, details, reason="")` with a `grpc.StatusCode`; `reason` is
     `CallEnd.reason`, and errors the client makes itself have `""`. The final status of a
     call is a 3-tuple `(code, details, reason)` (`_PendingCall.finish`). Not a
@@ -306,8 +332,21 @@ paths:
          `written` is True once every entry queued under the ticket so far was written, never
          for a ticket with nothing queued or one withdrawn. Returns at once when the writer
          stops.
-      At the deadline with stops unwritten: one WARNING ("N stop(s) were not written to the
-      connection within 5.0 s of close(); closing drops them"). Then the handshake as before.
+      **The deadline ends the hand-overs:** after it nothing more is handed to the writer.
+      `_wait_for_room_for_stop` returns False once it has passed (a wait of 0 s would still
+      succeed while there is room), and `_hand_over_if_wanted` looks again under `_lock`
+      right before it marks a stop handed over (a stop whose room was reserved just before
+      the deadline is left too, and its reservation released). Such a stop stays registered
+      with its frame and is reported "not sent" when the connection ends.
+      At the deadline with stops unwritten: one WARNING that tells the two kinds apart, so it
+      never calls a stop dropped that may still go out ("N stop(s) were not written to the
+      connection within 5.0 s of close(): A not handed to the connection's writer, which are
+      not sent, and B waiting in the writer, which may still be written while the connection
+      closes"); a stop the writer holds can still be written during the closing handshake,
+      and only one not written before the connection ends gets "This stop was not sent".
+      `test_nothing_is_handed_over_once_the_flush_deadline_has_passed` (the deadline passing
+      before the room wait and between the reservation and the hand-over). Then the
+      handshake as before.
       An interrupt anywhere in `close()` aborts it (above). Called from the sender thread (a
       finalizer of something else),
       it does not wait. A call made once `_closing` is set is refused `UNAVAILABLE` "The
@@ -322,8 +361,20 @@ paths:
       `_send_next_queued_start`, `_hand_over_registered_stops` and, without a deadline,
       `_send_stop_of_a_dropped_client`. `sendall` fails the whole writer past the cap and
       `_stop_writing` drops every stop handed over before, so a flush must never pass it;
-      the 1 MiB reserve is kept for cancels, pongs and the close frame (none comes before
-      the flush deadline), the only writes between the look and the hand-over. Invariant:
+      the 1 MiB reserve is kept for cancels, pongs and the close frame. **The look and the
+      room are one step** (`QueuedWriteSocket.reserve_room`, see websocket-bridge.md "Write
+      tickets"): every stop, before and after close() and in the dropped-client path,
+      reserves its payload plus `_CLIENT_FRAME_OVERHEAD_BYTES` (14: header, extended length,
+      mask; no compression) under its own `WriteTicket` in the lock hold of the look, sends
+      inside `ticketed_writes` of that ticket, and releases what is left in a `finally`
+      (`_hand_over_stop_when_there_is_room`, `_send_stop_of_a_dropped_client`). Cancels and
+      pongs written meanwhile count the reservation, so they can use up the reserve but the
+      stop is never the write that crosses the cap. Before, the look and the enqueue were
+      separate and concurrent cancels could push the stop over the cap, which dropped the
+      whole queue, earlier stops included
+      (`test_writes_made_while_a_stop_is_handed_over_cannot_make_it_cross_the_cap`: a cap cut
+      to ten stops, another thread sending cancels between the reservation and the
+      hand-over until the cap is all but reached). Invariant:
       a frame is at most `max_message_bytes`, so the limit is at least `SEND_BUFFER_BYTES`
       and every stop fits once the queue drains. A stop with no room by the deadline is left
       registered and reported "not sent" when the connection ends (and counted in the

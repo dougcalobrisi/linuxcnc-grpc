@@ -216,7 +216,10 @@ STOP_ANSWER_WAIT_SECONDS = 12.0
 # The stops handed on and not yet answered are not bounded: no stop is ever
 # refused, delayed or dropped for their number. Each holds tens of KiB in the
 # bridge (and about as much in the server) until the server answers it. A
-# WARNING is logged each time their number reaches another multiple of this.
+# WARNING is logged when their number reaches a multiple of this above the
+# last one warned about; that last one is lowered only once the number has
+# fallen a whole step below it (after the first warning, at 1,000: once
+# every stop has been answered).
 STOPS_IN_FLIGHT_WARNING_STEP = 1000
 
 # Pause after a failed accept(), so a failure that persists (no file
@@ -348,8 +351,8 @@ class WriteTicket:
     """
 
     __slots__ = (
-        "expires_at", "queued_entry_count", "transmission_begun", "withdrawn",
-        "written_entry_count",
+        "expires_at", "queued_entry_count", "reserved_bytes", "transmission_begun",
+        "withdrawn", "written_entry_count",
     )
 
     def __init__(self, expires_at: float | None = None):
@@ -364,6 +367,9 @@ class WriteTicket:
         self.withdrawn = False
         # How many of them the writer has written to the socket, whole.
         self.written_entry_count = 0
+        # Room kept for what is still to be queued under the ticket
+        # (`QueuedWriteSocket.reserve_room`).
+        self.reserved_bytes = 0
 
     @property
     def written(self) -> bool:
@@ -400,6 +406,13 @@ class QueuedWriteSocket:
     Callers that can wait use `wait_for_room()` before they send. What
     `websockets` sends by itself (pongs, a close frame) and what must not
     wait is queued at once; `max_pending_bytes` bounds the queue for those.
+
+    A caller that must not be the write that crosses `max_pending_bytes`
+    reserves its room with `reserve_room(ticket, ...)` instead and sends
+    inside `ticketed_writes(ticket)`: the check and the reservation are made
+    in one hold of the socket's lock, every other write counts the room
+    reserved, and the reserved write takes from it. `release_reserved_room`
+    gives back what was not used.
 
     What is queued can be taken back until the writer gets to it: a thread
     sends inside `ticketed_writes(ticket)`, and `withdraw(ticket)` then
@@ -450,6 +463,9 @@ class QueuedWriteSocket:
         # (bytes, the WriteTicket they were queued under or None) or _HALF_CLOSE.
         self._queued_writes = collections.deque()
         self._pending_bytes = 0
+        # Room reserved with `reserve_room` and not used or given back yet.
+        # Counted with `_pending_bytes` against `max_pending_bytes`.
+        self._reserved_bytes = 0
         # The ticket of each thread that is inside `ticketed_writes`.
         self._ticket_of_thread = threading.local()
         # When the peer last took a byte or, if nothing was waiting, when
@@ -553,11 +569,20 @@ class QueuedWriteSocket:
                 return
             if self._stopped:
                 raise BrokenPipeError(errno.EPIPE, "the connection's writer has stopped")
+            # What the ticket reserved is already counted in
+            # `_reserved_bytes`: that part of `data` does not count again.
+            reserved_for_this_write = 0
+            if write_ticket is not None:
+                reserved_for_this_write = min(len(data), write_ticket.reserved_bytes)
             queue_is_full = (
                 self._max_pending_bytes is not None
-                and self._pending_bytes + len(data) > self._max_pending_bytes
+                and self._pending_bytes + self._reserved_bytes
+                + len(data) - reserved_for_this_write > self._max_pending_bytes
             )
             if not queue_is_full:
+                if reserved_for_this_write:
+                    write_ticket.reserved_bytes -= reserved_for_this_write
+                    self._reserved_bytes -= reserved_for_this_write
                 if not self._pending_bytes:
                     self._progress_at = time.monotonic()
                 self._queued_writes.append((bytes(data), write_ticket))
@@ -579,24 +604,69 @@ class QueuedWriteSocket:
         each wait; when it returns True the wait ends. Whoever makes it True
         calls `wake_room_waiters()` afterwards.
 
+        Room reserved with `reserve_room` counts as waiting.
+
         Returns False if nothing will be written any more, if the time passed
         first, or if `stop_waiting` ended the wait; `is_stopped` tells the
         first apart.
         """
         wait_ends_at = None if timeout_seconds is None else time.monotonic() + timeout_seconds
         with self._state:
-            while not self._stopped and self._pending_bytes > room_limit_bytes:
-                if stop_waiting is not None and stop_waiting():
-                    return False
-                if wait_ends_at is None:
-                    self._state.wait()
-                    continue
-                seconds_left = wait_ends_at - time.monotonic()
-                if seconds_left <= 0:
-                    return False
-                # A longer single wait raises OverflowError.
-                self._state.wait(min(seconds_left, threading.TIMEOUT_MAX))
-            return not self._stopped
+            return self._wait_for_room_locked(room_limit_bytes, wait_ends_at, stop_waiting)
+
+    def reserve_room(self, write_ticket: WriteTicket, byte_count: int, room_limit_bytes: int,
+                     timeout_seconds: float | None = None, stop_waiting=None) -> bool:
+        """
+        Wait as `wait_for_room` does, and once there is room keep
+        `byte_count` bytes of it for what the calling thread then sends inside
+        `ticketed_writes(write_ticket)`, in the same hold of the socket's
+        lock. Those writes take from the reservation and do not fail the
+        socket for its size; every other write counts it against
+        `max_pending_bytes`. So between the look and the send nothing else
+        can take the room. Room is only kept where it fits under
+        `max_pending_bytes` together with everything else waiting or
+        reserved.
+
+        The caller gives back what is left with `release_reserved_room`,
+        whatever happens. Returns whether the room was reserved (False as
+        for `wait_for_room`).
+        """
+        wait_ends_at = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+        if self._max_pending_bytes is not None:
+            room_limit_bytes = min(room_limit_bytes, self._max_pending_bytes - byte_count)
+        with self._state:
+            if not self._wait_for_room_locked(room_limit_bytes, wait_ends_at, stop_waiting):
+                return False
+            write_ticket.reserved_bytes += byte_count
+            self._reserved_bytes += byte_count
+            return True
+
+    def release_reserved_room(self, write_ticket: WriteTicket) -> None:
+        """Give back what `write_ticket` reserved and did not use. May run more than once."""
+        with self._state:
+            if write_ticket.reserved_bytes:
+                self._reserved_bytes = max(0, self._reserved_bytes - write_ticket.reserved_bytes)
+                write_ticket.reserved_bytes = 0
+                self._state.notify_all()
+
+    def _wait_for_room_locked(self, room_limit_bytes: int, wait_ends_at: float | None,
+                              stop_waiting) -> bool:
+        """`wait_for_room` with `_state` held and the end as a `time.monotonic()` value."""
+        while (
+            not self._stopped
+            and self._pending_bytes + self._reserved_bytes > room_limit_bytes
+        ):
+            if stop_waiting is not None and stop_waiting():
+                return False
+            if wait_ends_at is None:
+                self._state.wait()
+                continue
+            seconds_left = wait_ends_at - time.monotonic()
+            if seconds_left <= 0:
+                return False
+            # A longer single wait raises OverflowError.
+            self._state.wait(min(seconds_left, threading.TIMEOUT_MAX))
+        return not self._stopped
 
     def wait_until_written(self, write_tickets, timeout_seconds: float | None) -> bool:
         """
@@ -710,6 +780,7 @@ class QueuedWriteSocket:
             self.stalled = stalled
             self._queued_writes.clear()
             self._pending_bytes = 0
+            self._reserved_bytes = 0
             self._state.notify_all()
             return True
 
@@ -2293,6 +2364,12 @@ class WebSocketBridge:
                 self._stops_in_flight_warned_at = (
                     stops_in_flight // STOPS_IN_FLIGHT_WARNING_STEP * STOPS_IN_FLIGHT_WARNING_STEP
                 )
+        # Runs at once, in this thread, if the call is over already. Before
+        # the warning, so that a log handler that raises cannot leave an
+        # answered stop in `_stops_in_flight` (close() would wait for it).
+        stop_grpc_call.add_done_callback(
+            functools.partial(self._forget_stop_in_flight, stop_grpc_call)
+        )
         if warn_now:
             # Logged outside the lock.
             logger.warning(
@@ -2302,10 +2379,6 @@ class WebSocketBridge:
                 "sends stops faster than LinuxCNC takes them",
                 stops_in_flight,
             )
-        # Runs at once, in this thread, if the call is over already.
-        stop_grpc_call.add_done_callback(
-            functools.partial(self._forget_stop_in_flight, stop_grpc_call)
-        )
 
     def _forget_stop_in_flight(self, stop_grpc_call, finished_grpc_call=None) -> None:
         """Called by gRPC when a stop has ended, in a thread all calls share."""

@@ -241,12 +241,18 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
       process has less memory.
     - **`STOPS_IN_FLIGHT_WARNING_STEP` (1000):** `watch_stop_in_flight` logs one WARNING
       (outside `_lock`) each time `len(_stops_in_flight)` reaches the next multiple above
-      `_stops_in_flight_warned_at`; `_forget_stop_in_flight` lowers that only once the
-      number is a whole step below it, so a number that goes up and down around a multiple
-      does not warn at every answer. The text names the count, "tens of KiB" each, and the
-      causes (a stopped task, a client sending stops faster than LinuxCNC takes them).
+      `_stops_in_flight_warned_at`; `_forget_stop_in_flight` lowers that (to the multiple
+      at or below the number) only once the number is a whole step below it, so a number
+      that goes up and down around a multiple does not warn at every answer. In practice:
+      after the first warning, at 1,000, the next comes at 2,000, and 1,000 warns again
+      only after every stop has been answered (0); a number that falls to 1 and climbs back
+      to 1,000 does not warn again. The text names the count, "tens of KiB" each, and the
+      causes (a stopped task, a client sending stops faster than LinuxCNC takes them). The
+      done callback is added before the WARNING is logged, so a log handler that raises
+      cannot leave an answered stop in `_stops_in_flight` (close() would wait for it).
       `test_a_warning_is_logged_every_thousand_stops_in_flight` (step 3),
-      `test_the_warning_is_rearmed_only_a_whole_step_below`.
+      `test_the_warning_is_rearmed_only_a_whole_step_below`,
+      `test_a_log_handler_that_raises_leaves_no_answered_stop_in_flight`.
     - **TCP backpressure was rejected** (stop reading a connection with N unanswered
       stops): measured with websockets 17.4 (`ping_interval = ping_timeout = 1`), a sync
       handler that stops calling `recv()` while 100 messages arrive has its connection
@@ -619,7 +625,16 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   than `limit` bytes wait, for at most `timeout_seconds` (None: no limit), and returns
   False on a stopped writer, a timeout, or once `stop_waiting()` (asked under the writer's
   lock before each wait; whoever makes it true calls `wake_room_waiters()`) is true
-  (`is_stopped` tells the first apart).
+  (`is_stopped` tells the first apart). **Reserved room** (`reserve_room(ticket, byte_count,
+  limit, ...)`, `release_reserved_room(ticket)`, `WriteTicket.reserved_bytes`,
+  `_reserved_bytes`): the same wait, and in the same lock hold `byte_count` is kept for what
+  the thread then sends under `ticket`, capped so that waiting plus reserved never exceeds
+  `max_pending_bytes`. Every other `sendall`, and every room wait, counts reserved bytes as
+  waiting; a write under the ticket takes from its reservation and is not checked for that
+  part. So a write that reserved its room can never be the one that crosses the cap (which
+  fails the socket and drops the whole queue). The holder releases in a `finally`; a leaked
+  reservation would shrink the room for good. `_stop_writing` clears it. Used by the Python
+  client for its stops; the bridge reserves nothing, so `_reserved_bytes` stays 0 there.
 - **Slow and stalled clients**: a client that takes no byte for `write_stall_timeout_seconds`
   (`WRITE_STALL_TIMEOUT_SECONDS`, 30.0) while bytes wait is disconnected: `on_stall`
   (`_end_after_write_stall`) logs "took no data for 30.0 s" and ends the connection, and the

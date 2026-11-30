@@ -538,7 +538,9 @@ with.
   LinuxCNC's task does not answer is about 5 seconds per message written
   ahead of it. A client that sends stops faster than LinuxCNC takes them, or
   a LinuxCNC task that has stopped, therefore makes the memory of both grow;
-  the bridge logs a WARNING every 1,000 unanswered stops. Do not send stops
+  the bridge logs a WARNING when their number reaches 1,000, 2,000 and so on
+  (a number warned about warns again only after the count has fallen 1,000
+  below it: 1,000 once every stop has been answered). Do not send stops
   in a loop: send one and read its answer. They count towards the 256: with
   256 unanswered stops, that connection's other commands are refused until
   one is answered, and further stops still go. A gRPC client can do the same
@@ -818,15 +820,19 @@ module raises `ModuleNotFoundError` with the command to install it
   has passed. An interrupt anywhere in `close()` (a second Ctrl+C) shuts the
   socket down at once, ends the client's threads and is raised; the stops
   not yet written are reported as not sent, and a later `close()` returns
-  at once.
-- **Do not call `close()` from a signal handler**, a `__del__` method or a
-  weakref finalizer: anything that can run in the middle of the client's own
-  code on the same thread. `close()` waits for the client's threads, which
-  may need a lock the interrupted code holds, and it would hang. Either
-  raise from the handler (`raise KeyboardInterrupt`, `sys.exit(...)`;
-  Python's default Ctrl+C handler already raises) and let the `with` block
-  or a `finally` call `close()`, or set a flag and act on it in the main
-  loop. A `close()` that finds its thread inside the client's lock raises
+  at once. A further interrupt that lands in that shutdown itself can leave
+  the client half-closed (calls refused, the connection still open, its
+  threads running): call `close()` again.
+- **Do not use the client from a signal handler**, a `__del__` method or a
+  weakref finalizer: no call, no stop, no `close()`. These run in the middle
+  of the client's own code on the same thread, which may hold a lock the
+  client's threads need: a call made there waits for them, so a stop sent
+  from a handler could go out only after the handler returned, or never,
+  and `close()` would hang. Set a flag in the handler and act on it in the
+  main loop (send the stop there), or raise from the handler (`raise
+  KeyboardInterrupt`, `sys.exit(...)`; Python's default Ctrl+C handler
+  already raises) and let the `with` block or a `finally` call `close()`. A
+  call or `close()` that finds its thread inside the client's lock raises
   `RuntimeError` and changes nothing (raised from a handler, that unwinds
   the interrupted call, and the `with` block then closes the client); this
   check covers the most common case only. A stop being made when the
@@ -835,9 +841,11 @@ module raises `ModuleNotFoundError` with the command to install it
   no variable, stub or stream) closes its connection when it is garbage
   collected, as a gRPC channel does, and its threads end. It sends the stops
   it still has queued first, as `close()` does. That is a fallback: call
-  `close()` or use `with`, which also waits for the threads. A program that
-  exits without either loses what is still queued: end the program through
-  `close()` or the `with` block.
+  `close()` or use `with`, which also waits for the threads. A dropped client
+  whose connection takes no data can lose stops it had already handed to the
+  connection, and nobody is told (there is no caller and no reader left). A
+  program that exits without either loses what is still queued: end the
+  program through `close()` or the `with` block.
 - If the client's own reader thread fails, the client closes the connection
   with code 1011 and every call fails with `UNAVAILABLE` ("... the client's
   reader thread failed (...)"); the error is logged. On that, and on a frame
@@ -911,9 +919,13 @@ module raises `ModuleNotFoundError` with the command to install it
   after. A stop is written whole after whatever the connection was already
   writing (up to 1 MiB of other requests and one message of up to about
   11 MiB, such as an upload): over a slow link that can take longer than the
-  5 seconds; send stops on a second client then. A stop that is not written
-  by then (or not handed over for lack of room) is dropped, its caller is
-  told "This stop was not sent", and the client logs one warning.
+  5 seconds; send stops on a second client then. Nothing more is handed to
+  the connection once the 5 seconds have passed, and the client logs one
+  warning for the stops not written by then. It counts apart those it never
+  handed over, which are not sent, and those the connection still holds,
+  which may still be written while the connection closes. A stop not
+  written before the connection ends is reported to its caller as "This
+  stop was not sent".
 
   A stop is not sent only when the connection ends before it was written
   (the server closed it or stopped taking data, or `close()` gave up on it).
@@ -928,7 +940,11 @@ module raises `ModuleNotFoundError` with the command to install it
   either ("The client is closing the WebSocket connection. This stop was not
   sent"). A `KeyboardInterrupt` that lands before the client has registered
   the stop means the call was never made, as one a line before the call
-  would; once it is registered, it is sent. A stop with `timeout=0` is sent too
+  would; once it is registered, it is sent. One limit: two interrupts at
+  exact points between the stop's registration and its queueing (a second
+  Ctrl+C during the recovery from the first) can leave the stop registered
+  and not sent while the client stays in use; `close()` sends it. After a
+  `KeyboardInterrupt`, close the client. A stop with `timeout=0` is sent too
   (the bridge applies no deadline to a stop); its caller is treated like any
   caller whose deadline has passed: `DEADLINE_EXCEEDED` "... it is still
   sent ..." at once if the request is not yet with the connection, otherwise
