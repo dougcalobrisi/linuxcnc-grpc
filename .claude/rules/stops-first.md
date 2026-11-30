@@ -9,6 +9,8 @@ paths:
   - "tests/test_command_scheduler.py"
   - "tests/test_call_budget.py"
   - "tests/test_e2e.py"
+  - "src/linuxcnc_grpc/command_helper*.py"
+  - "tests/test_command_helper.py"
 ---
 
 **Stops first (`command_scheduler.py`, `_send_stop`, `_send_holding_the_turn(for_a_stop=True)`,

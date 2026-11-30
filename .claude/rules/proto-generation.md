@@ -5,6 +5,7 @@ paths:
   - "packages/node/**"
   - "packages/python/**"
   - "packages/go/**"
+  - "packages/rust/**"
 ---
 
 **Node.js browser files (second ts-proto run)**: the generated `linuxcnc.ts` and `hal.ts`

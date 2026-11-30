@@ -151,19 +151,19 @@ A reference like `see "Command helper process"` names a section title listed her
 | `server-concurrency.md` | Thread Safety, Streaming waits | all server modules |
 | `health-service.md` | Health service | `health_service.py`, `server.py` |
 | `commands.md` | Command Dispatch, Spindle commands, No mode or teleop switching, Deprecated `AutoCommand`, Command Response Semantics, Command Identification (`linuxcnc_serial`), A command LinuxCNC did not take, Latest Dispatch Tracking, LinuxCNC version | `linuxcnc_service.py`, `linuxcnc.proto` |
-| `command-helper.md` | Command helper process (protocol, lifecycle, helper lost, serial baseline, `acknowledged`, `not_sent`, rule 0, reason metadata) | `command_helper*.py`, `linuxcnc_service.py` |
-| `stops-first.md` | Stops first: the measured facts, the turn scheduler, the hold after a stop, stop answers, `stops_not_taken`, the command pool and the worker budget (`call_budget.py`), the stops-first e2e tests | `command_scheduler.py`, `call_budget.py`, `linuxcnc_service.py`, `server.py` |
-| `status-stall.md` | A task stopped while it holds a buffer (the semaphore mechanism, the private NML copy and its read timeouts, `--status-read-timeout`, `status-unreadable`, replacing the status and error channels) | `nml_file.py`, `linuxcnc_service.py`, `server.py` |
+| `command-helper.md` | Command helper process (protocol, lifecycle, helper lost, serial baseline, `acknowledged`, `not_sent`, rule 0, reason metadata) | `command_helper*.py`, `linuxcnc_service.py`, `__init__.py` |
+| `stops-first.md` | Stops first: the measured facts, the turn scheduler, the hold after a stop, stop answers, `stops_not_taken`, the command pool and the worker budget (`call_budget.py`), the stops-first e2e tests | `command_scheduler.py`, `call_budget.py`, `command_helper*.py`, `linuxcnc_service.py`, `server.py` |
+| `status-stall.md` | A task stopped while it holds a buffer (the semaphore mechanism, the private NML copy and its read timeouts, `--status-read-timeout`, `status-unreadable`, replacing the status and error channels) | `nml_file.py`, `linuxcnc_instance.py`, `linuxcnc_service.py`, `server.py` |
 | `connection-lifecycle.md` | Starting without LinuxCNC (poisoned process, LinuxCNC's semaphores, the three "gone" triggers, instance watch, admission gate, stops, `close()`, `create_server`, `serve()` signal handling), Connecting | `linuxcnc_service.py`, `server.py`, `linuxcnc_instance.py` |
 | `wait-complete.md` | WaitComplete (rules 0-4), Targeted wait | `linuxcnc_service.py` |
-| `error-channel.md` | Errors (`error_broker.py`): modes, the `auto` default and how it decides | `error_broker.py` |
+| `error-channel.md` | Errors (`error_broker.py`): modes, the `auto` default and how it decides | `error_broker.py`, `linuxcnc_service.py` |
 | `input-validation.md` | Input Validation | `linuxcnc_service.py` |
 | `file-rpcs.md` | File Management RPCs, ReadFile, ResolveFile | `linuxcnc_service.py` |
-| `status-and-config.md` | INI settings (one read per connection, not in cycle), GetMachineConfig, GetServerInfo, Status mapper | `linuxcnc_mapper.py`, `machine_config.py` |
+| `status-and-config.md` | INI settings (one read per connection, not in cycle), GetMachineConfig, GetServerInfo, Status mapper | `linuxcnc_mapper.py`, `machine_config.py`, `linuxcnc_service.py`, the mock server and client tests |
 | `hal-service.md` | HAL service | `hal_service.py`, `hal_mapper.py` |
 | `websocket-bridge.md` | WebSocket bridge: proxy design, envelope, handshake, close codes, admission and limits (stops never refused), `CallEnd.reason`, threads, sending, `QueuedWriteSocket`, `close()`, sizes, origins, server wiring, optional extra, `uv.lock` | `websocket_bridge.py`, `server.py`, `websocket.proto` |
 | `websocket-clients.md` | Python client, Browser client, Browser codegen, Mock server, e2e | `websocket_client.py`, `packages/node/src/browser/` |
-| `tests.md` | Tests and servicer threads, Tests for a stopped task holding a buffer, Mock server ports, Tests and helper processes | `tests/` |
+| `tests.md` | Tests and servicer threads, Tests for a stopped task holding a buffer, Mock server ports, Tests and helper processes | `tests/`, the Go, Node and Rust client tests |
 | `proto-generation.md` | Node.js browser files (second ts-proto run), Node.js 64-bit integers, Generated Code Locations | `proto/`, `generate-protos.sh`, `packages/` |
 | `release-and-ci.md` | Scripts, Building/Publishing Packages, Version Management, CI/CD (job structure, caching), Dependency updates, Releasing | `scripts/`, `.github/`, lock files |
 
@@ -172,16 +172,18 @@ A reference like `see "Command helper process"` names a section title listed her
 Each is stated in full, with the measurements behind it, in the file named.
 - **Measured, do not "simplify".** Much of the server's behaviour was measured on the
   LinuxCNC 2.9 simulator. Do not change anything marked measured without measuring again.
-- **Lock order:** command lock first, then state lock, never the reverse. Never send to
-  LinuxCNC, and never wait, while holding the state lock (`server-concurrency.md`,
-  `health-service.md`).
+- **Locks:** the order is turn (command lock), state lock, dispatch lock, scheduler mutex.
+  No holder of the turn reads the status or takes the state lock; a connect takes the state
+  lock first and only *tries* for the turn. Never send to LinuxCNC while holding the state
+  lock. The health servicer never sends or waits while holding its own lock
+  (`server-concurrency.md`, `health-service.md`).
 - **A client must always be able to stop.** Never refuse a stop over a field it does not
-  use; stops take the next turn ahead of waiting commands and are never dropped, and no
-  bridge limit refuses one;
-  `only_stops_things` in `stop_commands.py` is the one list of stop commands (the servicer
-  and the bridge both use it) and `_reason_not_to_send` the one place a command is refused
-  before it is sent (`input-validation.md`, `stops-first.md`, `command-helper.md`, `connection-lifecycle.md`,
-  `websocket-bridge.md`).
+  use; stops take the next turn ahead of waiting commands, a stop waiting for its turn is
+  not withdrawn (a gone client or shutdown does not refuse it), and no bridge limit refuses
+  one; `only_stops_things` in `stop_commands.py` is the one list of stop commands (the
+  servicer and the bridge both use it) and `_reason_not_to_send` the one place a command is
+  refused for shutdown, a gone client or a gone LinuxCNC (`input-validation.md`,
+  `stops-first.md`, `command-helper.md`, `connection-lifecycle.md`, `websocket-bridge.md`).
 - **An example must not take a machine out of E-stop** (`examples.md`).
 - **`SendCommand`'s `RCS_DONE` means "dispatched", not "finished"**, and
   `CommandResponse.serial` is never LinuxCNC's serial. **WaitComplete ignores
@@ -190,7 +192,8 @@ Each is stated in full, with the measurements behind it, in the file named.
 - **No NML channel object this software creates is ever destroyed**; a process that holds
   one ends with `os._exit` or keeps it pinned ("LinuxCNC's semaphores",
   `connection-lifecycle.md`).
-- **Nothing reconnects once connected, by decision; the instance watch only stops**
+- **No background thread reconnects, by decision; the instance watch only stops.** The one
+  reconnect is the RPC-side `_reconnect` of GetStatus and StreamStatus
   (`connection-lifecycle.md`). **No mode or teleop switching, by decision** (`commands.md`).
 - **The WebSocket bridge is a proxy to the gRPC port**, never a second front end to the
   servicers (`websocket-bridge.md`).

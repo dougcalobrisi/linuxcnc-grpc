@@ -7,6 +7,8 @@ paths:
   - "tests/test_status_stall.py"
   - "tests/fixtures/**"
   - "tests/test_e2e.py"
+  - "src/linuxcnc_grpc/linuxcnc_instance.py"
+  - "tests/test_linuxcnc_instance.py"
 ---
 
 **A task stopped while it holds a buffer** (`nml_file.py`, `_poll_status`,

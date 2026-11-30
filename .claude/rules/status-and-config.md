@@ -8,6 +8,10 @@ paths:
   - "tests/test_ini_settings.py"
   - "tests/test_connection.py"
   - "proto/linuxcnc.proto"
+  - "tests/mock_server.py"
+  - "client_test.go"
+  - "packages/rust/tests/**"
+  - "packages/node/src/__tests__/**"
 ---
 
 **INI settings (`IniSettings`, `_read_ini_values`, `_admitted_ini_read`, `machine_is_in_cycle`,

@@ -5,6 +5,7 @@ paths:
   - "src/linuxcnc_grpc/command_helper*.py"
   - "tests/test_command_helper.py"
   - "tests/helper_stand_in/**"
+  - "src/linuxcnc_grpc/__init__.py"
 ---
 
 **Command helper process (`command_helper.py`, `command_helper_process.py`)**. Measured on
@@ -207,7 +208,7 @@ the LinuxCNC 2.9.4 simulator (Debian's `linuxcnc-uspace` 2.9.4 package; CI's e2e
   serial between the two. If `_signed_serial_difference(echo_before, serial) >= 0` the status
   is not that of the LinuxCNC that took the command: `acknowledged` stays unset, an error
   names both numbers, the serial is recorded but not added to `_issued_linuxcnc_serials`
-  (`accept_for_targeted_waits=False`), and LinuxCNC is declared gone (trigger 1 below).
+  (`accept_for_targeted_waits=False`), and LinuxCNC is declared gone (trigger 1 in `connection-lifecycle.md`).
   Measured with an embedding server across a restart: stale status echo 9, the new helper got
   serials 1, 2, 3 from the new LinuxCNC; before the check `acknowledged` was true and a
   targeted WaitComplete answered `RCS_DONE` at once. An older read only makes the check weaker,

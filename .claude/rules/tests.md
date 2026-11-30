@@ -1,6 +1,9 @@
 ---
 paths:
   - "tests/**"
+  - "client_test.go"
+  - "packages/rust/tests/**"
+  - "packages/node/src/__tests__/**"
 ---
 
 **Tests and servicer threads**: every `LinuxCNCServiceServicer` whose error-channel mode is
