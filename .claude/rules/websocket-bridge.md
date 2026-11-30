@@ -618,8 +618,8 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   the same sum written out. `test_bridge_sizes_agree_with_the_server`
   (`tests/test_server_options.py`) pins both. Change them together.
 - **Origins: no list means no check (by decision).** The UI page is hosted elsewhere, so
-  there is no single origin to default to. The bridge logs a warning at `start()` when it
-  runs without a list. With `--websocket-origin` (`action="append"`, one origin per option),
+  there is no single origin to default to. The bridge logs a warning when it binds its port
+  (`bind()`, or `start()` without one before it) and has no list. With `--websocket-origin` (`action="append"`, one origin per option),
   `websockets` compares each value with the `Origin` header as an exact string, and `None`
   is added to the list so a request with no `Origin` header (a non-browser client) is
   accepted. An empty list means no check. Because of the open default, `websocket.md`,

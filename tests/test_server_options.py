@@ -886,7 +886,8 @@ def test_busy_websocket_port_ends_serve_with_the_real_bridge(server_module):
 
     assert serve_run.events == ["server.stop"]
     serve_run.grpc_server.start.assert_not_called()
-    assert set(threading.enumerate()) == threads_before
+    # Nothing of the bridge runs on (a thread of an earlier test may end).
+    assert set(threading.enumerate()) - threads_before == set()
 
 
 def test_bridge_is_bound_to_the_port_the_server_was_built_with(server_module):

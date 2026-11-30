@@ -3681,6 +3681,9 @@ class TestClientThatDoesNotRead:
         assert linuxcnc_servicer.command_rpcs_ended == [41]
         linuxcnc_servicer.release_blocked_waits.set()
         assert wait_until(lambda: sorted(linuxcnc_servicer.command_rpcs_ended) == [41, 42])
+        # Both handlers wake together; each records after it has looked.
+        assert wait_until(lambda: linuxcnc_servicer.held_commands_cancelled == [41])
+        time.sleep(0.1)
         assert linuxcnc_servicer.held_commands_cancelled == [41]
 
     def test_frames_sent_after_the_bridge_began_closing_start_nothing(

@@ -410,10 +410,12 @@ of this without re-measuring):
     includes the times above) while a stop sent through the bridge is unanswered. This one
     bounds how late the server stops, not how long motion can be started (from the rules
     of "Stops first", not measured in this arrangement): a stop that waits for its turn or
-    is being written is ahead of every command that is not a stop, and one whose call
-    returned without the task taking it holds them back (`STOP_NOT_TAKEN_MESSAGE`), so in
-    that time native clients' commands that are not stops are refused, not written. A stop
-    the task takes is answered, and the wait ends.
+    is being written is ahead of every command that is not a stop, so for as long as the
+    bridge waits for it no such command of a native client is written before it; the wait
+    ends when the stop's RPC is answered, and if the task had not taken the stop by then,
+    the stop hold refuses those commands from there on (`STOP_NOT_TAKEN_MESSAGE`). A
+    command queued behind a stop that the task does take is written right after it, as at
+    any other time.
   - **No total bound is claimed.** `close()` has joins without a timeout (the accepting
     thread, the dispatcher, the stream pool, each connection's writer), each of which ends
     once the sockets are shut and the channel is closed; if one hung, `server.stop` would
