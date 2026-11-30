@@ -107,7 +107,7 @@ except grpc.RpcError as error:
 Through the [WebSocket bridge](websocket.md) the same value arrives in
 `CallEnd.reason`, and both WebSocket clients expose it as `reason` on
 `WebSocketRpcError` (empty when there is none), see
-[Why LinuxCNC is unavailable](websocket.md#why-linuxcnc-is-unavailable-callendreason).
+[Why a call failed](websocket.md#why-a-call-failed-callendreason).
 
 ### GetStatus
 

@@ -50,8 +50,15 @@ same API over a WebSocket. The bridge is off unless you give it a port:
 
 ```bash
 pip install "linuxcnc-grpc[websocket]"
-linuxcnc-grpc --host 127.0.0.1 --websocket-port 8080 --websocket-origin http://cnc-ui.example.lan
+linuxcnc-grpc --host 127.0.0.1 --websocket-host 0.0.0.0 --websocket-port 8080 \
+  --websocket-origin http://cnc-ui.example.lan
 ```
+
+This keeps the gRPC port on `127.0.0.1` and opens the bridge to the LAN, for
+pages served from `http://cnc-ui.example.lan` (a browser on another machine
+has to reach the port). Without `--websocket-host` the bridge binds to the
+same address as `--host`, so with `--host 127.0.0.1` only a browser on the
+CNC machine itself could use it.
 
 The npm package has a browser client (`import { LinuxCNCWebSocketClient } from 'linuxcnc-grpc/browser'`),
 and the Python package has `linuxcnc_grpc.websocket_client`. See

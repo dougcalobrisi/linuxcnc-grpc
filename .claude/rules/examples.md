@@ -79,9 +79,11 @@ units per minute). The examples use 1.
 Python and Node also have `websocket_status`: one GetStatus and a few StreamStatus updates
 through the WebSocket bridge, read-only. The stream has a deadline (`--updates` x
 `--interval` + 5 s), and the example exits 1 if the stream ends or times out before all the
-updates arrived, so CI's smoke run cannot pass on a missing stream. Node gives up each call
-(GetStatus too) locally 1 s after its deadline, since its client has no timer, and refuses
-`--updates` x `--interval` above what `setTimeout` can wait (2^31-1 ms less the margins).
+updates arrived, so CI's smoke run cannot pass on a missing stream. The Node one keeps no
+timers of its own: the browser client gives a call up locally `LOCAL_DEADLINE_MARGIN_MS`
+(1 s) after its `timeoutMs`, so the example only passes `timeoutMs` (and a `signal` for
+Ctrl+C). It refuses `--updates` x `--interval` above `MAX_TIMEOUT_MS` (2^32 - 1, the
+largest `timeout_ms`) less the 5 s margin.
 Ctrl+C exits 0 at any point, also while connecting or closing (Python catches
 `KeyboardInterrupt` in `main`). It takes `--url`, which is required because the bridge has no
 default port. The Node one uses `linuxcnc-grpc/browser` and needs Node 22 for the global `WebSocket`.

@@ -36,7 +36,8 @@ The bridge is off unless the server is started with `--websocket-port`.
 ## Install
 
 The bridge needs the `websocket` extra, which adds the
-[`websockets`](https://websockets.readthedocs.io/) package (15.0 or newer):
+[`websockets`](https://websockets.readthedocs.io/) package (15.0 or newer,
+below 18):
 
 ```bash
 pip install "linuxcnc-grpc[websocket]"
@@ -92,30 +93,53 @@ cases, before it starts anything.
 How it runs:
 
 - The bridge forwards each call to the server's own gRPC port. When `--host`
-  is `0.0.0.0`, `::`, `[::]` or empty it connects to `127.0.0.1:<port>`;
-  otherwise to `<host>:<port>`, with an IPv6 address in brackets. With
+  is `0.0.0.0` or `[::]` it connects to `127.0.0.1:<port>`; otherwise to
+  `<host>:<port>`, with an IPv6 address in brackets. With
   `--port 0` it forwards to the port the server picked. A call through the
   bridge therefore behaves like a gRPC call: the same status codes and
   messages, the same validation, the same health status.
-- It starts after the gRPC server. If its port cannot be bound, the server
-  stops and exits with status 1. When the server stops, the bridge closes
-  first: it ends its WebSocket connections with close code 1001, cancels
-  their streams and waits up to 5 seconds for the unary calls it had already
-  handed on (a command among them). A command that only stops something
-  (E-stop, machine off, abort, pause, jog stop, spindle off) is not cancelled
-  after those 5 seconds: the bridge waits until the server has answered it,
-  at most 12 seconds from when it began closing, which is the time the
-  server takes when LinuxCNC's task does not answer (about 5 seconds for a
-  command being sent ahead of the stop and 5 for the stop itself) and a
-  margin. Then the gRPC server stops, with its own grace period of 5
-  seconds. So stopping normally takes up to about 5 seconds for the bridge,
-  or up to 12 while a stop sent through it has no answer yet, plus the
-  server's grace period.
+- Its port is bound before the gRPC server starts. If it cannot be bound
+  (in use, for example), the server exits with status 1 before it has
+  answered a single call, on either port. A client that connects in the
+  moment between the bind and the start waits and is served once the
+  bridge accepts.
+- When the server stops, the bridge closes first: it ends its WebSocket
+  connections with close code 1001, cancels their streams and `WaitComplete`
+  calls at once, and waits up to 5 seconds for the other unary calls it had
+  already handed on (a command among them). A command that only stops
+  something (E-stop, machine off, abort, pause, jog stop, spindle off) is not
+  cancelled after those 5 seconds: the bridge waits until the server has
+  answered it, at most 12 seconds from when it began closing, which is the
+  time the server takes when LinuxCNC's task does not answer (about 5
+  seconds for a command being sent ahead of the stop and 5 for the stop
+  itself) and a margin. Then the gRPC server stops, with its own grace
+  period of 5 seconds.
+- **Until the bridge has closed, the rest of the server runs as before the
+  stop was asked for.** Health still says `SERVING`, and gRPC clients can
+  still make calls, commands included, so a jog start or an MDI line a gRPC
+  client sends then is still carried out. How long that lasts:
+  - milliseconds when the bridge's connections have nothing in flight, or
+    only streams and `WaitComplete` calls;
+  - up to 3 seconds while a WebSocket client does not answer the closing
+    handshake;
+  - up to 5 seconds while a short unary call or a command that is not a
+    stop, handed on by the bridge, has no answer yet;
+  - up to 12 seconds while a stop sent through the bridge has no answer yet.
+    A command a gRPC client sends while that stop waits is not written to
+    LinuxCNC before it (stops go first).
+
+  Without the bridge, health turns `NOT_SERVING` and commands that are not
+  stops are refused within a fraction of a second of the signal.
 - Without `--websocket-origin` the server logs a warning at startup.
 - A client has 5 seconds to send its WebSocket handshake. At most 64
-  connections are open at once. The handshake of one more is answered with
-  HTTP 503 ("Too many WebSocket connections"); while 8 such refusals are
-  under way, a further connection is closed without an answer.
+  connections are open at once, handshakes under way included. The
+  handshake of one more is answered with HTTP 503 ("Too many WebSocket
+  connections"); while 8 such refusals are under way, a further connection
+  is closed without an answer. This is the one limit of the bridge that can
+  keep a stop out: a page that is not connected yet cannot send one while
+  64 other connections are open, however idle they are. Connections that
+  are already open, and the gRPC port, are not affected. Keep a stop that
+  does not depend on the bridge.
 
 ## Security
 
@@ -176,7 +200,8 @@ SSH tunnel, or run only on a trusted LAN.
 
 **Closing the page does not stop the machine.** However a connection ends
 (the page is closed, the network drops, the server stops, or the bridge
-closes it), the bridge cancels that connection's streams at once. A
+closes it), the bridge cancels that connection's streams and `WaitComplete`
+calls at once. A
 `LinuxCNCService.SendCommand` whose `start` it has already received has
 been handed on and is normally still carried out (see
 [When the connection ends](#when-the-connection-ends) for the exception).
@@ -184,7 +209,9 @@ Other unary calls it has received are carried out if the
 bridge gets to them within 5 seconds. Calls still running 5 seconds after
 the connection ended are cancelled, except a command that only stops
 something. So a jog command sent just before the
-page closed can still start the jog. A command LinuxCNC has been given
+page closed can still start the jog, also when it was still waiting for its
+turn on the server and is written to LinuxCNC seconds after the page had
+gone. A command LinuxCNC has been given
 carries on. Over a connection that drops, there is no telling which of the last frames arrived. A UI must send
 its own stop (a jog stop, an abort, an E-stop) and must not rely on
 disconnecting to stop anything. See
@@ -316,6 +343,13 @@ frame protocol, or the client stops taking data.
   LinuxCNC is not answering) is cancelled with the other calls and is then
   not sent. See
   [A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond).
+- **During those 5 seconds a command that is still waiting for its turn is
+  still sent** once its turn comes, even though the page that sent it has
+  gone: the server sees the bridge's call as still there. A jog start queued
+  behind a command LinuxCNC is slow to answer can therefore start the jog up
+  to 5 seconds after the page closed. (A gRPC client that goes away while
+  its command waits has that command refused unsent instead.) A stop sent
+  later, from any client, goes ahead of it.
 - A `SendCommand` that only stops something (E-stop, machine off, abort,
   pause, jog stop, spindle off) is never cancelled because its connection
   ended. The bridge leaves it with the server until the server has answered
@@ -332,7 +366,9 @@ frame protocol, or the client stops taking data.
   after the connection ended are cancelled.
 - A `cancel` frame received earlier, or the call's own deadline, still stops
   a call. The answers are lost.
-- Streams are cancelled at once.
+- Streams and `WaitComplete` calls are cancelled at once. Cancelling a
+  `WaitComplete` changes nothing on the machine: the command it waited for
+  runs on.
 - Nothing received after that point is acted on.
 
 So a stop sent just before a bad frame is still sent to LinuxCNC, and a client whose
@@ -352,6 +388,7 @@ carried out.
 | 1009 | | A message larger than the [size limit](#limits) |
 | 1011 | `keepalive ping timeout` | The client did not answer a ping within 20 seconds (sent by the `websockets` package) |
 | 1011 | `unsupported websockets version` | The server's `websockets` package does not work with the bridge; the server logs an error |
+| 1011 | `WebSocket bridge failure` | The bridge failed while reading the connection; the server logs the error. The connection ends as any other does (see [When the connection ends](#when-the-connection-ends)) |
 
 A client that stops reading is disconnected without a closing handshake
 (see [A client that reads slowly](#a-client-that-reads-slowly)); a browser
@@ -417,8 +454,10 @@ between gRPC versions.
 
 A page that makes many calls at once gets them answered a few at a time,
 with up to 64 calls of one connection waiting for their turn. The bridge
-limits what it forwards to the gRPC server, and none of its limits holds
-back a `SendCommand`. Its calls are calls of the gRPC server like any other
+limits what it forwards to the gRPC server, and none of its limits on calls
+holds back a `SendCommand` that only stops something. The one limit that can
+keep a stop out is the number of connections: a page that cannot connect
+cannot send one (see [Start the bridge](#start-the-bridge)). Its calls are calls of the gRPC server like any other
 client's, so the server's own limits apply to them as well (see
 [Thread Pool](server.md#thread-pool)): the server runs `SendCommand` on
 threads of its own, where it keeps two for stops, and it refuses a stream or
@@ -433,10 +472,10 @@ with.
 | Short calls waiting for their turn, per connection | 64 | The new call ends with `RESOURCE_EXHAUSTED` ("Too many calls of this connection are waiting in the WebSocket bridge (the limit is 64)"), answered 50 ms later |
 | Bytes of the requests waiting for their turn, per connection | the message size below (11,535,360 bytes); one request may always wait, whatever its size | The new call ends with `RESOURCE_EXHAUSTED` ("The requests of this connection that are waiting in the WebSocket bridge would take more than 11535360 bytes"), answered 50 ms later |
 | Streams and `WaitComplete` calls in flight, over all connections | 13 | The new call ends with `RESOURCE_EXHAUSTED` ("Too many streams and WaitComplete calls through the WebSocket bridge (the limit is 13)"), answered 50 ms later |
-| Streams in flight per connection | 4 | The new stream ends with `RESOURCE_EXHAUSTED` ("Too many streams on this connection (the limit is 4)") |
+| Streams and `WaitComplete` calls in flight per connection, counted together | 4 | The new call ends with `RESOURCE_EXHAUSTED` ("Too many streams and WaitComplete calls on this connection (the limit is 4)") |
 | `LinuxCNCService.SendCommand` calls per connection that gRPC has not answered yet | 256 | The new `SendCommand` ends with `RESOURCE_EXHAUSTED` ("Too many SendCommand calls on this connection (the limit is 256)"), unless it only stops something (E-stop, machine off, abort, pause, jog stop, spindle off): that is always forwarded |
 | Request of a `LinuxCNCService.SendCommand` | 64 KiB | The call ends with `RESOURCE_EXHAUSTED` and is not forwarded |
-| Request of `UploadFile` | the message size below | The connection is closed (1009) |
+| Request of `UploadFile` | the message size below | The connection is closed (1009). Both clients refuse such a request themselves (`RESOURCE_EXHAUSTED`, nothing sent), so the connection stays open |
 | Request of any other method | 256 KiB | The call ends with `RESOURCE_EXHAUSTED` and is not forwarded |
 | Size of one WebSocket message | 11 MiB + 1 KiB (11,535,360 bytes) | The bridge closes the connection with code 1009 |
 | Connections at once | 64 | The handshake is answered with HTTP 503 |
@@ -472,6 +511,14 @@ with.
   limit counts commands gRPC has not answered yet, not answers the
   client has not read, and never refuses a command that only stops
   something. (The HAL service's `SendCommand` is an ordinary short call.)
+- **Stops in flight are not bounded.** A connection can have any number of
+  stops waiting for the server's answer, and none is cancelled when the
+  connection ends. Each holds a little memory in the bridge and a call on the
+  server until it is answered, which while LinuxCNC's task does not answer is
+  about 5 seconds per message written ahead of it. They count towards the
+  256: with 256 unanswered stops, that connection's other commands are
+  refused until one is answered, and further stops still go. A gRPC client
+  can do the same on the gRPC port.
 - **Each stream and each `WaitComplete` holds one of the gRPC server's
   general worker threads (32 by default) for as long as it runs**, because
   the bridge forwards it as a gRPC call. The server allows 26 of them at
@@ -495,7 +542,10 @@ with.
   two waiting limits are answered 50 ms late**, so a client that answers
   every refusal with a new call does not keep the server busy with
   refusals. The other refusals are answered at
-  once.
+  once. A connection's answers are sent in order, so whatever is to be sent
+  after a delayed refusal on that connection, the answer to a stop included,
+  waits for it too, up to 50 ms. The stop itself is forwarded to the server
+  when it arrives; only its answer is late.
 - **Calls do not wait for each other once forwarded.** Every call is handed
   to the gRPC server when its `start` arrives (or, for a short call that
   waits, when its turn comes), and a `SendCommand` does not wait for a
@@ -612,7 +662,7 @@ LinuxCNC, and so on. These come from the bridge and the frame protocol:
 | `CANCELLED` | 1 | The client sent `cancel` for the call |
 | `DEADLINE_EXCEEDED` | 4 | `timeout_ms` passed, also while the call waited for its turn or before the bridge handed it on, or `timeout_ms` is 0 |
 | `RESOURCE_EXHAUSTED` | 8 | One of the call [limits](#limits) is reached, or the request is larger than the bridge forwards for its method. The message names the limit and its value |
-| `UNIMPLEMENTED` | 12 | `method` is not a method of `LinuxCNCService`, `HalService` or `grpc.health.v1.Health` |
+| `UNIMPLEMENTED` | 12 | `method` is not a method of `LinuxCNCService`, `HalService` or `grpc.health.v1.Health`. The message repeats at most 200 characters of the name |
 | `INTERNAL` | 13 | The bridge itself failed. The message starts with `WebSocket bridge failure` |
 
 A new call is checked in this order: `call_id` in use (which closes the
@@ -620,8 +670,8 @@ connection, see above), `timeout_ms` of 0 (`DEADLINE_EXCEEDED`), unknown
 method (`UNIMPLEMENTED`, "Unknown method: ..."), the request size for its
 method ("The request of N bytes is larger than the WebSocket bridge forwards
 for ... (the limit is N bytes)"), then the `SendCommand` limit for a
-`LinuxCNCService.SendCommand`, the stream limit of the connection for a
-stream, and last the bridge-wide limits: a stream or `WaitComplete` is
+`LinuxCNCService.SendCommand`, the connection's limit on streams and
+`WaitComplete` calls for one of those, and last the bridge-wide limits: a stream or `WaitComplete` is
 refused when 13 are running, and a short call waits for its turn (refused
 only when its connection already has 64 calls waiting, or their requests
 would take more than the message size). A call handed on at once whose
@@ -636,23 +686,34 @@ The clients also end calls themselves, without an `end` from the server:
 - `INTERNAL`: a response message that does not decode ("Could not decode a
   response message: ..."), or a unary call that ended OK without exactly one
   response message.
-- `RESOURCE_EXHAUSTED`: a stream whose reader fell too far behind, and in
-  the Python client a request too large to send.
-- `DEADLINE_EXCEEDED` (Python client): a request that could not be sent
-  before its timeout, or no answer one second after it.
+- `RESOURCE_EXHAUSTED`: a stream whose reader fell too far behind, or a
+  request too large to send.
+- `DEADLINE_EXCEEDED`: a request still waiting in the client to be sent when
+  its timeout passed ("Nothing was sent"; it is never sent), or no answer one
+  second after the timeout. In the browser client a stop is never withdrawn
+  this way (see [Browser client](#browser-client-typescript)).
 - `ABORTED` (browser client): a command taken out of the send queue by a
   stop queued after it.
 
-### Why LinuxCNC is unavailable: `CallEnd.reason`
+### Why a call failed: `CallEnd.reason`
 
-On the gRPC port the server marks its own `UNAVAILABLE` answers with the
-trailing metadata entry `linuxcnc-grpc-reason` (see
-[LinuxCNCService](api-reference.md#linuxcncservice)):
-`not-connected` while it waits for LinuxCNC, `linuxcnc-gone` once the
-LinuxCNC it was attached to has gone and the server is stopping. The bridge
-passes that value on in `CallEnd.reason`, for unary calls and streams alike,
-and both clients expose it as `reason` on `WebSocketRpcError`. No other
-metadata is passed on.
+On the gRPC port the server marks some of its own answers with the trailing
+metadata entry `linuxcnc-grpc-reason` (see
+[LinuxCNCService](api-reference.md#linuxcncservice)). The bridge passes that
+value on in `CallEnd.reason`, for unary calls and streams alike, and both
+clients expose it as `reason` on `WebSocketRpcError`. No other metadata is
+passed on. The values, and the status each comes with:
+
+| `reason` | Status | Meaning |
+|----------|--------|---------|
+| `not-connected` | `UNAVAILABLE` | The server is waiting for LinuxCNC |
+| `linuxcnc-gone` | `UNAVAILABLE` | The LinuxCNC the server was attached to has gone, and the server is stopping |
+| `status-unreadable` | `UNAVAILABLE` | LinuxCNC is connected, but its status cannot be read right now; the server keeps trying, and commands still go out |
+| `ini-not-read-in-cycle` | `FAILED_PRECONDITION` | `GetMachineConfig` before the server has read LinuxCNC's INI file, because the machine has been in cycle since it connected; call again when it is idle |
+
+Only `not-connected` and `linuxcnc-gone` mean that LinuxCNC is not there; do
+not take any value for "disconnected". The bridge passes a reason on only
+with `UNAVAILABLE` and `FAILED_PRECONDITION`.
 
 `reason` is empty when the server set none. A closed connection, a call the
 bridge refused or ended (a limit, a cancel, a deadline, the end of the
@@ -668,13 +729,15 @@ gets a `CommandResponse`, not this error). Other calls may have done part of
 their work first: a HAL read, for example, can read its value and then be
 answered `linuxcnc-gone` because LinuxCNC was found gone before it returned.
 A stream answered that way was ended by the server when it found LinuxCNC
-gone. The bridge passes the reason on only with `UNAVAILABLE`.
+gone.
 
 ## Python client
 
 `linuxcnc_grpc.websocket_client` is a client for programs that want to go
 through the bridge rather than the gRPC port, and for testing a bridge. It
-needs the `websocket` extra.
+needs the `websocket` extra: without the `websockets` package, importing the
+module raises `ModuleNotFoundError` with the command to install it
+(`pip install 'linuxcnc-grpc[websocket]'`).
 
 - `WebSocketClient(url, origin=None, open_timeout=10, max_message_bytes=...,
   max_buffered_stream_messages=None, proxy=True)` opens one WebSocket
@@ -690,6 +753,10 @@ needs the `websocket` extra.
     anything is opened.
   - `max_message_bytes` is the largest message accepted from the server and
     the largest the client sends. The default is the bridge's own limit.
+  - `max_message_bytes`, `max_buffered_stream_messages` and a stream's
+    `max_buffered_messages` must be whole numbers of at least 1. Anything else
+    raises `TypeError` (not an `int`, or a bool) or `ValueError` (below 1)
+    where it is given, before anything is built or sent.
   - `proxy=True` uses the proxy the environment configures for the address
     (`http_proxy`, `no_proxy`, ...), except that a loopback address
     (`localhost`, `127.x.x.x`, `::1`) is always reached directly. `None`
@@ -712,6 +779,16 @@ needs the `websocket` extra.
   example `WebSocket connection closed: the server closed it with code 1001
   (server shutting down)`. A unary call that fails this way may still have
   been carried out on the server.
+- A client that is dropped without `close()` (nothing refers to it any more:
+  no variable, stub or stream) closes its connection when it is garbage
+  collected, as a gRPC channel does, and its threads end. That is a
+  fallback: call `close()` or use `with`, which also waits for the threads.
+- If the client's own reader thread fails, the client closes the connection
+  with code 1011 and every call fails with `UNAVAILABLE` ("... the client's
+  reader thread failed (...)"); the error is logged.
+- A request that cannot be handed to the connection (the socket fails while
+  it is sent) fails with `UNAVAILABLE` ("The request could not be sent (...).
+  Nothing was sent"), with the cause chained.
 - Calls can run concurrently, from several threads, on one client.
 - `LinuxCNCWebSocketStub(client)`, `HalWebSocketStub(client)` and
   `HealthWebSocketStub(client)` have one method per RPC, named as on the
@@ -749,11 +826,16 @@ needs the `websocket` extra.
 - A request that would make a WebSocket message larger than
   `max_message_bytes` fails with `RESOURCE_EXHAUSTED`, and nothing is sent.
 - A stream is a `WebSocketStream`. Iterate it to receive the responses.
-  `cancel()` asks the server to cancel the call, after which the iteration
-  raises `WebSocketRpcError` with `CANCELLED`. As a context manager it
-  cancels the call on exit, and a stream that is dropped before it ended is
-  cancelled too. The responses a dropped stream kept unread are let go at
-  once, without waiting for the server's `end`.
+  `cancel()` ends the call at once, as in gRPC: it returns without waiting
+  for the connection, the responses not read yet are dropped, and the next
+  read raises `WebSocketRpcError` with `CANCELLED`, also in a thread already
+  waiting for the next response. The `cancel` frame goes out from a thread
+  of the client's own, so a server that holds the closing handshake open
+  does not hold up the caller. As a context manager the stream is cancelled
+  the same way on exit; if that cancel fails while the `with` block is left
+  because of an exception, the failure is logged and the block's own
+  exception is the one raised. A stream that is dropped before it ended is
+  cancelled too, and the responses it kept unread are let go at once.
 - `wait_for_headers(timeout=None)` returns `True` once the `headers` frame
   has arrived, and `False` if `timeout` seconds pass first or the stream
   ended normally without headers. If the stream failed before any headers it
@@ -779,7 +861,7 @@ needs the `websocket` extra.
   than one; this guards against a faulty server.
 - A call that ends with a status other than OK raises `WebSocketRpcError`,
   with the attributes `code` (a `grpc.StatusCode`), `details` and `reason`
-  (`CallEnd.reason`, see [above](#why-linuxcnc-is-unavailable-callendreason);
+  (`CallEnd.reason`, see [above](#why-a-call-failed-callendreason);
   `""` when there is none). It is not a `grpc.RpcError`, so code that
   catches `grpc.RpcError` does not catch it, and it has no `code()`,
   `details()` or `trailing_metadata()` methods. It can be pickled.
@@ -833,6 +915,14 @@ not exported.
   the global `WebSocket`, which browsers and Node.js 22 or newer have. Another
   constructor, such as the one of the `ws` package, can be passed as
   `options.WebSocket`. Without either, the constructor throws.
+- `options.maxMessageBytes` is the largest frame the client sends, a whole
+  number of at least 1 (`DEFAULT_MAX_MESSAGE_BYTES`, 11,535,360, the bridge's
+  default; set it to the bridge's limit if that was changed). A call whose
+  request would make a larger frame fails on its own with
+  `RESOURCE_EXHAUSTED` and nothing is sent, so the bridge does not close the
+  connection (1009) under the other calls.
+- TypeScript resolves `linuxcnc-grpc/browser` under every `moduleResolution`
+  setting, `node10` included.
 - The RPCs are grouped by service: `client.linuxcnc.getStatus(...)`,
   `client.linuxcnc.sendCommand(...)`, `client.linuxcnc.getServerInfo(...)`
   and the rest of `LinuxCNCService`, and
@@ -841,15 +931,36 @@ not exported.
 - Each method takes a request and options. The request can be a plain object
   with any subset of the fields (as `Message.fromPartial` takes), or left
   out. The options are `timeoutMs`, a whole number of milliseconds from 0 to
-  4294967295 (anything else rejects with a `RangeError`; 0 ends the call at
-  once with `DEADLINE_EXCEEDED`), and `signal`, an `AbortSignal` that
-  cancels the call. The server enforces `timeoutMs`; the client has no timer
-  of its own.
+  4294967295 (anything else rejects with a `RangeError`), and `signal`, an
+  `AbortSignal` that cancels the call.
+- `timeoutMs` counts from when the method is called, including the time the
+  call waits in the client (for the connection to open, or in the outgoing
+  queue below):
+  - A call still waiting in the client when its deadline passes is never
+    sent: it fails with `DEADLINE_EXCEEDED` ("... Nothing was sent"). A
+    `timeoutMs` of 0 always fails this way.
+  - A call sent after waiting carries only the time that is left, and the
+    server ends it with `DEADLINE_EXCEEDED` when that passes.
+  - A call that was sent and has no answer `LOCAL_DEADLINE_MARGIN_MS`
+    (1 second) after its deadline (over a connection that no longer carries
+    anything, for example) is given up by the client: it fails with
+    `DEADLINE_EXCEEDED` and a `cancel` is sent. It may have been carried out
+    all the same.
+  - **A stop is never withdrawn or cancelled over its deadline** (a
+    `client.linuxcnc.sendCommand` that only stops something, see below):
+    sending a stop late is safe, dropping it is not. Its `start` always
+    carries the whole `timeoutMs`. If it is still waiting in the client at
+    its deadline, the call fails with `DEADLINE_EXCEEDED` then and the stop
+    is still sent once the connection lets it through; if it was sent, the
+    call is given up as above but no `cancel` is sent. A `timeoutMs` of 0 is
+    the exception: the bridge refuses such a call unsent, so a stop with 0 is
+    not sent at all.
 - A unary method returns a `Promise`. A call that ends with a status other
   than OK rejects with a `WebSocketRpcError`, whose `code` is a number (see
   `GrpcStatusCode`) and whose `details` is the status message. Its `reason`
-  is `CallEnd.reason` (`'not-connected'`, `'linuxcnc-gone'`, or `''`, see
-  [above](#why-linuxcnc-is-unavailable-callendreason)). Its `message` is
+  is `CallEnd.reason` (`'not-connected'`, `'linuxcnc-gone'`,
+  `'status-unreadable'`, `'ini-not-read-in-cycle'`, or `''`, see
+  [above](#why-a-call-failed-callendreason)). Its `message` is
   `"<status name>: <details>"`.
 - Aborting a call rejects it with `CANCELLED` at once and sends a `cancel`
   (nothing, if its `start` was still waiting in the client).

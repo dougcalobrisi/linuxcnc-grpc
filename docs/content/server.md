@@ -1118,9 +1118,14 @@ it is on:
   Clients that send no `Origin` header, which are programs outside a
   browser, are still accepted.
 - Closing the page or losing the connection cancels that connection's
-  streams. A command the page had already sent can still be carried out. Nothing
-  stops a jog or a running program. A UI must send its own stop and must not
-  rely on disconnecting.
+  streams and `WaitComplete` calls. A command the page had already sent can
+  still be carried out, also one still waiting for its turn on the server,
+  for up to 5 seconds after the page closed. Nothing stops a jog or a running
+  program. A UI must send its own stop and must not rely on disconnecting.
+- At most 64 WebSocket connections are open at once. This is the one bridge
+  limit that can keep a stop out: a page that is not connected yet cannot
+  send one while 64 others are open. Keep a stop that does not depend on the
+  bridge, such as the machine's own E-stop.
 - A client that takes no data for 30 seconds, or leaves more than about
   13 MiB unread, is disconnected; a stop it sends meanwhile is still acted
   on. A very slow reader can be cut too (see
@@ -1129,6 +1134,24 @@ it is on:
 
 Set `--websocket-origin` to the origin of your UI whenever the bridge is on.
 See [WebSocket Bridge](websocket.md#security).
+
+**Stopping a server with the bridge on.** On `SIGTERM` (or Ctrl+C) the
+server closes the bridge first, and until the bridge has closed the rest of
+the server runs as before: health still says `SERVING`, and gRPC clients can
+still make calls, commands that start motion included. Without the bridge,
+health turns `NOT_SERVING` and commands that are not stops are refused
+within a fraction of a second. How long the bridge takes to close:
+
+| What the bridge's connections have in flight | Time |
+|----|----|
+| Nothing, or only streams and `WaitComplete` calls (cancelled at once) | milliseconds |
+| A WebSocket client that does not answer the closing handshake | up to 3 s |
+| A short unary call, or a command that is not a stop, without an answer yet | up to 5 s |
+| A stop sent through the bridge without an answer yet | up to 12 s |
+
+While a stop waits, no command of a gRPC client is written to LinuxCNC
+before it (stops go first). See
+[Start the bridge](websocket.md#start-the-bridge).
 
 ### Production Security
 
@@ -1692,7 +1715,9 @@ for `""` (the server as a whole), `linuxcnc.LinuxCNCService` and
 - If the server finds that the LinuxCNC it is attached to is gone, all three
   turn `NOT_SERVING` (HAL belongs to that LinuxCNC too) and the server stops.
 - When the server stops, every service turns `NOT_SERVING` before the gRPC
-  shutdown begins, and stays so. Each open `Watch` then sends `NOT_SERVING`
+  shutdown begins, and stays so. With the WebSocket bridge on, that happens
+  only once the bridge has closed, up to 12 seconds after the signal (see
+  [The WebSocket bridge](#the-websocket-bridge)). Each open `Watch` then sends `NOT_SERVING`
   and ends with status `OK`, so watchers do not hold up the stop.
 - A service name the server does not know gets `NOT_FOUND` from `Check`.
 

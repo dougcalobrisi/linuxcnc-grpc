@@ -958,8 +958,8 @@ commands.
   web page would use
 
 The server must be started with `--websocket-port`. The Python example needs
-the `websocket` extra (`pip install "linuxcnc-grpc[websocket]"`), and the Node.js
-example needs Node.js 22 or later, for the global `WebSocket`.
+the `websocket` extra (`pip install "linuxcnc-grpc[websocket]"`); without it,
+it prints that command and exits 1. The Node.js example needs Node.js 22 or later, for the global `WebSocket`.
 
 ### Key code
 
@@ -1028,11 +1028,12 @@ Both exit 1 when the connection cannot be opened or a call fails, and 0 on
 Ctrl+C, whenever it comes (also while connecting or closing). They also exit
 1 when the stream ends before it delivered the requested number of updates,
 and when the updates have not all arrived within the stream's deadline: one
-interval per update plus 5 seconds. The Node.js example also gives up on each
-call (the first `GetStatus` included) one second after its deadline, since
-its client has no timer of its own, and refuses an `--updates` and
-`--interval` whose product is beyond the longest timer Node.js can set (about
-24 days). The Node.js example imports `linuxcnc-grpc/browser`, which no
+interval per update plus 5 seconds. The browser client keeps each call's
+deadline itself (it gives a call up one second after its deadline when no
+answer has come), so the Node.js example sets only `timeoutMs`. It refuses an
+`--updates` and `--interval` whose product, plus those 5 seconds, is beyond
+the longest deadline a call can carry (2^32 - 1 ms, about 49 days). The
+Node.js example imports `linuxcnc-grpc/browser`, which no
 released version of the package has yet. It uses the `linuxcnc-grpc`
 package of this checkout (`file:../../packages/node`), so build that first:
 

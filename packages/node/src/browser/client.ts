@@ -161,10 +161,14 @@ export class WebSocketRpcError extends Error {
   readonly details: string;
   /**
    * The server's `linuxcnc-grpc-reason` trailing metadata, as the bridge
-   * passed it on in `CallEnd.reason`: `'not-connected'` or `'linuxcnc-gone'`
-   * on an UNAVAILABLE from the server, `''` when the server set none. A
-   * closed connection, a local abort or cancel, and a refusal by the bridge
-   * never set it.
+   * passed it on in `CallEnd.reason`, `''` when the server set none:
+   * `'not-connected'` (the server is waiting for LinuxCNC), `'linuxcnc-gone'`
+   * (the LinuxCNC it was attached to has gone) and `'status-unreadable'`
+   * (LinuxCNC is connected, but its status cannot be read right now) with
+   * UNAVAILABLE, and `'ini-not-read-in-cycle'` (GetMachineConfig before the
+   * server has read the INI file) with FAILED_PRECONDITION. Only the first
+   * two mean LinuxCNC is not there. A closed connection, a local abort or
+   * cancel, and a refusal by the bridge never set it.
    */
   readonly reason: string;
 
