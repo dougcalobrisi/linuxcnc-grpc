@@ -168,8 +168,8 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     and the grace cutoff (`_unary_grace_is_over_locked`, hardening only: no path reaches it
     for a stop) skip it. Its `end` is the server's answer whenever that comes. Why no
     deadline at all, not a long one: any deadline can pass while the stop waits for a thread
-    of the server's command pool, and gRPC then drops it before its handler runs (codex's
-    second path: `stop_queued_behind_busy_command_threads(stop_timeout_ms=50)`); a "long
+    of the server's command pool, and gRPC then drops it before its handler runs (measured with
+    `stop_queued_behind_busy_command_threads(stop_timeout_ms=50)`); a "long
     enough" value is a guess about how many stops and LinuxCNC waits are ahead, and the
     server bounds a stop's RPC itself. Why no bridge timer that answers `DEADLINE_EXCEEDED`
     at the timeout while the call runs on: it needs a timer for calls handed to gRPC (the

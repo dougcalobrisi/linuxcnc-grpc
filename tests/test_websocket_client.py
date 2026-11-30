@@ -3325,8 +3325,8 @@ class TestARegisteredStopHasItsFrame:
         self, scripted_server
     ):
         """
-        Codex's probe: the interrupt lands at the statement after the one
-        that registered the stop (the queue's `put`; before the fix, the
+        The interrupt lands at the statement after the one that registered
+        the stop (the queue's `put`; before the fix, the
         encoding of the frame, after which the stop was withdrawn unsent).
         """
         server = scripted_server(reads_and_never_answers)
@@ -3436,7 +3436,7 @@ class TestCloseFlushesTheStops:
     def test_stop_that_timed_out_while_queued_is_sent_when_the_with_block_ends(
         self, scripted_server, monkeypatch
     ):
-        """Codex: a stop told DEADLINE_EXCEEDED "still sent", then the `with` block ends."""
+        """A stop told DEADLINE_EXCEEDED "still sent", then the `with` block ends."""
         server = scripted_server(reads_and_never_answers)
         room_given = threading.Event()
         try:

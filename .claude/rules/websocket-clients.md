@@ -251,7 +251,7 @@ paths:
       back: it is still sent (or was sent) while the connection stays open, and its answer
       will not be reported` (`_STOP_STILL_SENT`).
     - Never withdrawn: the start is queued with no deadline, so the sender waits for room
-      without one (and waits again if `wait_for_room` returns False with the writer running),
+      without one (and waits again if `reserve_room` returns False with the writer running),
       skips the hand-over deadline check, and makes `WriteTicket(expires_at=None)`. The
       caller still waits only until its send deadline: `_wait_until_start_sent` then ends the
       call locally (`end_locally`, DEADLINE_EXCEEDED "The timeout passed while the stop
@@ -279,7 +279,7 @@ paths:
       in the branches a stop does not run (named by their conditions), and accepts only
       "sent once, id taken until its `end`" or "not registered, nothing sent, the caller not
       told 'still sent'";
-      `test_an_interrupt_right_after_the_stop_was_registered_still_sends_it` (codex's probe)
+      `test_an_interrupt_right_after_the_stop_was_registered_still_sends_it`
       failed before the change.
     - The id stays taken until the stop's `end` or the end of the connection, also when the
       caller left before the start was handed over.
@@ -314,7 +314,8 @@ paths:
          stopped). Every stop is registered and queued in one hold of that lock, so
          every stop is ahead of the marker; a start that is not a stop is put outside it and
          may land behind, where nobody takes it, and it fails with the rest when the
-         connection ends. Then `wake_room_waiters()`: the sender's `wait_for_room` has
+         connection ends. Then `wake_room_waiters()`: the sender's room wait
+         (`reserve_room` for a stop, `wait_for_room` otherwise) has
          `stop_waiting=self._is_closing`. Every hand-over of a stop goes through
          `_wait_for_room_for_stop` (`WriteTicket(expires_at=None)`), and in closing mode
          the sender ends any other start unsent with `UNAVAILABLE`
@@ -429,7 +430,7 @@ paths:
     and the id taken until `end`, `assert_id_taken_until_its_end`), `TestStopThatCannotBeSent`
     (a closed client, the warnings with a server that takes nothing),
     `TestCloseFlushesTheStops` (a stop waiting for room at `close()`, a stop that timed out
-    while queued and then the `with` block ends (codex), a stop behind a backlog the server
+    while queued and then the `with` block ends, a stop behind a backlog the server
     reads only after 3 s, a queued call that is not a stop, a stop made during `close()`,
     `close()` after the server closed, no flush time spent without an unwritten stop, a
     dropped client, an unreadable frame, a second interrupt at every statement of the
