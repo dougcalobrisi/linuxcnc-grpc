@@ -11,12 +11,14 @@ const WIRE_TYPE_START_GROUP = 3;
 const WIRE_TYPE_END_GROUP = 4;
 const WIRE_TYPE_FIXED32 = 5;
 const MAX_VARINT_BYTES = 10;
+/** Protobuf parsers (upb, which the server's Python uses) read a tag from at most five bytes. */
+const MAX_TAG_BYTES = 5;
 const MAX_LENGTH = 0x7fffffff;
 const MAX_GROUP_DEPTH = 100;
 
 /**
  * A strict reader of the protobuf wire format. It throws on what protobuf parsers refuse: a truncated or overlong
- * varint, a tag above 32 bits, field number 0, wire type 6 or 7, an end-group
+ * varint, a tag above 32 bits or written in more than five bytes, field number 0, wire type 6 or 7, an end-group
  * tag outside its group or with another field number, a length beyond the
  * data or above 2^31-1, and (in parseCallEndOccurrence) invalid UTF-8.
  */
@@ -29,8 +31,8 @@ export class StrictWireReader {
     return this.position >= this.bytes.length;
   }
 
-  /** The low 32 bits of a varint, and whether any bit above them was set. */
-  varint(): { low32: number; fitsIn32Bits: boolean } {
+  /** The low 32 bits of a varint, whether any bit above them was set, and how many bytes carried it. */
+  varint(): { low32: number; fitsIn32Bits: boolean; byteCount: number } {
     let low32 = 0;
     let fitsIn32Bits = true;
     for (let byteIndex = 0; byteIndex < MAX_VARINT_BYTES; byteIndex++) {
@@ -48,16 +50,19 @@ export class StrictWireReader {
         fitsIn32Bits = false;
       }
       if ((byte & 0x80) === 0) {
-        return { low32: low32 >>> 0, fitsIn32Bits };
+        return { low32: low32 >>> 0, fitsIn32Bits, byteCount: byteIndex + 1 };
       }
     }
     throw new Error('varint longer than 10 bytes');
   }
 
   tag(): { fieldNumber: number; wireType: number } {
-    const { low32, fitsIn32Bits } = this.varint();
+    const { low32, fitsIn32Bits, byteCount } = this.varint();
     const fieldNumber = low32 >>> 3;
     const wireType = low32 & 7;
+    if (byteCount > MAX_TAG_BYTES) {
+      throw new Error(`tag written in ${byteCount} bytes`);
+    }
     if (!fitsIn32Bits || fieldNumber === 0 || wireType > WIRE_TYPE_FIXED32) {
       throw new Error(`invalid tag ${fitsIn32Bits ? low32 : '(above 32 bits)'}`);
     }
@@ -107,6 +112,14 @@ export class StrictWireReader {
         }
       default:
         throw new Error(`end-group tag of field ${fieldNumber} outside a group`);
+    }
+  }
+
+  /** Reads every field to the end of the data; throws on what a protobuf parser refuses. */
+  skipToEnd(): void {
+    while (!this.atEnd) {
+      const { fieldNumber, wireType } = this.tag();
+      this.skipField(fieldNumber, wireType);
     }
   }
 

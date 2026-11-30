@@ -62,4 +62,10 @@ numbers and wire types `stop-commands.ts` hard-codes against the descriptors) an
 `packages/node/src/__tests__/websocket-send-and-decode.test.ts` (`encodedCommandOnlyStopsThings`
 on every case, and `LinuxCNCCommand.fromJSON(command)` encoding to the same hex). A new case
 goes into the JSON only, with the answer `only_stops_things` gives; the Python test fails if
-the recorded answer or hex is wrong.
+the recorded answer or hex is wrong. The answers were recorded with protobuf's upb
+implementation. `only_stops_things` is always the server's answer. Where the browser client
+is documented to answer otherwise, the case also has `browser_client_answers` and
+`divergence` (why); the TypeScript test expects `browser_client_answers ?? only_stops_things`.
+Both suites assert the safety direction: a divergence may only be server false / browser true,
+and no case is a stop for the server and not for the browser client, so a change that makes
+the browser miss a stop cannot be recorded as a known divergence.

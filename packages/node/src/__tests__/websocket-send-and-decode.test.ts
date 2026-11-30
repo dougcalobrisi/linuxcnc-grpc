@@ -486,6 +486,7 @@ describe('a ServerFrame that protobuf parsers refuse', () => {
     ['field number 0', '0801 02 00'],
     ['wire type 6', '0801 2e 2200'],
     ['a truncated fixed64 field', '0801 29 0102'],
+    ['the end tag written in six bytes (protobuf reads a tag from at most five)', '0801 a28080808000 00'],
   ];
 
   it.each(refusedFrames)('%s closes the connection with 4000 and fails the call', async (_name, hex) => {
@@ -498,6 +499,17 @@ describe('a ServerFrame that protobuf parsers refuse', () => {
     expect(socket.closeCalls).toEqual([{ code: 4000, reason: 'protocol error' }]);
     const error = await expectRpcError(call, GrpcStatusCode.UNAVAILABLE);
     expect(error.details).toContain('could not be decoded');
+  });
+
+  it('the end tag written in five bytes is read as the end', async () => {
+    const { client, socket } = newClient();
+    socket.acceptConnection();
+    await client.opened();
+    const call = client.linuxcnc.getStatus();
+    // end{} (an OK end without a message) whose tag 0x22 is written in five bytes.
+    socket.deliverBytes(hexBytes('0801 a280808000 00'));
+    await expectRpcError(call, GrpcStatusCode.INTERNAL);
+    expect(socket.closeCalls).toEqual([]);
   });
 
   it('an unknown group closed by its own field number is skipped', async () => {
@@ -521,7 +533,11 @@ describe('which SendCommand requests only stop things (only_stops_things in stop
     command?: unknown;
     /** The request's encoding by linuxcnc_pb2 (or the hand-built bytes). */
     hex: string;
+    /** What the server decides, always. */
     only_stops_things: boolean;
+    /** Present only where the browser client's answer is documented to differ; then `divergence` says why. */
+    browser_client_answers?: boolean;
+    divergence?: string;
   }
   const vectors: StopCommandVector[] = JSON.parse(
     fs.readFileSync(path.join(__dirname, '../../../../tests/fixtures/stop_command_vectors.json'), 'utf-8')
@@ -543,10 +559,23 @@ describe('which SendCommand requests only stop things (only_stops_things in stop
   });
 
   it.each(cases)('%s', (_name, vector) => {
-    expect(encodedCommandOnlyStopsThings(hexBytes(vector.hex))).toBe(vector.only_stops_things);
-    expect(callOnlyStopsThings('/linuxcnc.LinuxCNCService/SendCommand', hexBytes(vector.hex))).toBe(
-      vector.only_stops_things
+    const expected = vector.browser_client_answers ?? vector.only_stops_things;
+    expect(encodedCommandOnlyStopsThings(hexBytes(vector.hex))).toBe(expected);
+    expect(callOnlyStopsThings('/linuxcnc.LinuxCNCService/SendCommand', hexBytes(vector.hex))).toBe(expected);
+  });
+
+  it('no vector is a stop for the server and not for the browser client', () => {
+    // The safe direction only: a divergence may make the browser client treat
+    // more requests as stops (the server then refuses them), never fewer.
+    const missed = vectors.filter(
+      (vector) => vector.only_stops_things && !encodedCommandOnlyStopsThings(hexBytes(vector.hex))
     );
+    expect(missed.map((vector) => vector.name)).toEqual([]);
+    for (const vector of vectors.filter((each) => each.browser_client_answers !== undefined)) {
+      expect(vector.only_stops_things).toBe(false);
+      expect(vector.browser_client_answers).toBe(true);
+      expect(vector.divergence).toMatch(/\S/);
+    }
   });
 
   it.each(typedCases)('%s: the client encodes it as linuxcnc_pb2 does', (_name, vector) => {

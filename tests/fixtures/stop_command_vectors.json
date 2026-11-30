@@ -1,5 +1,5 @@
 {
-  "description": "Encoded LinuxCNCCommand requests and the answer of only_stops_things (src/linuxcnc_grpc/stop_commands.py) on LinuxCNCCommand.FromString of them; bytes that do not decode are not a stop. The browser client's copy (packages/node/src/browser/stop-commands.ts) must give the same answer. 'command', where present, is the proto3 JSON of the request and 'hex' its encoding by linuxcnc_pb2; cases without 'command' are hand-built bytes. Checked by tests/test_stop_command_vectors.py and packages/node/src/__tests__/websocket-send-and-decode.test.ts.",
+  "description": "Encoded LinuxCNCCommand requests and the answer of only_stops_things (src/linuxcnc_grpc/stop_commands.py) on LinuxCNCCommand.FromString of them; bytes that do not decode are not a stop. The browser client's copy (packages/node/src/browser/stop-commands.ts) must give the same answer, except where 'browser_client_answers' records a documented divergence ('divergence' says why); a divergence may only be the server's false against the browser client's true. The answers were recorded with protobuf's upb implementation. 'command', where present, is the proto3 JSON of the request and 'hex' its encoding by linuxcnc_pb2; cases without 'command' are hand-built bytes. Checked by tests/test_stop_command_vectors.py and packages/node/src/__tests__/websocket-send-and-decode.test.ts.",
   "cases": [
     {
       "name": "estop",
@@ -267,6 +267,180 @@
       "name": "a length beyond the data",
       "hex": "52050801",
       "only_stops_things": false
+    },
+    {
+      "name": "a program abort whose flag is the varint 2^32 (true: a bool is any non-zero varint)",
+      "hex": "c20106308080808010",
+      "only_stops_things": true
+    },
+    {
+      "name": "a program pause whose flag is the varint 2^32",
+      "hex": "c20106188080808010",
+      "only_stops_things": true
+    },
+    {
+      "name": "a program abort whose flag is a 10-byte varint (2^63)",
+      "hex": "c2010b3080808080808080808001",
+      "only_stops_things": true
+    },
+    {
+      "name": "a program abort whose flag is an 11-byte varint (does not decode)",
+      "hex": "c2010c308080808080808080808001",
+      "only_stops_things": false
+    },
+    {
+      "name": "state 99, outside the enum",
+      "hex": "52020863",
+      "only_stops_things": false
+    },
+    {
+      "name": "state -1 as a 10-byte varint",
+      "hex": "520b08ffffffffffffffffff01",
+      "only_stops_things": false
+    },
+    {
+      "name": "state 2^32 + 4: truncated to machine off",
+      "hex": "5206088480808010",
+      "only_stops_things": true
+    },
+    {
+      "name": "jog type 2^32: truncated to JOG_STOP",
+      "hex": "6a06088080808010",
+      "only_stops_things": true
+    },
+    {
+      "name": "jog type 3, outside the enum",
+      "hex": "6a020803",
+      "only_stops_things": false
+    },
+    {
+      "name": "an E-stop, then a group (field 100) with content",
+      "hex": "52020801a3060801a406",
+      "only_stops_things": true
+    },
+    {
+      "name": "a group inside the state member, then the E-stop",
+      "hex": "5206a306a4060801",
+      "only_stops_things": true
+    },
+    {
+      "name": "an E-stop, then field 10 as a group (an unknown field)",
+      "hex": "520208015354",
+      "only_stops_things": true
+    },
+    {
+      "name": "an E-stop, then a group that is not closed",
+      "hex": "52020801a306",
+      "only_stops_things": false
+    },
+    {
+      "name": "an E-stop, then an end-group tag outside a group",
+      "hex": "52020801a406",
+      "only_stops_things": false
+    },
+    {
+      "name": "an E-stop, then a group closed by another field's tag",
+      "hex": "52020801a306ac06",
+      "only_stops_things": false
+    },
+    {
+      "name": "an E-stop whose tag of field 10 is written in two bytes",
+      "hex": "d200020801",
+      "only_stops_things": true
+    },
+    {
+      "name": "an E-stop whose tag of field 10 is written in five bytes",
+      "hex": "d280808000020801",
+      "only_stops_things": true
+    },
+    {
+      "name": "an E-stop whose tag of field 10 is written in six bytes (protobuf takes at most five)",
+      "hex": "d28080808000020801",
+      "only_stops_things": false
+    },
+    {
+      "name": "an E-stop, then field 0",
+      "hex": "520208010000",
+      "only_stops_things": false
+    },
+    {
+      "name": "an E-stop, then a tag of wire type 6",
+      "hex": "520208015600",
+      "only_stops_things": false
+    },
+    {
+      "name": "an E-stop, then a tag of wire type 7",
+      "hex": "5202080157",
+      "only_stops_things": false
+    },
+    {
+      "name": "state as fixed32: the wrong wire type, so state is unset",
+      "hex": "52050d01000000",
+      "only_stops_things": false
+    },
+    {
+      "name": "an E-stop, then state as fixed32: ignored",
+      "hex": "520708010d02000000",
+      "only_stops_things": true
+    },
+    {
+      "name": "pause as length-delimited: an unknown field",
+      "hex": "c201021a00",
+      "only_stops_things": false
+    },
+    {
+      "name": "abort, then pause with the wrong wire type",
+      "hex": "c2010430011a00",
+      "only_stops_things": true
+    },
+    {
+      "name": "pause, then open: open is the command",
+      "hex": "c2010518010a0178",
+      "only_stops_things": false
+    },
+    {
+      "name": "open, then abort: abort is the command",
+      "hex": "c201050a01783001",
+      "only_stops_things": true
+    },
+    {
+      "name": "an E-stop, then a later occurrence of the state member that is malformed",
+      "hex": "52020801520108",
+      "only_stops_things": false
+    },
+    {
+      "name": "a malformed occurrence of the state member, then an E-stop",
+      "hex": "52010852020801",
+      "only_stops_things": false
+    },
+    {
+      "name": "an E-stop, then a truncated tag at the end",
+      "hex": "5202080180",
+      "only_stops_things": false
+    },
+    {
+      "name": "two state occurrences each malformed that would join into an E-stop",
+      "hex": "520108520101",
+      "only_stops_things": false
+    },
+    {
+      "name": "abort's tag in one program occurrence and its value in the next",
+      "hex": "c2010130c2010101",
+      "only_stops_things": false
+    },
+    {
+      "name": "an MDI that is cut short, then an E-stop: the server cannot decode it",
+      "hex": "62020a0552020801",
+      "only_stops_things": false,
+      "browser_client_answers": true,
+      "divergence": "stop-commands.ts parses only the top level and the member it judges; a malformed other member makes the server's decode fail"
+    },
+    {
+      "name": "an MDI with invalid UTF-8, then a jog stop: the server cannot decode it",
+      "hex": "62030a01ff6a00",
+      "only_stops_things": false,
+      "browser_client_answers": true,
+      "divergence": "stop-commands.ts does not check UTF-8 in members it does not judge; the server's decode fails on it"
     }
   ]
 }

@@ -73,6 +73,19 @@ def test_only_stops_things_gives_the_recorded_answer(case):
     assert _judged_by_the_server(bytes.fromhex(case["hex"])) is case["only_stops_things"]
 
 
+def test_a_divergence_only_makes_the_browser_client_treat_more_requests_as_stops():
+    # A documented divergence may only be "the server says no, the browser
+    # client says stop" (the request jumps the queue and the server refuses
+    # it). The other direction would leave a stop in the ordinary lane, so it
+    # can never be recorded as a known divergence.
+    for case in VECTORS:
+        assert ("browser_client_answers" in case) == ("divergence" in case), case["name"]
+        if "browser_client_answers" in case:
+            assert case["only_stops_things"] is False, case["name"]
+            assert case["browser_client_answers"] is True, case["name"]
+            assert case["divergence"].strip(), case["name"]
+
+
 @pytest.mark.parametrize(
     "case",
     [case for case in VECTORS if "command" in case],

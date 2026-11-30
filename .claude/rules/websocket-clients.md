@@ -309,11 +309,17 @@ paths:
     judged from the encoded request with `StrictWireReader` (`wire-reader.ts`) as protobuf
     reads it: the last `command` member on the wire, repeated occurrences merged, a
     mismatched wire type skipped, the same for `ProgramCommand`'s oneof; bytes that do not
-    parse are not a stop. It parses only the top level and the member it judges, so a
+    parse are not a stop. Each occurrence of the judged member is read on its own before
+    the occurrences are joined (two malformed halves must not join into a stop, as Python
+    refuses them), and a tag written in more than five bytes is refused (upb reads a tag
+    from at most five). It parses only the top level and the member it judges, so a
     malformed earlier member or invalid UTF-8 (a decode error, so no stop, in Python) can
-    still read as a stop here; only hand-built `callUnary` bytes can do that. Tests:
-    the cases of `tests/test_connection.py` plus hand-built bytes checked against
-    `linuxcnc_pb2` (`websocket-send-and-decode.test.ts`).
+    still read as a stop here; only hand-built `callUnary` bytes can do that. That is the
+    one allowed direction of a divergence: the server says no, the browser says stop (the
+    request jumps the queue and the server refuses it); the other direction would leave a
+    stop in the ordinary lane. Both suites assert it over the shared vectors
+    (`browser_client_answers`/`divergence` in `tests/fixtures/stop_command_vectors.json`,
+    see tests.md). Tests: `websocket-send-and-decode.test.ts` over those vectors.
   - **A stop takes out the commands it overtakes** (decided beyond the issue): queuing a
     stop's start removes every waiting non-stop `LinuxCNCService/SendCommand` start
     (`withdrawCommandsOvertakenByAStop`) and fails it with `ABORTED` "... so this command
@@ -366,7 +372,8 @@ paths:
   an embedded message. It uses its own `StrictWireReader`, not bufbuild's `BinaryReader`
   (which truncates a length above 32 bits, skips a group without checking its closing field
   number, and lets generated code stop silently at a stray end-group tag). It refuses
-  what protobuf parsers refuse: truncated or overlong varints, a tag above 32 bits, field 0,
+  what protobuf parsers refuse: truncated or overlong varints, a tag above 32 bits or
+  written in more than five bytes, field 0,
   wire types 6 and 7, an end-group tag outside its group or for another field, a length
   beyond the data, invalid UTF-8 in `status_message` or `reason`. Each embedded `end`/`headers`
   occurrence is parsed on its own before it is merged. A refused frame takes the

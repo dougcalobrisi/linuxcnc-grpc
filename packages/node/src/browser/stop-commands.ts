@@ -36,8 +36,16 @@ const PROGRAM_COMMAND_FIELD_WIRE_TYPES: Record<number, number> = {
 const PROGRAM_PAUSE_FIELD = 3;
 const PROGRAM_ABORT_FIELD = 6;
 
-/** Joins byte arrays: protobuf merges repeated occurrences of an embedded message as if concatenated. */
+/**
+ * Joins the occurrences of an embedded message: protobuf merges them as if
+ * concatenated. Each occurrence is first read on its own, as a protobuf
+ * parser reads it, so two that are each malformed (a tag in one, its value
+ * in the next) do not join into a valid message: that throws.
+ */
 function concatenate(parts: Uint8Array[]): Uint8Array {
+  for (const part of parts) {
+    new StrictWireReader(part).skipToEnd();
+  }
   const joined = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
   let offset = 0;
   for (const part of parts) {
