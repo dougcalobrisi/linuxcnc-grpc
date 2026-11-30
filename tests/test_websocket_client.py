@@ -2989,3 +2989,31 @@ class TestStopThatCannotBeSent:
             room_given.set()
         assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
         assert stop_starts_received(server) == []
+
+
+MALFORMED_URLS = ["ws://[::1", "ws://host:abc/"]
+
+
+class TestMalformedUrl:
+    """A URL that cannot be parsed is a ValueError from the constructor, before anything is tried."""
+
+    @pytest.mark.parametrize("malformed_url", MALFORMED_URLS)
+    def test_constructor_raises_value_error_and_starts_no_thread(
+        self, malformed_url, no_threads_left_behind
+    ):
+        with pytest.raises(ValueError):
+            WebSocketClient(malformed_url, open_timeout=PROMPT_SECONDS)
+        assert client_thread_names() == []
+
+    @pytest.mark.parametrize("malformed_url", MALFORMED_URLS)
+    def test_the_example_says_so_without_a_traceback(self, malformed_url):
+        child = subprocess.run(
+            [sys.executable, str(WEBSOCKET_STATUS_EXAMPLE), "--url", malformed_url],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert child.returncode == 1
+        assert "Traceback" not in child.stderr
+        assert f"Not a WebSocket URL: {malformed_url}: " in child.stderr
+        assert "Could not connect" not in child.stderr

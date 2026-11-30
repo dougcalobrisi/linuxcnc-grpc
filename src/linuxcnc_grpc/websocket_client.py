@@ -844,6 +844,15 @@ class WebSocketClient:
             ...), except that a loopback address ("localhost", 127.x.x.x,
             ::1) is always connected to directly, as a browser does. None
             never uses a proxy. A string is the URL of the proxy to use.
+
+    Raises:
+        ValueError: `url` cannot be parsed (an unclosed IPv6 bracket as in
+            "ws://[::1", a port that is not a number as in "ws://host:abc/"),
+            or a count or `open_timeout` is out of range. Nothing was tried.
+        TypeError: a count or `open_timeout` is not a number.
+        OSError, websockets.exceptions.WebSocketException: opening the
+            connection failed (refused, timed out, a URL that is not a
+            WebSocket URI, a refused handshake).
     """
 
     def __init__(

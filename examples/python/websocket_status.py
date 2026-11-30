@@ -102,9 +102,14 @@ def websocket_status(url: str, update_count: int, interval_ms: int) -> int:
     """
     try:
         # Opening the connection fails with an OSError (refused, timed out) or
-        # a websockets exception (a bad URL, a refused handshake such as HTTP
-        # 403 for an origin the server does not allow).
+        # a websockets exception (a URL that is not a WebSocket URI, a refused
+        # handshake such as HTTP 403 for an origin the server does not allow).
+        # A URL that cannot be parsed at all (ws://[::1, ws://host:abc/) is a
+        # ValueError, raised before anything is tried.
         client = WebSocketClient(url, open_timeout=CONNECT_TIMEOUT)
+    except ValueError as error:
+        print(f"Not a WebSocket URL: {url}: {error}", file=sys.stderr)
+        return 1
     except (OSError, WebSocketException) as error:
         print(f"Could not connect to {url}: {error}", file=sys.stderr)
         return 1
