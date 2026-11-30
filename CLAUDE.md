@@ -138,7 +138,8 @@ All packages use consistent naming across registries:
 
 ## Detailed notes: `.claude/rules/`
 
-Most of this file's former content lives in `.claude/rules/*.md`, moved verbatim. Each file
+Most of this file's former content lives in `.claude/rules/*.md`. It was moved there
+unchanged and has been edited there since; the rule files are now the place to change it. Each file
 has `paths:` frontmatter, so Claude Code loads it only when a matching file is read or
 edited. Read the file yourself before changing anything in its area if it has not loaded.
 A reference like `see "Command helper process"` names a section title listed here.
@@ -153,7 +154,7 @@ A reference like `see "Command helper process"` names a section title listed her
 | `stops-first.md` | Stops first: the measured facts, the turn scheduler, the hold after a stop, stop answers, `stops_not_taken`, the command pool and the worker budget (`call_budget.py`), the stops-first e2e tests | `command_scheduler.py`, `call_budget.py`, `linuxcnc_service.py`, `server.py` |
 | `status-stall.md` | A task stopped while it holds a buffer (the semaphore mechanism, the private NML copy and its read timeouts, `--status-read-timeout`, `status-unreadable`, replacing the status and error channels) | `nml_file.py`, `linuxcnc_service.py`, `server.py` |
 | `connection-lifecycle.md` | Starting without LinuxCNC (poisoned process, LinuxCNC's semaphores, the three "gone" triggers, instance watch, admission gate, stops, `close()`, `create_server`, `serve()` signal handling), Connecting | `linuxcnc_service.py`, `server.py`, `linuxcnc_instance.py` |
-| `wait-complete.md` | WaitComplete (rules 0-5), Targeted wait | `linuxcnc_service.py` |
+| `wait-complete.md` | WaitComplete (rules 0-4), Targeted wait | `linuxcnc_service.py` |
 | `error-channel.md` | Errors (`error_broker.py`): modes, the `auto` default and how it decides | `error_broker.py` |
 | `input-validation.md` | Input Validation | `linuxcnc_service.py` |
 | `file-rpcs.md` | File Management RPCs, ReadFile, ResolveFile | `linuxcnc_service.py` |
@@ -306,9 +307,7 @@ Added, Changed, Upgrade notes, Deprecated, Fixed, and where needed Known issues,
 Documentation and, where needed, Maintainer tooling). Highlights is a short list of one-line
 items, what a user gets; every entry describes a difference from the previous release, never
 from a development state in between. The version bump commit renames `## Unreleased` to
-the version. The WebSocket bridge ships after 1.1.0, so its entries are in a
-`## 1.2.0` section of their own above `## Unreleased`; they stay there when `## Unreleased`
-becomes 1.1.0. The protos carry no version of their own (packages are plain `linuxcnc` and
+the version. The protos carry no version of their own (packages are plain `linuxcnc` and
 `hal`, and renaming them would change every RPC path): the package version is the API version.
 Additive proto changes are a minor bump; anything wire-incompatible is a major one.
 
