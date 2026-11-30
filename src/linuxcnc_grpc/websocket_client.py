@@ -87,8 +87,17 @@ LOCAL_DEADLINE_MARGIN_SECONDS = 1.0
 CLOSE_HANDSHAKE_TIMEOUT_SECONDS = 2.0
 
 # How long close() waits for that handshake to return before it shuts the
-# socket down instead.
+# socket down instead. It comes after the flush of the stops below, so
+# close() takes up to about STOP_FLUSH_TIMEOUT_SECONDS longer while a stop is
+# unwritten (about 10 s in all), and no longer otherwise.
 CLOSE_TIMEOUT_SECONDS = 5.0
+
+# How long close() (and leaving the client's `with` block, the finalizer of a
+# client dropped without close(), an unreadable frame from the server) lets
+# the stops still queued be handed to the connection and written to the
+# socket before it closes the connection. Spent only while a stop is
+# unwritten; it bounds both halves together.
+STOP_FLUSH_TIMEOUT_SECONDS = 5.0
 
 # When the constructor fails while starting the client's threads, how long
 # it waits for a thread whose start was interrupted to show that it runs.
@@ -115,6 +124,13 @@ _STOP_STILL_SENT = (
 
 # Appended to the details of a stop that could not be sent at all.
 _STOP_NOT_SENT = "This stop was not sent"
+
+# Why a call made after close() began fails.
+_CLIENT_IS_CLOSING = "The client is closing the WebSocket connection"
+
+# Put on the sender's queue by close() (and by the finalizer of a dropped
+# client): hand over every stop still registered and not sent, then end.
+_FLUSH_STOPS_AND_END = "flush the stops and end"
 
 
 class WebSocketRpcError(Exception):
@@ -312,7 +328,8 @@ class _PendingCall:
         # withdrawn or taken back and no `cancel` frame is sent for it; it
         # waits for room without a deadline, and its id stays taken until
         # its `end` or the end of the connection. Only the end of the
-        # connection keeps it from going out ("This stop was not sent").
+        # connection keeps it from going out ("This stop was not sent"):
+        # close() first lets the stops out (`_flush_queued_stops`).
         self.is_stop = False
         # True once `_start_call` has put the `start` in the sender's queue.
         self.start_queued = False
@@ -954,6 +971,13 @@ class WebSocketClient:
         self._call_ids_with_cancel_on_its_way = collections.Counter()
         self._call_id_counter = itertools.count(1)
         self._connection_closed = False
+        # True once close() (or an unreadable frame) began to close the
+        # connection: no call is made any more, the sender hands every stop
+        # over without waiting for room and ends every other start unsent.
+        # Written under `_lock`.
+        self._closing = False
+        # Set by the sender thread when it ends, whyever it ends.
+        self._starts_flushed = threading.Event()
         # Why calls fail once the connection has closed.
         self._closed_details = _CONNECTION_CLOSED
         self._reader_thread = self._new_worker(
@@ -961,10 +985,11 @@ class WebSocketClient:
         )
         self._canceller_thread = self._new_worker(
             _send_queued_cancels, "websocket-client-canceller", self._calls_to_cancel,
-            self._websocket,
+            self._websocket, self._starts_flushed,
         )
         self._sender_thread = self._new_worker(
-            _send_queued_starts, "websocket-client-sender", self._starts_to_send
+            _send_queued_starts, "websocket-client-sender", self._starts_to_send,
+            self._websocket, self._starts_flushed,
         )
         for worker_start in self._worker_starts:
             # From here until `start()` has returned, the thread may or may
@@ -1049,12 +1074,24 @@ class WebSocketClient:
         """
         Close the connection. Calls still running end with UNAVAILABLE.
 
+        First the stops still queued are handed to the connection, without
+        waiting for room, and close() waits up to
+        `STOP_FLUSH_TIMEOUT_SECONDS` for them to be written to the socket; a
+        stop not written by then is dropped (logged at WARNING, and its
+        caller, if still waiting, gets "This stop was not sent"). Requests
+        that are not stops and were not sent yet are not sent: they fail
+        with UNAVAILABLE at once. A call made once close() has begun fails
+        with UNAVAILABLE and is not sent.
+
         Returns within about `CLOSE_TIMEOUT_SECONDS` whatever the server
-        does: if the closing handshake does not finish by then, the socket is
-        shut down.
+        does, plus up to `STOP_FLUSH_TIMEOUT_SECONDS` while a stop is
+        unwritten: if the closing handshake does not finish by then, the
+        socket is shut down. An interrupt during the flush shuts the socket
+        down at once (dropping what is unwritten) and is raised.
         """
         # Closed here; nothing is left for the finalizer to do.
         self._close_when_dropped.detach()
+        self._flush_queued_stops()
         closing_thread = threading.Thread(
             target=self._close_websocket, name="websocket-client-closer", daemon=True
         )
@@ -1071,6 +1108,85 @@ class WebSocketClient:
         for client_thread in (self._reader_thread, self._canceller_thread, self._sender_thread):
             if threading.current_thread() is not client_thread:
                 client_thread.join()
+
+    def _flush_queued_stops(self) -> None:
+        """
+        Before the connection is closed: have the sender hand over every stop
+        still queued or registered, without waiting for room, and wait until
+        the writer has written them, all within `STOP_FLUSH_TIMEOUT_SECONDS`.
+        Starts that are not stops are ended unsent by the sender. Does
+        nothing once the connection is over, the writer has stopped, or a
+        flush has begun already.
+        """
+        flush_deadline = time.monotonic() + STOP_FLUSH_TIMEOUT_SECONDS
+        with self._lock:
+            if self._closing:
+                return
+            self._closing = True
+            if self._connection_closed or self._writer.is_stopped:
+                return  # nothing can be written, and the sender may be gone
+            # Under the lock that registers and queues a stop (see
+            # `_start_call`), so every registered stop is ahead of it.
+            self._starts_to_send.put(_FLUSH_STOPS_AND_END)
+        # The sender's room wait looks at `_closing` again (set before this).
+        self._writer.wake_room_waiters()
+        if threading.current_thread() is self._sender_thread:
+            return  # a finalizer run by the sender: it cannot wait for itself
+        try:
+            self._starts_flushed.wait(max(0.0, flush_deadline - time.monotonic()))
+            unwritten_tickets = [
+                pending_call.write_ticket
+                for pending_call in self._unwritten_stops()
+                if pending_call.write_ticket is not None
+            ]
+            if unwritten_tickets:
+                self._writer.wait_until_written(
+                    unwritten_tickets, max(0.0, flush_deadline - time.monotonic())
+                )
+        except BaseException:
+            # A second Ctrl+C, say: the caller's way out. Nothing is left
+            # running: the socket is shut down and the threads end.
+            with contextlib.suppress(OSError):
+                self._websocket.socket.shutdown(socket.SHUT_RDWR)
+            self._calls_to_cancel.put(None)
+            self._starts_to_send.put(None)
+            raise
+        unwritten_stop_count = len(self._unwritten_stops())
+        if unwritten_stop_count:
+            logger.warning(
+                "%d stop(s) were not written to the connection within %s s of close(); "
+                "closing drops them",
+                unwritten_stop_count,
+                STOP_FLUSH_TIMEOUT_SECONDS,
+            )
+
+    def _unwritten_stops(self) -> list:
+        """The registered stops whose `start` the writer has not written whole."""
+        with self._lock:
+            return [
+                pending_call
+                for pending_call in self._pending_calls_by_id.values()
+                if pending_call.is_stop and not _start_was_written(pending_call)
+            ]
+
+    def _hand_over_registered_stops(self) -> None:
+        """
+        Sender thread, at `_FLUSH_STOPS_AND_END`: hand over every registered
+        stop that has its frame and was not handed over. The registry, not
+        the queue, is the authority: a stop whose `put` was lost to an
+        interrupt is found here too.
+        """
+        with self._lock:
+            unsent_stops = [
+                pending_call
+                for pending_call in self._pending_calls_by_id.values()
+                if pending_call.is_stop and self._start_is_wanted(pending_call)
+            ]
+        for pending_call in sorted(unsent_stops, key=lambda stop_call: stop_call.call_id):
+            self._hand_over_if_wanted(pending_call, None)
+
+    def _is_closing(self) -> bool:
+        return self._closing
 
     def _close_websocket(self) -> None:
         try:
@@ -1107,8 +1223,13 @@ class WebSocketClient:
         whatever its timeout (0 included): its timeout and an interrupt only end the
         call for the caller (DEADLINE_EXCEEDED or CANCELLED, "... it is still
         sent ..."). It is never withdrawn, taken back or cancelled, and is
-        sent once there is room, while the connection stays open; if the
-        connection ends first, the details end with "This stop was not sent".
+        sent once there is room, while the connection stays open. close()
+        and leaving the client's `with` block first hand the stops still
+        queued to the connection and wait up to `STOP_FLUSH_TIMEOUT_SECONDS`
+        for them to be written. If the connection ends before a stop was
+        written, the details end with "This stop was not sent". A stop whose
+        caller had stopped waiting and that is not sent is logged at
+        WARNING.
 
         Raises:
             WebSocketRpcError: The call ended with a status other than OK.
@@ -1243,11 +1364,13 @@ class WebSocketClient:
         pending_call = None
         try:
             with self._lock:
-                if self._connection_closed:
+                if self._connection_closed or self._closing:
+                    refusal_details = (
+                        self._closed_details if self._connection_closed else _CLIENT_IS_CLOSING
+                    )
                     raise WebSocketRpcError(
                         grpc.StatusCode.UNAVAILABLE,
-                        _with_stop_not_sent(self._closed_details) if is_stop
-                        else self._closed_details,
+                        _with_stop_not_sent(refusal_details) if is_stop else refusal_details,
                     )
                 call_id = self._unused_call_id()
                 pending_call = _PendingCall(call_id, max_buffered_messages, is_unary)
@@ -1466,11 +1589,20 @@ class WebSocketClient:
         Sender thread: send a `start` taken from the queue, once there is
         room for it, unless its caller has withdrawn it or its timeout has
         passed by then. Always True (the thread goes on).
+
+        Once the client is closing (`_closing`), a stop is handed over at
+        once, without waiting for room, and any other start is ended unsent.
         """
         pending_call, send_deadline = queued_start
         with self._lock:
             start_is_wanted = self._start_is_wanted(pending_call)
         if not start_is_wanted:
+            return True
+        if self._closing:
+            if pending_call.is_stop:
+                self._hand_over_if_wanted(pending_call, None)
+            else:
+                self._end_start_unsent(pending_call, _closed_before_sending())
             return True
         try:
             # While the server is behind with reading, wait here rather
@@ -1479,36 +1611,59 @@ class WebSocketClient:
             # does this thread wait for a call beyond its timeout: the
             # next one in the queue may be content with less room later.
             # A stop is queued without a deadline and waits until there is
-            # room or nothing will be written any more.
+            # room, nothing will be written any more, or the client closes.
             while True:
                 room_available = self._writer.wait_for_room(
                     SEND_BUFFER_BYTES,
                     None if send_deadline is None
                     else max(0.0, send_deadline - time.monotonic()),
+                    stop_waiting=self._is_closing,
                 )
                 writer_is_stopped = self._writer.is_stopped
-                if room_available or writer_is_stopped or not pending_call.is_stop:
+                if (
+                    room_available or writer_is_stopped or not pending_call.is_stop
+                    or self._closing
+                ):
                     break
         except Exception as room_error:
             self._end_start_unsent(pending_call, _request_not_sent(room_error))
             return True
-        if not room_available and not writer_is_stopped:
-            self._end_start_unsent(pending_call, _deadline_passed_before_sending())
-            return True
         if not room_available:
-            with self._lock:
-                closed_details = self._closed_details
-            self._end_start_unsent(
-                pending_call, WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, closed_details)
-            )
-            return True
+            if writer_is_stopped:
+                with self._lock:
+                    closed_details = self._closed_details
+                self._end_start_unsent(
+                    pending_call, WebSocketRpcError(grpc.StatusCode.UNAVAILABLE, closed_details)
+                )
+                return True
+            if not pending_call.is_stop:
+                self._end_start_unsent(
+                    pending_call,
+                    _closed_before_sending() if self._closing
+                    else _deadline_passed_before_sending(),
+                )
+                return True
+            # A stop, and the client is closing: handed over without room.
+        self._hand_over_if_wanted(pending_call, send_deadline)
+        return True
+
+    def _hand_over_if_wanted(self, pending_call: _PendingCall, send_deadline) -> None:
+        """
+        Sender thread: hand the `start` over, unless it is no longer wanted,
+        its timeout has passed (not for a stop, queued with no deadline), or
+        the client is closing (not for a stop either).
+        """
         with self._lock:
             if not self._start_is_wanted(pending_call):
-                return True
+                return
+            if not pending_call.is_stop and self._closing:
+                self._withdraw_start(pending_call)
+                pending_call.set_start_outcome(_closed_before_sending())
+                return
             if send_deadline is not None and time.monotonic() >= send_deadline:
                 self._withdraw_start(pending_call)
                 pending_call.set_start_outcome(_deadline_passed_before_sending())
-                return True
+                return
             pending_call.start_handed_over = True
             encoded_frame = pending_call.encoded_start_frame
             pending_call.encoded_start_frame = None
@@ -1516,7 +1671,6 @@ class WebSocketClient:
             # on it when the timeout passes.
             pending_call.write_ticket = WriteTicket(expires_at=send_deadline)
         self._hand_over_start(pending_call, encoded_frame)
-        return True
 
     def _start_is_wanted(self, pending_call: _PendingCall) -> bool:
         """
@@ -1774,13 +1928,13 @@ class WebSocketClient:
         cannot be read.
         """
         if isinstance(websocket_message, str):
-            self._close_after_unreadable_frame(CloseCode.UNSUPPORTED_DATA)
+            self._flush_stops_then_close(CloseCode.UNSUPPORTED_DATA)
             return f"{_CONNECTION_CLOSED}: the server sent a text frame"
         server_frame = websocket_pb2.ServerFrame()
         try:
             server_frame.ParseFromString(websocket_message)
         except DecodeError:
-            self._close_after_unreadable_frame(CloseCode.INVALID_DATA)
+            self._flush_stops_then_close(CloseCode.INVALID_DATA)
             return f"{_CONNECTION_CLOSED}: the server sent a frame that is not a ServerFrame"
         self._route_frame(server_frame)
         return None
@@ -1792,8 +1946,12 @@ class WebSocketClient:
         failed in a way it did not expect), or the server would go on
         sending into a connection nobody reads.
         """
-        # First, so that no caller waits behind the closing handshake below
-        # (nobody reads the connection any more, so it can take the whole
+        if not connection_is_over:
+            # The socket can still take the stops queued: they go out first,
+            # and are then not failed as "not sent" below.
+            self._flush_queued_stops()
+        # Before the closing handshake below, so that no caller waits behind
+        # it (nobody reads the connection any more, so it can take the whole
         # handshake timeout).
         self._fail_pending_calls(closed_details)
         # Nothing can be sent or cancelled any more: let those threads end.
@@ -1801,6 +1959,15 @@ class WebSocketClient:
         self._starts_to_send.put(None)
         if not connection_is_over:
             self._close_after_unreadable_frame(CloseCode.INTERNAL_ERROR)
+
+    def _flush_stops_then_close(self, close_code) -> None:
+        """
+        Reader thread, after a frame it cannot read: the connection is
+        still open, so the stops queued are handed over and written first
+        (`_flush_queued_stops`), then it is closed with `close_code`.
+        """
+        self._flush_queued_stops()
+        self._close_after_unreadable_frame(close_code)
 
     def _close_after_unreadable_frame(self, close_code) -> None:
         try:
@@ -1837,10 +2004,14 @@ class WebSocketClient:
             if closed_details is not None and self._closed_details == _CONNECTION_CLOSED:
                 self._closed_details = closed_details
             closed_details = self._closed_details
-            # Whether each `start` was handed over, decided under the lock
-            # the sender hands it over under.
+            # Whether each stop's `start` was written, decided under the lock
+            # the sender hands it over under. A frame the writer had not
+            # finished is not carried out (the bridge discards a partial
+            # message), so the stop was not sent; one finished in the
+            # instant after this look is said to be unsent: the safe
+            # direction.
             abandoned_calls = [
-                (pending_call, pending_call.is_stop and not pending_call.start_handed_over)
+                (pending_call, pending_call.is_stop and not _start_was_written(pending_call))
                 for pending_call in self._pending_calls_by_id.values()
             ]
             self._pending_calls_by_id.clear()
@@ -1863,9 +2034,12 @@ def _close_dropped_client(starts_to_send, calls_to_cancel: _CancelQueue) -> None
     whatever thread dropped the last reference, a client thread included,
     possibly in the middle of something else: so it only puts on the two
     queues (neither takes a lock that could be held there) and leaves the
-    closing handshake to the canceller thread.
+    closing handshake to the canceller thread. The sender first sends the
+    stops still queued (`_send_stop_of_a_dropped_client`) and ends at the
+    marker; the canceller waits for that, and for the writer, before it
+    closes the connection.
     """
-    starts_to_send.put(None)
+    starts_to_send.put(_FLUSH_STOPS_AND_END)
     calls_to_cancel.put(_CLOSE_DROPPED_CLIENT)
 
 
@@ -1945,27 +2119,71 @@ def _read_and_route_one_frame(client_reference, websocket) -> str | None:
     return client._read_next_frame(websocket_message)
 
 
-def _send_queued_starts(client_reference, starts_to_send) -> None:
-    """Sender thread: send each queued `start`, in order (see `_send_next_queued_start`)."""
-    while _send_one_queued_start(client_reference, starts_to_send):
-        pass
+def _send_queued_starts(
+    client_reference, starts_to_send, websocket, starts_flushed: threading.Event
+) -> None:
+    """
+    Sender thread: send each queued `start`, in order (see
+    `_send_next_queued_start`). Sets `starts_flushed` however it ends, so
+    that nobody waits for a sender that has gone.
+    """
+    try:
+        while _send_one_queued_start(client_reference, starts_to_send, websocket):
+            pass
+    finally:
+        starts_flushed.set()
 
 
-def _send_one_queued_start(client_reference, starts_to_send) -> bool:
+def _send_one_queued_start(client_reference, starts_to_send, websocket) -> bool:
     """Sender thread: wait for a `start` and send it. False once told to end."""
     queued_start = starts_to_send.get()
     if queued_start is None:
         return False
     client = client_reference()
-    if client is None:
+    if queued_start is _FLUSH_STOPS_AND_END:
+        if client is not None:
+            client._hand_over_registered_stops()
         return False
+    if client is None:
+        # Dropped without close(): its finalizer's marker is on its way.
+        # Until then the stops still queued are sent, and nothing else.
+        _send_stop_of_a_dropped_client(queued_start[0], websocket)
+        return True
     return client._send_next_queued_start(queued_start)
 
 
-def _send_queued_cancels(client_reference, calls_to_cancel: _CancelQueue, websocket) -> None:
+def _send_stop_of_a_dropped_client(pending_call: _PendingCall, websocket) -> None:
+    """
+    Sender thread, the client gone: send the `start` of a stop that is
+    still to be sent; skip anything else. Nobody else uses the call now.
+    """
+    if (
+        not pending_call.is_stop
+        or pending_call.start_withdrawn
+        or pending_call.encoded_start_frame is None
+    ):
+        return
+    encoded_frame = pending_call.encoded_start_frame
+    pending_call.encoded_start_frame = None
+    pending_call.start_handed_over = True
+    try:
+        websocket.send(encoded_frame)
+    except Exception:
+        logger.warning(
+            "A stop (call %d) of a WebSocket client dropped without close() could not be sent",
+            pending_call.call_id,
+            exc_info=True,
+        )
+
+
+def _send_queued_cancels(
+    client_reference, calls_to_cancel: _CancelQueue, websocket, starts_flushed: threading.Event
+) -> None:
     """Canceller thread: send a cancel for each call handed to it."""
     try:
-        while _send_one_queued_cancel(client_reference, calls_to_cancel, websocket):
+        while _send_one_queued_cancel(
+            client_reference, calls_to_cancel, websocket, starts_flushed
+        ):
             pass
     finally:
         # A call given up after this (at its local deadline, say) is not
@@ -1973,7 +2191,9 @@ def _send_queued_cancels(client_reference, calls_to_cancel: _CancelQueue, websoc
         calls_to_cancel.stop()
 
 
-def _send_one_queued_cancel(client_reference, calls_to_cancel: _CancelQueue, websocket) -> bool:
+def _send_one_queued_cancel(
+    client_reference, calls_to_cancel: _CancelQueue, websocket, starts_flushed: threading.Event
+) -> bool:
     """Canceller thread: wait for a call and cancel it. False once told to end."""
     queued_item = calls_to_cancel.get()
     if queued_item is None:
@@ -1981,7 +2201,16 @@ def _send_one_queued_cancel(client_reference, calls_to_cancel: _CancelQueue, web
     if queued_item is _CLOSE_DROPPED_CLIENT:
         # Here, not in the finalizer: the handshake can take
         # `CLOSE_HANDSHAKE_TIMEOUT_SECONDS`. Ends the reader, through
-        # `recv()`, and with it the writer.
+        # `recv()`, and with it the writer. First the stops still queued
+        # are let out: the sender sends them and ends (`starts_flushed`,
+        # set also if it had ended already), then everything the writer
+        # holds is written, both within `STOP_FLUSH_TIMEOUT_SECONDS`.
+        flush_deadline = time.monotonic() + STOP_FLUSH_TIMEOUT_SECONDS
+        try:
+            starts_flushed.wait(STOP_FLUSH_TIMEOUT_SECONDS)
+            websocket.socket.wait_for_room(0, max(0.0, flush_deadline - time.monotonic()))
+        except Exception:
+            logger.exception("Could not flush the stops of a dropped WebSocket client")
         try:
             websocket.close()
         except Exception:
@@ -2041,6 +2270,23 @@ def _stop_not_sent_failure(pending_call: _PendingCall, failure: BaseException) -
     )
     stop_failure.__cause__ = failure.__cause__
     return stop_failure
+
+
+def _start_was_written(pending_call: _PendingCall) -> bool:
+    """Whether the writer has written the call's `start` whole. Read under the client's `_lock`."""
+    return (
+        pending_call.start_handed_over
+        and pending_call.write_ticket is not None
+        and pending_call.write_ticket.written
+    )
+
+
+def _closed_before_sending() -> WebSocketRpcError:
+    return WebSocketRpcError(
+        grpc.StatusCode.UNAVAILABLE,
+        "The client closed the WebSocket connection before the request was sent. "
+        "Nothing was sent",
+    )
 
 
 def _deadline_passed_before_sending() -> WebSocketRpcError:

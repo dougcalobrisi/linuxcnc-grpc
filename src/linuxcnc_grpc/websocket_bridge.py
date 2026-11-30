@@ -341,7 +341,10 @@ class WriteTicket:
     The attributes are written by the `QueuedWriteSocket`, under its lock.
     """
 
-    __slots__ = ("expires_at", "queued_entry_count", "transmission_begun", "withdrawn")
+    __slots__ = (
+        "expires_at", "queued_entry_count", "transmission_begun", "withdrawn",
+        "written_entry_count",
+    )
 
     def __init__(self, expires_at: float | None = None):
         self.expires_at = expires_at
@@ -353,6 +356,21 @@ class WriteTicket:
         # True once they were taken back. Nothing of them was written, and
         # anything still handed over under the ticket is dropped.
         self.withdrawn = False
+        # How many of them the writer has written to the socket, whole.
+        self.written_entry_count = 0
+
+    @property
+    def written(self) -> bool:
+        """
+        True once everything queued under the ticket so far has been written
+        to the socket. False while nothing has been queued under it, and for
+        what was taken back or dropped (the writer stopped).
+        """
+        return (
+            not self.withdrawn
+            and self.queued_entry_count > 0
+            and self.written_entry_count >= self.queued_entry_count
+        )
 
 
 class QueuedWriteSocket:
@@ -569,6 +587,27 @@ class QueuedWriteSocket:
                 self._state.wait(min(seconds_left, threading.TIMEOUT_MAX))
             return not self._stopped
 
+    def wait_until_written(self, write_tickets, timeout_seconds: float | None) -> bool:
+        """
+        Wait until everything queued under each of `write_tickets` has been
+        written (`WriteTicket.written`), for at most `timeout_seconds` (None:
+        without limit). Returns whether it has; False at once once nothing
+        will be written any more.
+        """
+        wait_ends_at = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+        with self._state:
+            while not all(write_ticket.written for write_ticket in write_tickets):
+                if self._stopped:
+                    return False
+                if wait_ends_at is None:
+                    self._state.wait()
+                    continue
+                seconds_left = wait_ends_at - time.monotonic()
+                if seconds_left <= 0:
+                    return False
+                self._state.wait(min(seconds_left, threading.TIMEOUT_MAX))
+            return True
+
     def wake_room_waiters(self) -> None:
         """Have every `wait_for_room` look at its `stop_waiting` again."""
         with self._state:
@@ -719,6 +758,10 @@ class QueuedWriteSocket:
             with self._state:
                 if self._queued_writes and self._queued_writes[0] is next_write:
                     self._queued_writes.popleft()
+                if next_write is not _HALF_CLOSE and next_write[1] is not None:
+                    # Written whole, also if the queue was dropped meanwhile.
+                    next_write[1].written_entry_count += 1
+                    self._state.notify_all()
 
     def _write_all(self, data: bytes) -> bool:
         """

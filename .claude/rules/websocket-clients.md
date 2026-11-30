@@ -47,9 +47,17 @@ paths:
     ported from gRPC relies on it): `_close_when_dropped`, a `weakref.finalize` running
     `_close_dropped_client` (`atexit = False`, detached by `close()`), only puts on the two
     queues, because it may run on any thread, a client thread included, possibly in the
-    middle of something: no lock, no send. The sender ends; the canceller, given
-    `_CLOSE_DROPPED_CLIENT`, runs the closing handshake, which ends the reader and the
-    writer. A stub or a stream made from the client keeps it alive. A fallback; the docs
+    middle of something: no lock, no send. It puts `_FLUSH_STOPS_AND_END` for the sender,
+    which, finding no client behind the weak reference, sends each queued stop that still
+    has its frame straight to the connection (`_send_stop_of_a_dropped_client`), skips
+    anything else and ends at the marker; the canceller, given `_CLOSE_DROPPED_CLIENT`, waits
+    for the sender (`starts_flushed`, set in the sender's `finally`) and for the writer
+    (`wait_for_room(0, ...)`), both within `STOP_FLUSH_TIMEOUT_SECONDS`, then runs the closing
+    handshake, which ends the reader and the writer. The two threads get the connection and
+    the event as loop arguments (neither refers to the client). It matters when the sender
+    holds the client while it deals with one item and stops are queued behind it
+    (`test_stop_queued_behind_the_item_of_a_dropped_client_is_sent`). Stops registered but in
+    no queue die with the client. A stub or a stream made from the client keeps it alive. A fallback; the docs
     still tell users to call `close()` or use `with`. `TestClientDroppedWithoutClose`.
   - **A reader thread that fails closes the connection.** `_read_frames` catches
     `ConnectionClosed` (the normal end) and any other `Exception`: that one is logged, every
@@ -109,9 +117,10 @@ paths:
     the queue; `put()` puts, then checks the flag and empties the queue if it is set, so a
     call given up after the shutdown sentinel was taken is not kept alive by the queue. No
     lock, since the stream finalizer puts too (`TestCancelAfterTheCancellerEnded`).
-  - `close()` returns within about `CLOSE_TIMEOUT_SECONDS` (5.0): the closing handshake runs
-    in `websocket-client-closer` with `CLOSE_HANDSHAKE_TIMEOUT_SECONDS` (2.0), and the socket
-    is shut down if it has not returned by then (`TestCloseFallback`).
+  - `close()` returns within about `CLOSE_TIMEOUT_SECONDS` (5.0) plus, only while a stop is
+    unwritten, `STOP_FLUSH_TIMEOUT_SECONDS` (5.0): the flush of the stops (below), then the
+    closing handshake in `websocket-client-closer` with `CLOSE_HANDSHAKE_TIMEOUT_SECONDS`
+    (2.0), and the socket is shut down if it has not returned by then (`TestCloseFallback`).
   - `WebSocketRpcError(code, details, reason="")` with a `grpc.StatusCode`; `reason` is
     `CallEnd.reason`, and errors the client makes itself have `""`. The final status of a
     call is a 3-tuple `(code, details, reason)` (`_PendingCall.finish`). Not a
@@ -214,14 +223,62 @@ paths:
       passed: `DEADLINE_EXCEEDED` "still sent" at once if the start is not yet handed over,
       else the real answer within the 1 s margin, else `DEADLINE_EXCEEDED` at the margin
       (`test_stop_with_a_timeout_of_0_is_still_sent`).
-    - **When a stop is not sent**: only when the connection is over or was closed. The
-      details then end with "This stop was not sent" (`_with_stop_not_sent`: a closed
-      connection at the call, `_fail_pending_calls` for a stop not handed over (decided
-      under `_lock`), `_end_start_unsent` and the not-gone-out outcomes of
-      `_hand_over_start`, `_stop_not_sent_failure`). If the caller had already left (it was
-      told "still sent"), a warning is logged, since nobody else hears. So `close()`, or
-      leaving the client's `with` block after a `DEADLINE_EXCEEDED`, drops a stop still
-      waiting for room: there is no flush.
+    - **`close()` flushes the stops** (`_flush_queued_stops`, round 3 of #38). Before, it
+      dropped a stop still waiting for room, and also one already handed over but not yet
+      written: `websockets`' `close()` queues the close frame behind it, waits the 2 s
+      handshake and then `close_socket()` clears the writer's queue. So the flush has two
+      halves, under one deadline from the start of `close()`, `STOP_FLUSH_TIMEOUT_SECONDS`
+      (5.0, a module constant; spent only while a stop is unwritten; not the 30 s stall
+      timeout, since `close()` is what `with` exit and a Ctrl+C handler run, and a byte every
+      29 s never stalls):
+      1. Hand over. Under `_lock`: `_closing = True` and `_FLUSH_STOPS_AND_END` on the
+         sender's queue (skipped once the connection is over, the writer has stopped, or a
+         flush has begun). Every stop is registered and queued in one hold of that lock, so
+         every stop is ahead of the marker; a start that is not a stop is put outside it and
+         may land behind, where nobody takes it, and it fails with the rest when the
+         connection ends. Then `wake_room_waiters()`: the sender's `wait_for_room` has
+         `stop_waiting=self._is_closing`. In closing mode the sender hands a stop over without
+         a room wait or deadline check (`WriteTicket(expires_at=None)`; `sendall` only
+         queues, so it does not block), and ends any other start unsent with `UNAVAILABLE`
+         "The client closed the WebSocket connection before the request was sent. Nothing
+         was sent" (`_closed_before_sending`), at once, not after the flush. At the marker,
+         `_hand_over_registered_stops` hands over every registered stop that still has its
+         frame: the registry, not the queue, is the authority, so a stop whose `put` was lost
+         to a second interrupt is found too. `_starts_flushed` is set in the sender's
+         `finally`, so a sender that has ended (the server closed, the rollback) costs no
+         wait.
+      2. Wait for the writer: `QueuedWriteSocket.wait_until_written(tickets, ...)` for the
+         tickets of the stops not written yet. `WriteTicket.written` (shared with the bridge,
+         which does not use it): the writer counts `written_entry_count` when `_write_all`
+         returned True for an entry (also if the queue was dropped meanwhile) and notifies;
+         `written` is True once every entry queued under the ticket so far was written, never
+         for a ticket with nothing queued or one withdrawn. Returns at once when the writer
+         stops.
+      At the deadline with stops unwritten: one WARNING ("N stop(s) were not written to the
+      connection within 5.0 s of close(); closing drops them"). Then the handshake as before.
+      An interrupt during the waits shuts the socket down, puts the end markers on both
+      queues and is raised. Called from the sender thread (a finalizer of something else),
+      it does not wait. A call made once `_closing` is set is refused `UNAVAILABLE` "The
+      client is closing the WebSocket connection" (+ ". This stop was not sent" for a stop).
+      A stop cannot overtake a large upload being written: frames go out whole and the
+      writer is FIFO, which is why the second half has a time bound. Flushed stops skip
+      `wait_for_room` and share `UNWAITED_WRITE_BUFFER_BYTES` (1 MiB) with cancels and pongs;
+      an overflow shuts the socket and they end "not sent" (documented, not guarded).
+    - **The same flush on an unreadable frame from the server** (`_read_next_frame` through
+      `_flush_stops_then_close`, and `_reader_ended(connection_is_over=False)` before it
+      fails the calls): the connection is still open, so the stops go out first and are then
+      not failed as "not sent". The reader thread waits there up to the flush time.
+    - **When a stop is not sent**: only when the connection is over or was closed before the
+      stop was written. The details then end with "This stop was not sent"
+      (`_with_stop_not_sent`: a closed or closing client at the call, `_fail_pending_calls`
+      for a stop whose `start` was not written whole (`_start_was_written`: handed over, with
+      a ticket, `written`; decided under `_lock`; a frame finished in the instant after the
+      look is said to be unsent, the safe direction, and the bridge discards a partial
+      message), `_end_start_unsent` and the not-gone-out outcomes of `_hand_over_start`,
+      `_stop_not_sent_failure`). If the caller had already left (it was told "still sent"), a
+      warning is logged, since nobody else hears. A process that exits without `close()` (the
+      client threads are daemons) loses what is queued; the docs say to end the program
+      through `close()` or the `with` block.
     - **Known bound, not resolved: no priority lane.** The one sender thread sends the starts
       in order, each after `wait_for_room`, so a stop waits behind every earlier start, each
       for up to its own timeout and without limit behind one that has none. Delay, not loss.
@@ -236,7 +293,13 @@ paths:
     a stop stream cancelled, left by `with` and dropped, timeout 0 sent; each shows no
     cancel frame by a marker stream cancelled afterwards, `frames_up_to_a_cancelled_marker`,
     and the id taken until `end`, `assert_id_taken_until_its_end`), `TestStopThatCannotBeSent`
-    (a closed client, `close()` while the stop waits for room, the warning),
+    (a closed client, the warnings with a server that takes nothing),
+    `TestCloseFlushesTheStops` (a stop waiting for room at `close()`, a stop that timed out
+    while queued and then the `with` block ends (codex), a stop behind a backlog the server
+    reads only after 3 s, a queued call that is not a stop, a stop made during `close()`,
+    `close()` after the server closed, no flush time spent without an unwritten stop, a
+    dropped client, an unreadable frame, a second interrupt at every statement of the
+    recovery),
     `TestStopWhoseTimeoutPassesDuringItsHandOver` (a `send` that does not return by the
     timeout: "being sent ... it is still sent", then the start arrives). All but the
     vectors test fail against the client before the change.

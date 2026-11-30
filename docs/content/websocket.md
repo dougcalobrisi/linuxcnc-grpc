@@ -797,19 +797,30 @@ module raises `ModuleNotFoundError` with the command to install it
   interrupted is waited for up to one second; one that only begins to run
   after that returns at once without doing anything.
 - The client is a context manager: leaving the `with` block calls
-  `close()`, which returns within about 5 seconds whatever the server does.
-  After `close()`, or after the connection is lost, running and new calls
-  end with `UNAVAILABLE`. The details say how the connection closed, for
+  `close()`, which returns within about 5 seconds whatever the server does,
+  and up to 5 seconds more while a stop it still has to send is not written
+  (see below). Requests that are not stops and are still waiting to be sent
+  when `close()` begins are not sent: they fail with `UNAVAILABLE` ("The
+  client closed the WebSocket connection before the request was sent.
+  Nothing was sent") at once. After `close()`, or after the connection is
+  lost, running and new calls end with `UNAVAILABLE`; a call made while
+  `close()` runs fails with "The client is closing the WebSocket
+  connection". The details say how the connection closed, for
   example `WebSocket connection closed: the server closed it with code 1001
   (server shutting down)`. A unary call that fails this way may still have
   been carried out on the server.
 - A client that is dropped without `close()` (nothing refers to it any more:
   no variable, stub or stream) closes its connection when it is garbage
-  collected, as a gRPC channel does, and its threads end. That is a
-  fallback: call `close()` or use `with`, which also waits for the threads.
+  collected, as a gRPC channel does, and its threads end. It sends the stops
+  it still has queued first, as `close()` does. That is a fallback: call
+  `close()` or use `with`, which also waits for the threads. A program that
+  exits without either loses what is still queued: end the program through
+  `close()` or the `with` block.
 - If the client's own reader thread fails, the client closes the connection
   with code 1011 and every call fails with `UNAVAILABLE` ("... the client's
-  reader thread failed (...)"); the error is logged.
+  reader thread failed (...)"); the error is logged. On that, and on a frame
+  from the server it cannot read, the stops still queued are sent first, as
+  at `close()`.
 - A request that cannot be handed to the connection (the socket fails while
   it is sent) fails with `UNAVAILABLE` ("The request could not be sent (...).
   Nothing was sent"), with the cause chained.
@@ -866,12 +877,27 @@ module raises `ModuleNotFoundError` with the command to install it
   - its `call_id` stays taken until the server's `end` or the end of the
     connection.
 
-  A stop is not sent only when the connection is over or closed before it
-  could go out. The call then fails with `UNAVAILABLE` and details that end
-  with "This stop was not sent"; if its caller had already stopped waiting,
-  the client logs a warning instead. So `close()`, or leaving the client's
-  `with` block, drops a stop still waiting to be sent: keep the client open
-  until the stop's call has returned. A stop with `timeout=0` is sent too
+  **`close()` sends the stops first.** `close()` and leaving the client's
+  `with` block first hand every stop still waiting to the connection,
+  without waiting for room, and then wait up to 5 seconds
+  (`STOP_FLUSH_TIMEOUT_SECONDS`) for them to be written to the socket, before
+  the connection is closed. So a stop whose caller got `DEADLINE_EXCEEDED`
+  ("... it is still sent ...") is still sent when the `with` block ends right
+  after. A stop is written whole after whatever the connection was already
+  writing (up to 1 MiB of other requests and one message of up to about
+  11 MiB, such as an upload): over a slow link that can take longer than the
+  5 seconds; send stops on a second client then. A stop that is not written
+  by then is dropped, and the client logs a warning.
+
+  A stop is not sent only when the connection ends before it was written
+  (the server closed it or stopped taking data, or `close()` gave up on it).
+  The call then fails with `UNAVAILABLE` and details that end with "This
+  stop was not sent"; if its caller had already stopped waiting, the client
+  logs a warning instead. A stop made once `close()` has begun is not sent
+  either ("The client is closing the WebSocket connection. This stop was not
+  sent"). A `KeyboardInterrupt` that lands before the client has registered
+  the stop means the call was never made, as one a line before the call
+  would; once it is registered, it is sent. A stop with `timeout=0` is sent too
   (the bridge applies no deadline to a stop); its caller is treated like any
   caller whose deadline has passed: `DEADLINE_EXCEEDED` "... it is still
   sent ..." at once if the request is not yet with the connection, otherwise

@@ -365,24 +365,32 @@ def hold_the_room_until(websocket_client_under_test, monkeypatch, room_given):
     Make the client's writer report no room until `room_given` is set, as
     when the server is far behind with reading. Returns an event that is set
     once a send has begun to wait; its `waits_in_progress` list has one entry
-    for every wait that has not returned.
+    for every wait that has not returned. A wait ends without room, as the
+    real one does, once its `stop_waiting` returns True (the client is
+    closing), which it looks at every 10 ms.
     """
     writer = websocket_client_under_test._writer
     real_wait_for_room = writer.wait_for_room
     waiting_for_room = threading.Event()
     waiting_for_room.waits_in_progress = []
 
-    def wait_for_room_held_by_the_test(room_limit_bytes, timeout_seconds=None):
+    def wait_for_room_held_by_the_test(room_limit_bytes, timeout_seconds=None,
+                                       stop_waiting=None):
         waiting_for_room.waits_in_progress.append(timeout_seconds)
         waiting_for_room.set()
         try:
-            room_was_given = room_given.wait(
+            wait_ends_at = time.monotonic() + (
                 STEP_TIMEOUT_SECONDS if timeout_seconds is None
                 else min(timeout_seconds, STEP_TIMEOUT_SECONDS)
             )
-            if not room_was_given:
-                return False
-            return real_wait_for_room(room_limit_bytes, timeout_seconds)
+            while not room_given.is_set():
+                if stop_waiting is not None and stop_waiting():
+                    return False
+                seconds_left = wait_ends_at - time.monotonic()
+                if seconds_left <= 0:
+                    return False
+                room_given.wait(min(0.01, seconds_left))
+            return real_wait_for_room(room_limit_bytes, timeout_seconds, stop_waiting)
         finally:
             waiting_for_room.waits_in_progress.pop()
 
@@ -853,11 +861,11 @@ class TestInterruptedSend:
             real_wait_for_room = writer.wait_for_room
 
             def interrupt_the_caller_while_there_is_no_room(
-                room_limit_bytes, timeout_seconds=None
+                room_limit_bytes, timeout_seconds=None, stop_waiting=None
             ):
                 interrupt_the_main_thread()
                 room_given.wait(STEP_TIMEOUT_SECONDS)
-                return real_wait_for_room(room_limit_bytes, timeout_seconds)
+                return real_wait_for_room(room_limit_bytes, timeout_seconds, stop_waiting)
 
             with monkeypatch.context() as patched:
                 patched.setattr(
@@ -2349,7 +2357,8 @@ class TestSendFailuresAreRpcErrors:
         with WebSocketClient(server.url) as websocket_client_under_test:
             room_error = RuntimeError("no room to look at")
 
-            def wait_for_room_that_fails(room_limit_bytes, timeout_seconds=None):
+            def wait_for_room_that_fails(room_limit_bytes, timeout_seconds=None,
+                                         stop_waiting=None):
                 raise room_error
 
             monkeypatch.setattr(
@@ -3203,7 +3212,51 @@ class TestStopThatCannotBeSent:
             get_status_through(websocket_client_under_test)
         assert "stop" not in status_error.value.details
 
-    def test_stop_still_waiting_for_room_when_the_client_closes_says_it_was_not_sent(
+    def test_stop_whose_caller_left_and_that_could_not_be_written_is_logged(
+        self, scripted_server, monkeypatch, caplog
+    ):
+        """
+        A server that takes nothing: the stop is handed over behind what the
+        writer holds and never written. close() gives up on it after the
+        flush time (a WARNING), its caller had left (DEADLINE_EXCEEDED,
+        "still sent"), so that is logged too, and close() returns.
+        """
+        monkeypatch.setattr(websocket_client, "STOP_FLUSH_TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 0.1)
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        websocket_client_under_test = WebSocketClient(server.url)
+        filler_streams = stall_the_writer(websocket_client_under_test)
+        with pytest.raises(WebSocketRpcError) as call_error:
+            send_stop_through(websocket_client_under_test, timeout=0.2)
+        assert "it is still sent" in call_error.value.details
+        del call_error
+        stop_call = newest_pending_call(websocket_client_under_test)
+        assert stop_call.start_handed_over
+        with caplog.at_level("WARNING", logger=websocket_client.__name__):
+            assert outcome_within(
+                STEP_TIMEOUT_SECONDS, websocket_client_under_test.close
+            )[0] == "returned"
+        warnings = [record.getMessage() for record in caplog.records]
+        assert any("1 stop(s) were not written" in warning for warning in warnings)
+        assert any(
+            f"A stop (call {stop_call.call_id})" in warning and "was not sent" in warning
+            for warning in warnings
+        )
+        server.may_read.set()
+        time.sleep(0.2)
+        assert stop_starts_received(server) == []
+        del filler_streams
+
+
+class TestCloseFlushesTheStops:
+    """
+    close(), leaving the client's `with` block, the finalizer of a client
+    dropped without close() and an unreadable frame from the server first
+    let the stops still queued out, and wait for them to be written, up to
+    `STOP_FLUSH_TIMEOUT_SECONDS`. Requests that are not stops are not sent.
+    """
+
+    def test_stop_still_waiting_for_room_when_the_client_closes_is_sent(
         self, scripted_server, monkeypatch
     ):
         server = scripted_server(reads_and_never_answers)
@@ -3221,34 +3274,216 @@ class TestStopThatCannotBeSent:
             outcome_kind, call_error = stop_call_in_the_background.result_within(
                 STEP_TIMEOUT_SECONDS
             )
+            assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
         finally:
             room_given.set()
-        assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
+        # Handed over without room: the room wait ended at the close.
+        assert waiting_for_room.waits_in_progress == []
         assert outcome_kind == "raised"
         assert call_error.code is grpc.StatusCode.UNAVAILABLE
-        assert call_error.details.endswith("This stop was not sent")
-        assert stop_starts_received(server) == []
+        assert "This stop was not sent" not in call_error.details
+        assert wait_until(lambda: len(stop_starts_received(server)) == 1)
 
-    def test_stop_whose_caller_left_and_that_was_never_sent_is_logged(
-        self, scripted_server, monkeypatch, caplog
+    def test_stop_that_timed_out_while_queued_is_sent_when_the_with_block_ends(
+        self, scripted_server, monkeypatch
     ):
+        """Codex: a stop told DEADLINE_EXCEEDED "still sent", then the `with` block ends."""
+        server = scripted_server(reads_and_never_answers)
+        room_given = threading.Event()
+        try:
+            with WebSocketClient(server.url) as websocket_client_under_test:
+                hold_the_room_until(websocket_client_under_test, monkeypatch, room_given)
+                with pytest.raises(WebSocketRpcError) as call_error:
+                    send_stop_through(websocket_client_under_test, timeout=0.2)
+                assert call_error.value.code is grpc.StatusCode.DEADLINE_EXCEEDED
+                assert "it is still sent" in call_error.value.details
+                assert stop_starts_received(server) == []
+        finally:
+            room_given.set()
+        # The server read it before the close frame: it reads until then.
+        assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+        assert stop_starts_received(server)[0].start.timeout_ms == 200
+
+    def test_stop_handed_over_behind_a_backlog_is_written_before_the_close(
+        self, scripted_server
+    ):
+        """
+        The server reads again 3 s after close() began, later than the 2 s
+        closing handshake: the stop the writer held is still written, then
+        the connection is closed.
+        """
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        websocket_client_under_test = WebSocketClient(server.url)
+        filler_streams = stall_the_writer(websocket_client_under_test)
+        stop_stream = start_stop_stream(websocket_client_under_test)
+        stop_call = stop_stream._pending_call
+        assert start_is_in_the_writer_queue(stop_call)
+        closing = BackgroundCall(websocket_client_under_test.close)
+        time.sleep(3.0)
+        assert closing.is_running()
+        server.may_read.set()
+        assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
+        assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+        assert stop_starts_received(server)[0].call_id == stop_call.call_id
+        del filler_streams, stop_stream
+
+    def test_queued_start_that_is_not_a_stop_is_not_sent_and_fails_at_once(
+        self, scripted_server, monkeypatch
+    ):
+        monkeypatch.setattr(websocket_client, "STOP_FLUSH_TIMEOUT_SECONDS", 30.0)
         server = scripted_server(reads_and_never_answers)
         room_given = threading.Event()
         websocket_client_under_test = WebSocketClient(server.url)
         try:
-            hold_the_room_until(websocket_client_under_test, monkeypatch, room_given)
-            with pytest.raises(WebSocketRpcError) as call_error:
-                send_stop_through(websocket_client_under_test, timeout=0.2)
-            assert "it is still sent" in call_error.value.details
-            with caplog.at_level("WARNING", logger=websocket_client.__name__):
-                closing = BackgroundCall(websocket_client_under_test.close)
-                assert wait_until(
-                    lambda: any("was not sent" in record.getMessage() for record in caplog.records)
-                )
+            waiting_for_room = hold_the_room_until(
+                websocket_client_under_test, monkeypatch, room_given
+            )
+            status_call = BackgroundCall(lambda: get_status_through(websocket_client_under_test))
+            assert waiting_for_room.wait(STEP_TIMEOUT_SECONDS)
+            close_started = time.monotonic()
+            closing = BackgroundCall(websocket_client_under_test.close)
+            outcome_kind, call_error = status_call.result_within(PROMPT_SECONDS)
+            assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
+            close_seconds = time.monotonic() - close_started
         finally:
             room_given.set()
+        assert outcome_kind == "raised"
+        assert call_error.code is grpc.StatusCode.UNAVAILABLE
+        assert call_error.details == (
+            "The client closed the WebSocket connection before the request was sent. "
+            "Nothing was sent"
+        )
+        # No stop was unwritten, so none of the 30 s flush time was spent.
+        assert close_seconds < PROMPT_SECONDS
+        time.sleep(0.2)
+        assert server.kinds_received() == []
+
+    def test_stop_made_after_close_began_is_not_sent(self, scripted_server, monkeypatch):
+        monkeypatch.setattr(websocket_client, "STOP_FLUSH_TIMEOUT_SECONDS", 1.0)
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        websocket_client_under_test = WebSocketClient(server.url)
+        filler_streams = stall_the_writer(websocket_client_under_test)
+        first_stop_stream = start_stop_stream(websocket_client_under_test)
+        closing = BackgroundCall(websocket_client_under_test.close)
+        # close() waits for the first stop to be written, which it is not.
+        assert wait_until(lambda: websocket_client_under_test._closing)
+        with pytest.raises(WebSocketRpcError) as call_error:
+            send_stop_through(websocket_client_under_test)
+        assert call_error.value.code is grpc.StatusCode.UNAVAILABLE
+        assert call_error.value.details == (
+            "The client is closing the WebSocket connection. This stop was not sent"
+        )
         assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
-        assert stop_starts_received(server) == []
+        server.may_read.set()
+        del filler_streams, first_stop_stream
+
+    def test_close_after_the_server_closed_the_connection_is_prompt(self, scripted_server):
+        def closes_at_once(scripted_server, websocket):
+            websocket.close()
+
+        server = scripted_server(closes_at_once)
+        websocket_client_under_test = WebSocketClient(server.url)
+        assert wait_until(lambda: websocket_client_under_test._connection_closed)
+        close_started = time.monotonic()
+        websocket_client_under_test.close()
+        assert time.monotonic() - close_started < PROMPT_SECONDS
+
+    def test_close_with_no_stop_unwritten_spends_none_of_the_flush_time(
+        self, scripted_server, monkeypatch
+    ):
+        """A writer full of requests that are not stops: close() takes what it took before."""
+        monkeypatch.setattr(websocket_client, "STOP_FLUSH_TIMEOUT_SECONDS", 30.0)
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        websocket_client_under_test = WebSocketClient(server.url)
+        filler_streams = stall_the_writer(websocket_client_under_test)
+        close_started = time.monotonic()
+        websocket_client_under_test.close()
+        assert time.monotonic() - close_started < websocket_client.CLOSE_TIMEOUT_SECONDS + 1.0
+        server.may_read.set()
+        del filler_streams
+
+    def test_stop_queued_behind_the_item_of_a_dropped_client_is_sent(
+        self, scripted_server, monkeypatch
+    ):
+        """
+        The sender holds the client while it waits for room for one stop;
+        a second one waits behind it. Dropped without close(), the client
+        is collected once the sender lets go, and the second stop, which the
+        sender then finds with no client, is sent before the connection is
+        closed.
+        """
+        connection_closed_for_the_server = threading.Event()
+
+        def reads_and_reports_the_close(scripted_server, websocket):
+            try:
+                reads_and_never_answers(scripted_server, websocket)
+            except ConnectionClosed:
+                connection_closed_for_the_server.set()
+                raise
+
+        server = scripted_server(reads_and_reports_the_close)
+        room_given = threading.Event()
+        dropped_client = WebSocketClient(server.url)
+        waiting_for_room = hold_the_room_until(dropped_client, monkeypatch, room_given)
+        try:
+            for _ in range(2):
+                try:
+                    send_stop_through(dropped_client, timeout=0.1)
+                except WebSocketRpcError:
+                    pass
+            assert waiting_for_room.waits_in_progress == [None]
+            dropped_client_reference = weakref.ref(dropped_client)
+            del dropped_client
+            gc.collect()
+            # The sender, waiting for room for the first stop, holds it.
+            assert dropped_client_reference() is not None
+        finally:
+            room_given.set()
+        assert wait_until(lambda: (gc.collect(), dropped_client_reference() is None)[1])
+        assert connection_closed_for_the_server.wait(STEP_TIMEOUT_SECONDS)
+        assert len(stop_starts_received(server)) == 2
+        assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
+
+    @pytest.mark.parametrize("unreadable_frame", ["a text frame", b"\xff\xff\xff"])
+    def test_stop_queued_when_the_server_sends_an_unreadable_frame_is_sent(
+        self, scripted_server, monkeypatch, unreadable_frame
+    ):
+        server = scripted_server(reads_and_never_answers)
+        room_given = threading.Event()
+        try:
+            with WebSocketClient(server.url) as websocket_client_under_test:
+                hold_the_room_until(websocket_client_under_test, monkeypatch, room_given)
+                with pytest.raises(WebSocketRpcError):
+                    send_stop_through(websocket_client_under_test, timeout=0.1)
+                stop_call = newest_pending_call(websocket_client_under_test)
+                server.connection.send(unreadable_frame)
+                assert wait_until(lambda: websocket_client_under_test._connection_closed)
+                assert stop_call.start_handed_over
+        finally:
+            room_given.set()
+        assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+
+    @pytest.mark.parametrize("line_number", statement_lines_of(KEEP_STOP))
+    def test_a_second_interrupt_in_the_recovery_leaves_the_stop_to_the_flush(
+        self, scripted_server, line_number
+    ):
+        """
+        Interrupted right after it was registered and again at any statement
+        of the recovery: a registered stop is sent by close() at the latest.
+        """
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            raised_at, (outcome_kind, outcome_value) = make_a_stop_interrupted_at(
+                websocket_client_under_test,
+                [(START_CALL, LINE_AFTER_STOP_REGISTERED), (KEEP_STOP, line_number)],
+            )
+            assert raised_at[0] == ("_start_call", LINE_AFTER_STOP_REGISTERED)
+            assert outcome_kind == "raised"
+            del outcome_value
+            registered_stops = registered_stops_of(websocket_client_under_test)
+        assert len(registered_stops) == 1
+        assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+        assert stop_starts_received(server)[0].call_id == registered_stops[0].call_id
 
 
 MALFORMED_URLS = ["ws://[::1", "ws://host:abc/"]
