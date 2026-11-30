@@ -653,7 +653,9 @@ class WebSocketStream:
     at once, as in gRPC: the next read raises CANCELLED, whatever was still
     buffered or on its way. As a context manager it cancels the call on
     exit. A stream that is dropped without being read to its end is cancelled
-    as well, as a gRPC stream is.
+    as well, as a gRPC stream is. A stream of a stop (a SendCommand that only
+    stops something) ends for its caller in each of these ways, but is never
+    cancelled on the connection: the stop is still sent.
 
     Messages the caller has not read yet are kept up to a limit (see
     `WebSocketClient`). When one more arrives the call is cancelled, and
@@ -722,7 +724,8 @@ class WebSocketStream:
         For StreamErrors that means the subscription is in place. The wait
         ends at the call's own deadline too (the timeout of the call plus
         `LOCAL_DEADLINE_MARGIN_SECONDS`): the call then ends here with
-        DEADLINE_EXCEEDED and is cancelled, as iterating it would.
+        DEADLINE_EXCEEDED and is cancelled, as iterating it would (a stop is
+        not cancelled; see `_PendingCall.is_stop`).
 
         Returns:
             True when the headers have arrived. False if `timeout` seconds
@@ -1099,6 +1102,14 @@ class WebSocketClient:
         A call interrupted (KeyboardInterrupt, for example) once its request
         may have gone out is cancelled.
 
+        A SendCommand that only stops something (E-stop, machine off, abort,
+        pause, jog stop, spindle off) with a timeout other than 0 is the
+        exception to all of this: its timeout and an interrupt only end the
+        call for the caller (DEADLINE_EXCEEDED or CANCELLED, "... it is still
+        sent ..."). It is never withdrawn, taken back or cancelled, and is
+        sent once there is room, while the connection stays open; if the
+        connection ends first, the details end with "This stop was not sent".
+
         Raises:
             WebSocketRpcError: The call ended with a status other than OK.
                 RESOURCE_EXHAUSTED without anything sent if the request is
@@ -1173,6 +1184,7 @@ class WebSocketClient:
         the call are raised while iterating the result. A request that is too
         large, a bad `timeout`, a request that could not be sent within its
         timeout (DEADLINE_EXCEEDED) and a closed connection are raised here.
+        A stop's DEADLINE_EXCEEDED here does not withdraw it (see `call_unary`).
 
         Raises:
             TypeError, ValueError: `max_buffered_messages` is not a whole
@@ -1413,7 +1425,7 @@ class WebSocketClient:
     ) -> WebSocketRpcError:
         """
         End a stop for its caller only and return the error to raise; the
-        stop is still sent. Needs `_lock`.
+        stop is still sent. Takes only the call's own lock.
         """
         pending_call.end_locally(status_code, details)
         return WebSocketRpcError(status_code, details)
@@ -1583,6 +1595,8 @@ class WebSocketClient:
         sent. Otherwise the server has the call, or is getting it, and
         enforces the timeout itself; the caller waits on for its answer
         until the local deadline, where the call is given up and cancelled.
+        A stop is neither taken back nor cancelled: it only ends for the
+        caller at the local deadline.
 
         Several callers may wait for one call (`next(stream)` and
         `wait_for_headers()`) and reach the timeout together: the first deals

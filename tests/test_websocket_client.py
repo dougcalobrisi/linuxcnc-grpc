@@ -3017,3 +3017,43 @@ class TestMalformedUrl:
         assert "Traceback" not in child.stderr
         assert f"Not a WebSocket URL: {malformed_url}: " in child.stderr
         assert "Could not connect" not in child.stderr
+
+
+class TestStopWhoseTimeoutPassesDuringItsHandOver:
+    def test_stop_whose_hand_over_does_not_return_by_its_timeout_is_still_sent(
+        self, scripted_server, monkeypatch
+    ):
+        """
+        Handing the frame to `websockets` can wait (for a closing handshake).
+        At the timeout the caller is told, and the frame still goes out.
+        """
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 60.0)
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_send = websocket_client_under_test._websocket.send
+            send_may_go_on = threading.Event()
+
+            def send_that_waits_first(encoded_frame):
+                if frame_kind(encoded_frame) == "start":
+                    send_may_go_on.wait(STEP_TIMEOUT_SECONDS)
+                real_send(encoded_frame)
+
+            monkeypatch.setattr(websocket_client_under_test._websocket, "send", send_that_waits_first)
+            try:
+                outcome_kind, call_error = outcome_within(
+                    STEP_TIMEOUT_SECONDS,
+                    lambda: send_stop_through(websocket_client_under_test, timeout=0.3),
+                )
+                stop_call = newest_pending_call(websocket_client_under_test)
+            finally:
+                send_may_go_on.set()
+
+            assert outcome_kind == "raised"
+            assert call_error.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            assert "being sent" in call_error.details
+            assert "it is still sent" in call_error.details
+            assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+            assert stop_call.write_ticket.expires_at is None
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == ["start"]
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)

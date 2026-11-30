@@ -212,8 +212,10 @@ paths:
     a stop stream cancelled, left by `with` and dropped, timeout 0 unsent; each shows no
     cancel frame by a marker stream cancelled afterwards, `frames_up_to_a_cancelled_marker`,
     and the id taken until `end`, `assert_id_taken_until_its_end`), `TestStopThatCannotBeSent`
-    (a closed client, `close()` while the stop waits for room, the warning). All but the
-    judgement and timeout-0 tests fail against the client before the change.
+    (a closed client, `close()` while the stop waits for room, the warning),
+    `TestStopWhoseTimeoutPassesDuringItsHandOver` (a `send` that does not return by the
+    timeout: "being sent ... it is still sent", then the start arrives). All but the
+    vectors test and the timeout-0 test fail against the client before the change.
   - A request whose `ClientFrame` exceeds `max_message_bytes` fails locally with
     `RESOURCE_EXHAUSTED` and nothing is sent (the bridge would close the connection, 1009).
   - Streams buffer at most `DEFAULT_MAX_BUFFERED_STREAM_MESSAGES` (1024; client
