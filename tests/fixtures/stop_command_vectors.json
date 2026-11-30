@@ -441,6 +441,13 @@
       "only_stops_things": false,
       "browser_client_answers": true,
       "divergence": "stop-commands.ts does not check UTF-8 in members it does not judge; the server's decode fails on it"
+    },
+    {
+      "name": "a program open with invalid UTF-8, then abort: the server cannot decode it",
+      "hex": "c201050a01ff3001",
+      "only_stops_things": false,
+      "browser_client_answers": true,
+      "divergence": "stop-commands.ts does not check UTF-8 in ProgramCommand.open, a string it does not judge; the server's decode fails on it"
     }
   ]
 }
