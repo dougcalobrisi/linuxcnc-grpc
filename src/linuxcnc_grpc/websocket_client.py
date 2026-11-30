@@ -13,7 +13,8 @@ Python client for the WebSocket bridge.
 
 A gRPC client is the better choice wherever gRPC is available; this one exists
 for places where only a WebSocket gets through, and to test the bridge. It
-needs the optional `websockets` package (`pip install linuxcnc-grpc[websocket]`).
+needs the optional `websockets` package (`pip install 'linuxcnc-grpc[websocket]'`);
+without it, importing this module raises ModuleNotFoundError saying so.
 """
 
 import collections
@@ -34,9 +35,22 @@ import grpc
 from google.protobuf import message_factory
 from google.protobuf.message import DecodeError
 from grpc_health.v1 import health_pb2
-from websockets.exceptions import ConnectionClosed
-from websockets.frames import CloseCode
-from websockets.sync.client import ClientConnection, connect as connect_websocket
+
+try:
+    from websockets.exceptions import ConnectionClosed
+    from websockets.frames import CloseCode
+    from websockets.sync.client import ClientConnection, connect as connect_websocket
+except ModuleNotFoundError as missing_module:
+    # Only a missing `websockets` (or a part of it, in a release older than
+    # the one required) is said to be one: anything else is raised as it is.
+    if missing_module.name is None or missing_module.name.partition(".")[0] != "websockets":
+        raise
+    raise ModuleNotFoundError(
+        "linuxcnc_grpc.websocket_client needs the 'websockets' package (15.0 or newer), "
+        "which is not installed or is too old. Install it with: "
+        "pip install 'linuxcnc-grpc[websocket]'",
+        name="websockets",
+    ) from missing_module
 
 from linuxcnc_pb import hal_pb2, linuxcnc_pb2, websocket_pb2
 

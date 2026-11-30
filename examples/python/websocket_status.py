@@ -16,7 +16,30 @@ Usage:
 import argparse
 import sys
 
-# Try the installed package first, fall back to this checkout
+WEBSOCKET_EXTRA_HINT = "pip install 'linuxcnc-grpc[websocket]'"
+
+
+def is_missing_websockets(import_error: ImportError) -> bool:
+    """Whether the import failed because the websockets package is not installed."""
+    missing_module = getattr(import_error, "name", None) or ""
+    return missing_module.partition(".")[0] == "websockets"
+
+
+def is_missing_this_package(import_error: ImportError) -> bool:
+    """Whether the import failed because this project's packages are not installed."""
+    missing_module = getattr(import_error, "name", None) or ""
+    return missing_module.partition(".")[0] in ("linuxcnc_pb", "linuxcnc_grpc")
+
+
+def exit_for_missing_websockets(import_error: ImportError):
+    print(f"Error: {import_error}", file=sys.stderr)
+    print(f"This example needs the websocket extra: {WEBSOCKET_EXTRA_HINT}", file=sys.stderr)
+    sys.exit(1)
+
+
+# Try the installed package first, fall back to this checkout. Only a missing
+# linuxcnc_pb or linuxcnc_grpc is a reason to fall back: a missing websockets
+# package would fail the same way there, behind a second traceback.
 try:
     from linuxcnc_pb import linuxcnc_pb2
     from linuxcnc_grpc.websocket_client import (
@@ -24,19 +47,28 @@ try:
         WebSocketClient,
         WebSocketRpcError,
     )
-except ImportError:
+    from websockets.exceptions import WebSocketException
+except ImportError as installed_import_error:
+    if is_missing_websockets(installed_import_error):
+        exit_for_missing_websockets(installed_import_error)
+    if not is_missing_this_package(installed_import_error):
+        raise
     from pathlib import Path
     repository_root = Path(__file__).parent.parent.parent
     sys.path.insert(0, str(repository_root / "packages" / "python"))
     sys.path.insert(0, str(repository_root / "src"))
-    from linuxcnc_pb import linuxcnc_pb2
-    from linuxcnc_grpc.websocket_client import (
-        LinuxCNCWebSocketStub,
-        WebSocketClient,
-        WebSocketRpcError,
-    )
-
-from websockets.exceptions import WebSocketException
+    try:
+        from linuxcnc_pb import linuxcnc_pb2
+        from linuxcnc_grpc.websocket_client import (
+            LinuxCNCWebSocketStub,
+            WebSocketClient,
+            WebSocketRpcError,
+        )
+        from websockets.exceptions import WebSocketException
+    except ImportError as checkout_import_error:
+        if is_missing_websockets(checkout_import_error):
+            exit_for_missing_websockets(checkout_import_error)
+        raise
 
 RPC_TIMEOUT = 5.0  # seconds
 CONNECT_TIMEOUT = 10.0  # seconds

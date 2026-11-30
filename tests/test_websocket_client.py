@@ -21,9 +21,12 @@ import hashlib
 import itertools
 import signal
 import socket
+import subprocess
+import sys
 import threading
 import time
 import weakref
+from pathlib import Path
 
 import grpc
 import pytest
@@ -2330,3 +2333,42 @@ class TestSendFailuresAreRpcErrors:
             with pytest.raises(RuntimeError, match="the cancel failed"):
                 with stream:
                     pass
+
+
+# Makes every import of `websockets` fail as if it were not installed.
+WITHOUT_WEBSOCKETS = "import sys; sys.modules['websockets'] = None; "
+
+WEBSOCKET_STATUS_EXAMPLE = (
+    Path(__file__).resolve().parent.parent / "examples" / "python" / "websocket_status.py"
+)
+
+
+def run_python_without_websockets(code):
+    """Run `code` in a child interpreter in which `websockets` cannot be imported."""
+    return subprocess.run(
+        [sys.executable, "-c", WITHOUT_WEBSOCKETS + code],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+class TestWithoutTheWebsocketsPackage:
+    def test_import_names_the_extra_to_install(self):
+        child = run_python_without_websockets(
+            "import linuxcnc_grpc.websocket_client"
+        )
+        assert child.returncode != 0
+        last_line = child.stderr.strip().splitlines()[-1]
+        assert last_line.startswith("ModuleNotFoundError: linuxcnc_grpc.websocket_client needs")
+        assert "pip install 'linuxcnc-grpc[websocket]'" in last_line
+
+    def test_the_example_says_what_to_install_without_a_traceback(self):
+        child = run_python_without_websockets(
+            "import runpy; "
+            f"sys.argv = ['websocket_status.py', '--url', 'ws://127.0.0.1:9']; "
+            f"runpy.run_path({str(WEBSOCKET_STATUS_EXAMPLE)!r}, run_name='__main__')"
+        )
+        assert child.returncode == 1
+        assert "Traceback" not in child.stderr
+        assert "pip install 'linuxcnc-grpc[websocket]'" in child.stderr
