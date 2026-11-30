@@ -976,7 +976,9 @@ class WebSocketClient:
 
     def _set_up_and_start_threads(self) -> None:
         """The rest of the constructor, once the connection is open."""
-        self._lock = threading.Lock()
+        # Reentrant only so that close() can tell whether the calling thread
+        # holds it (`_is_owned`, see close()); no code takes it twice.
+        self._lock = threading.RLock()
         self._pending_calls_by_id: dict[int, _PendingCall] = {}
         # Ids of calls whose `cancel` frame is being handed to the connection,
         # with how many are. Not given to a new call meanwhile even if the
@@ -1120,8 +1122,24 @@ class WebSocketClient:
         may need a lock the interrupted code holds. Raise from the handler
         instead (Python's default SIGINT handler raises KeyboardInterrupt)
         and let the `with` block or a `finally` close the client, or set a
-        flag and act on it in the main loop.
+        flag and act on it in the main loop. A stop that was being made when
+        the handler raised may not have been made.
+
+        Raises:
+            RuntimeError: close() was called on a thread that holds the
+                client's lock, i.e. from code that interrupted the client on
+                that thread. Nothing was changed. This is checked for that
+                lock only; the other locks close() depends on are not
+                looked at, so it does not make a handler safe.
         """
+        # Outside the `try` below: there is nothing to abort. `_is_owned` is
+        # private, but `threading.Condition` has used it since Python 3.2.
+        if self._lock._is_owned():
+            raise RuntimeError(
+                "WebSocketClient.close() was called from code that interrupted the client "
+                "on this thread (a signal handler, __del__ or a finalizer). Raise an "
+                "exception there instead and let the `with` block or a `finally` call close()"
+            )
         try:
             self._flush_queued_stops()
             closing_thread = threading.Thread(

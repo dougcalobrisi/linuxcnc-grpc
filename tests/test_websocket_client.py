@@ -19,6 +19,7 @@ import contextlib
 import gc
 import hashlib
 import itertools
+import os
 import signal
 import socket
 import subprocess
@@ -3894,6 +3895,7 @@ def _close_branches_that_do_not_run(node):
     if isinstance(node, ast.ExceptHandler):
         return node.body  # nothing was interrupted
     if isinstance(node, ast.If) and ast.unparse(node.test) in (
+        "self._lock._is_owned()",  # called from a thread that holds the lock
         "self._connection_closed or self._writer.is_stopped",
         "threading.current_thread() is self._sender_thread",
     ):
@@ -4190,6 +4192,101 @@ class TestFlushNeverFailsTheWriter:
             record for record in caplog.records if "could not be sent" in record.getMessage()
         ]
         assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
+
+
+@contextlib.contextmanager
+def close_on_sigusr1(websocket_client_under_test):
+    """While the block runs, SIGUSR1 calls the client's close() in the handler."""
+    previous_handler = signal.signal(
+        signal.SIGUSR1, lambda signal_number, frame: websocket_client_under_test.close()
+    )
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGUSR1, previous_handler)
+
+
+def sigusr1_to_this_process():
+    os.kill(os.getpid(), signal.SIGUSR1)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="no SIGUSR1 on this platform")
+class TestCloseFromASignalHandler:
+    """
+    close() called by a signal handler that interrupted the client's own
+    code holding the client's lock raises RuntimeError and changes nothing:
+    raised from the handler, it unwinds the interrupted code like any
+    interrupt, and the `with` block's close() then works. (Waiting there
+    would hang: the threads close() waits for need that lock.)
+    """
+
+    def test_close_from_a_handler_inside_the_client_raises_and_the_with_exit_flushes(
+        self, scripted_server
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_queue = websocket_client_under_test._starts_to_send
+
+            class PutThatSignalsOnce:
+                signalled = False
+
+                def put(self, queued_item):
+                    if not PutThatSignalsOnce.signalled and queued_item is not None:
+                        # Inside `_start_call`'s lock hold, after the stop
+                        # was registered: the handler runs before the put.
+                        PutThatSignalsOnce.signalled = True
+                        sigusr1_to_this_process()
+                    real_queue.put(queued_item)
+
+                def __getattr__(self, attribute_name):
+                    return getattr(real_queue, attribute_name)
+
+            websocket_client_under_test._starts_to_send = PutThatSignalsOnce()
+            with close_on_sigusr1(websocket_client_under_test):
+                with pytest.raises(RuntimeError, match="interrupted the client"):
+                    send_stop_through(websocket_client_under_test)
+            assert PutThatSignalsOnce.signalled
+            assert not websocket_client_under_test._closing
+            # The lock was let go when the RuntimeError left `_start_call`.
+            assert not websocket_client_under_test._lock._is_owned()
+            [stop_call] = registered_stops_of(websocket_client_under_test)
+        # The `with` block's close() sent the stop.
+        assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+        time.sleep(0.2)
+        assert [frame.call_id for frame in stop_starts_received(server)] == [stop_call.call_id]
+        assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
+
+    def test_close_from_a_handler_before_the_stop_exists_sends_nothing(
+        self, scripted_server
+    ):
+        """In `_encoded_start_frame`, which for a stop runs before it is registered."""
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            real_encoded_start_frame = websocket_client_under_test._encoded_start_frame
+
+            def encoded_start_frame_that_signals(*call_arguments):
+                sigusr1_to_this_process()
+                return real_encoded_start_frame(*call_arguments)
+
+            websocket_client_under_test._encoded_start_frame = encoded_start_frame_that_signals
+            with close_on_sigusr1(websocket_client_under_test):
+                with pytest.raises(RuntimeError, match="interrupted the client"):
+                    send_stop_through(websocket_client_under_test)
+            assert registered_stops_of(websocket_client_under_test) == []
+        time.sleep(0.2)
+        assert stop_starts_received(server) == []
+        assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
+
+    def test_lock_is_reentrant_only_for_the_guard(self, scripted_server):
+        """The private method the guard uses exists on the lock's type."""
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            assert not websocket_client_under_test._lock._is_owned()
+            with websocket_client_under_test._lock:
+                assert websocket_client_under_test._lock._is_owned()
+                with pytest.raises(RuntimeError, match="interrupted the client"):
+                    websocket_client_under_test.close()
+            assert not websocket_client_under_test._closing
 
 
 def leave_a_stop_by(how, websocket_client_under_test, server, monkeypatch):
