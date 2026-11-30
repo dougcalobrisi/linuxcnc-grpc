@@ -286,7 +286,12 @@ A call goes like this:
    time. The server still sends `end`, normally with `CANCELLED`. The call
    may have been carried out all the same (see
    [Security](#security)). A cancel for a call that has already ended, or for
-   an unknown `call_id`, is ignored.
+   an unknown `call_id`, is ignored. So is a cancel for a
+   `LinuxCNCService.SendCommand` that only stops something (E-stop, machine
+   off, abort, pause, jog stop, spindle off): a stop is not taken back. It is
+   still carried out, its `end` is its real answer, and its `call_id` stays
+   in use until then. (Cancelled while it waited for one of the server's
+   command threads, gRPC would drop it before it reached LinuxCNC.)
 
 **`headers`** is sent for server-streaming calls only, once the gRPC server
 has sent the call's response headers. When that happens depends on the RPC:
@@ -355,8 +360,8 @@ frame protocol, or the client stops taking data.
   ended. The bridge leaves it with the server until the server has answered
   it, also when it is still waiting for one of the server's `SendCommand`
   threads after those 5 seconds (cancelled there, it would never reach
-  LinuxCNC). Only the stop's own `timeout_ms`, a `cancel` frame the client
-  sent for it, or the server shutting down ends it earlier; a server that
+  LinuxCNC). Only the stop's own `timeout_ms` or the server shutting down
+  ends it earlier (a `cancel` frame for it is ignored); a server that
   shuts down waits for it first (see
   [Start the bridge](#start-the-bridge)).
 - Other unary calls received before that point are carried out if the bridge
@@ -365,7 +370,7 @@ frame protocol, or the client stops taking data.
 - Other unary calls that were handed on and are still running 5 seconds
   after the connection ended are cancelled.
 - A `cancel` frame received earlier, or the call's own deadline, still stops
-  a call. The answers are lost.
+  a call (a `cancel` does not stop a stop). The answers are lost.
 - Streams and `WaitComplete` calls are cancelled at once. Cancelling a
   `WaitComplete` changes nothing on the machine: the command it waited for
   runs on.
@@ -660,7 +665,7 @@ LinuxCNC, and so on. These come from the bridge and the frame protocol:
 
 | Code | Number | Condition |
 |------|--------|-----------|
-| `CANCELLED` | 1 | The client sent `cancel` for the call |
+| `CANCELLED` | 1 | The client sent `cancel` for the call (never for a stop, whose `cancel` is ignored) |
 | `DEADLINE_EXCEEDED` | 4 | `timeout_ms` passed, also while the call waited for its turn or before the bridge handed it on, or `timeout_ms` is 0 |
 | `RESOURCE_EXHAUSTED` | 8 | One of the call [limits](#limits) is reached, or the request is larger than the bridge forwards for its method. The message names the limit and its value |
 | `UNIMPLEMENTED` | 12 | `method` is not a method of `LinuxCNCService`, `HalService` or `grpc.health.v1.Health`. The message repeats at most 200 characters of the name |
@@ -691,8 +696,9 @@ The clients also end calls themselves, without an `end` from the server:
   request too large to send.
 - `DEADLINE_EXCEEDED`: a request still waiting in the client to be sent when
   its timeout passed ("Nothing was sent"; it is never sent), or no answer one
-  second after the timeout. In the browser client a stop is never withdrawn
-  this way (see [Browser client](#browser-client-typescript)).
+  second after the timeout. A stop is never withdrawn this way, in either
+  client (see [Python client](#python-client) and
+  [Browser client](#browser-client-typescript)).
 - `ABORTED` (browser client): a command taken out of the send queue by a
   stop queued after it.
 
@@ -762,6 +768,8 @@ module raises `ModuleNotFoundError` with the command to install it
     (`http_proxy`, `no_proxy`, ...), except that a loopback address
     (`localhost`, `127.x.x.x`, `::1`) is always reached directly. `None`
     never uses a proxy, and a string is the URL of the proxy to use.
+- A URL that cannot be parsed (`ws://[::1`, `ws://host:abc/`) raises
+  `ValueError` from the constructor, before anything is tried.
 - Opening fails with the exceptions of the `websockets` package or with an
   `OSError`, not with `WebSocketRpcError`: `ConnectionRefusedError`,
   `TimeoutError`, `websockets.exceptions.InvalidURI`, and
@@ -804,7 +812,7 @@ module raises `ModuleNotFoundError` with the command to install it
   milliseconds, and the server enforces it. A timeout longer than a frame
   can carry (2^32 - 1 ms, about 49.7 days) is sent as that. If no answer has
   arrived one second after the timeout, the client ends the call itself with
-  `DEADLINE_EXCEEDED` and sends a `cancel`. The caller gets the error at
+  `DEADLINE_EXCEEDED` and sends a `cancel` (not for a stop, see below). The caller gets the error at
   that moment; the `cancel` goes out from a thread of its own, so a server
   that holds the connection's closing handshake open does not hold up the
   caller.
@@ -818,12 +826,44 @@ module raises `ModuleNotFoundError` with the command to install it
   raises it. `call_stream` raises it before it returns a stream if the
   request was still waiting for room; if it was already in the connection's
   queue, iterating the stream or `wait_for_headers` raises it. A request that
-  has begun to go out is sent whole.
+  has begun to go out is sent whole. A stop is the exception (see below).
 - A call interrupted (by `KeyboardInterrupt`, for example) whose request has
   not begun to go out is taken back: nothing is sent and its `call_id` is
   free again. That includes a request still in the connection's queue. One
   whose request has begun to go out is cancelled, and its `call_id` stays
-  taken until the server's `end` or the end of the connection.
+  taken until the server's `end` or the end of the connection. A stop is the
+  exception (see below).
+- **A stop is sent whatever its caller does.** For a
+  `LinuxCNCService.SendCommand` that only stops something (E-stop, machine
+  off, abort, pause, jog stop, spindle off; judged as the bridge judges it),
+  nothing the caller does after making the call decides whether it is sent:
+  - its timeout, an interrupt, `cancel()` on a stream made with
+    `call_stream`, leaving that stream's `with` block or dropping it only
+    end the call for the caller, with `DEADLINE_EXCEEDED` or `CANCELLED` and
+    details saying "a stop is not taken back: it is still sent (or was
+    sent) while the connection stays open, and its answer will not be
+    reported";
+  - it is never withdrawn or taken back from the connection's queue, and no
+    `cancel` frame is ever sent for it. It waits for room without a deadline
+    and carries its whole timeout to the bridge;
+  - its `call_id` stays taken until the server's `end` or the end of the
+    connection.
+
+  A stop is not sent only when the connection is over or closed before it
+  could go out. The call then fails with `UNAVAILABLE` and details that end
+  with "This stop was not sent"; if its caller had already stopped waiting,
+  the client logs a warning instead. So `close()`, or leaving the client's
+  `with` block, drops a stop still waiting to be sent: keep the client open
+  until the stop's call has returned. `timeout=0` is never sent, a stop's
+  included (the bridge would refuse it unsent).
+
+  **Stops do not go ahead of other requests.** Requests are sent in the
+  order they were made, each once the connection has room for it, so a
+  stop made while the server is behind with reading waits behind every
+  request made before it: each for up to its own timeout, and without limit
+  behind one that has none (a large upload, say). The stop is delayed, not
+  lost. The browser client sends stops first; in Python, send stops on a
+  second `WebSocketClient` that carries nothing else.
 - A request that would make a WebSocket message larger than
   `max_message_bytes` fails with `RESOURCE_EXHAUSTED`, and nothing is sent.
 - A stream is a `WebSocketStream`. Iterate it to receive the responses.
@@ -836,7 +876,9 @@ module raises `ModuleNotFoundError` with the command to install it
   the same way on exit; if that cancel fails while the `with` block is left
   because of an exception, the failure is logged and the block's own
   exception is the one raised. A stream that is dropped before it ended is
-  cancelled too, and the responses it kept unread are let go at once.
+  cancelled too, and the responses it kept unread are let go at once. A
+  stream of a stop ends for its caller the same way, but the stop is still
+  sent and no `cancel` goes out (see above).
 - `wait_for_headers(timeout=None)` returns `True` once the `headers` frame
   has arrived, and `False` if `timeout` seconds pass first or the stream
   ended normally without headers. If the stream failed before any headers it

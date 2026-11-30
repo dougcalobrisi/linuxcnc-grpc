@@ -74,7 +74,13 @@ paths:
     it) is rewritten, any other missing module is raised as it is. The `websocket_status`
     example falls back to the checkout only for a missing `linuxcnc_pb`/`linuxcnc_grpc`, and
     otherwise prints what to install and exits 1. `TestWithoutTheWebsocketsPackage`.
-  - Opening raises `websockets` exceptions or `OSError`, not `WebSocketRpcError`.
+  - Opening raises `websockets` exceptions or `OSError`, not `WebSocketRpcError`, and
+    `ValueError` for a URL that cannot be parsed (`ws://[::1` from `urlsplit` in
+    `_is_loopback_url`, `ws://host:abc/` from `websockets`' port parsing; the same with
+    `websockets` 15.0 and 17.4), raised before anything is built. Not wrapped by the client: a
+    bad URL is an input error, like a bad `open_timeout`, not a connection failure. The
+    `websocket_status` example catches it separately ("Not a WebSocket URL: ...", exit 1).
+    `TestMalformedUrl` (no thread left; the example run with both URLs, no traceback).
   - **A failed constructor leaves nothing behind.** Everything after the connection is built
     runs in one `try`; on any `BaseException` `_roll_back_construction` sets
     `_construction_failed`, puts `None` on both queues (made before the connection), closes
@@ -129,7 +135,8 @@ paths:
     `DEADLINE_EXCEEDED` normally arrives first. The id stays taken
     until the server's `end`. `wait_for_headers` ends at the same local deadline and gives
     up the call the same way (`TestWaitForHeadersDeadline`).
-  - **The timeout bounds the send.** `_start_call` queues the start for the sender and waits
+  - **The timeout bounds the send** (not for a stop: see "A stop is sent whatever its caller
+    does" below). `_start_call` queues the start for the sender and waits
     (`_wait_until_start_sent`) only until the send deadline (the call's start time plus the
     timeout sent). A start not handed over by then is withdrawn (`_withdraw_start`: its id is
     freed, the encoded frame dropped, the sender skips it) and the call raises
@@ -141,7 +148,7 @@ paths:
     `DEADLINE_EXCEEDED` "... Nothing was sent" and its id is freed. One whose transmission
     began is sent whole, and the server's own deadline answers it.
     `TestTimeoutBoundsTheSend`.
-  - **Interrupts** (`_give_up_on_start`, `_hand_over_start`): a start not yet handed over is
+  - **Interrupts** (`_give_up_on_start`, `_hand_over_start`; not for a stop, below): a start not yet handed over is
     withdrawn and nothing is sent. One handed over is cancelled through `_send_cancel`,
     which first tries `_take_back_unsent_start`: if the writer has not begun on it, it is
     removed from the queue, nothing was sent and the id is freed. Otherwise it may have
@@ -155,6 +162,58 @@ paths:
     While a cancel frame is being handed over its id is not given to a new call
     (`_call_ids_with_cancel_on_its_way`), so a cancel cannot reach a newer call with the same
     id. `TestInterruptedSend`, `TestCancelReachesOnlyItsOwnCall`.
+  - **A stop is sent whatever its caller does.** The rule: nothing the caller does after making
+    the call decides whether a stop is sent; a timeout, an interrupt, `cancel()`, leaving a
+    stream's `with` block, dropping the stream, an overflow or an undecodable message only
+    decide whether the caller hears the answer. `_start_call` judges the request once, with
+    the bridge's function (`stop_commands.encoded_request_only_stops_things`, which imports
+    only `linuxcnc_pb2` and protobuf): `_PendingCall.is_stop` for a `SEND_COMMAND_METHOD`
+    whose request only stops something and whose timeout is not 0. Where it is enforced:
+    - `_send_cancel` returns at once for a stop (every cancel goes through it: the canceller,
+      `cancel_after_start`, the interrupted hand-over), and `_take_back_unsent_start` returns
+      False for one. `WebSocketStream.cancel()`, `_give_up_locally` and `_abandon_call` do
+      not even queue it; they end the call for the caller with `... ; a stop is not taken
+      back: it is still sent (or was sent) while the connection stays open, and its answer
+      will not be reported` (`_STOP_STILL_SENT`).
+    - Never withdrawn: the start is queued with no deadline, so the sender waits for room
+      without one (and waits again if `wait_for_room` returns False with the writer running),
+      skips the hand-over deadline check, and makes `WriteTicket(expires_at=None)`. The
+      caller still waits only until its send deadline: `_wait_until_start_sent` then ends the
+      call locally (`end_locally`, DEADLINE_EXCEEDED "The timeout passed while the stop
+      waited to be sent; ...") and raises, without `_withdraw_start`.
+    - `_give_up_on_start` hands a stop to `_keep_stop_whose_caller_left`: CANCELLED for the
+      caller, messages let go, nothing withdrawn. A start never queued (too large) is
+      withdrawn. One interrupted between the queue's `put` and `start_queued = True` is put
+      again; `_start_is_wanted` is False once the frame was handed over
+      (`encoded_start_frame` None), so it is sent once.
+    - The id stays taken until the stop's `end` or the end of the connection, also when the
+      caller left before the start was handed over.
+    - A timeout of 0 is still never sent (not a stop for these rules): the bridge refuses 0
+      unsent for every client.
+    - **When a stop is not sent**: only when the connection is over or was closed. The
+      details then end with "This stop was not sent" (`_with_stop_not_sent`: a closed
+      connection at the call, `_fail_pending_calls` for a stop not handed over (decided
+      under `_lock`), `_end_start_unsent` and the not-gone-out outcomes of
+      `_hand_over_start`, `_stop_not_sent_failure`). If the caller had already left (it was
+      told "still sent"), a warning is logged, since nobody else hears. So `close()`, or
+      leaving the client's `with` block after a `DEADLINE_EXCEEDED`, drops a stop still
+      waiting for room: there is no flush.
+    - **Known bound, not resolved: no priority lane.** The one sender thread sends the starts
+      in order, each after `wait_for_room`, so a stop waits behind every earlier start, each
+      for up to its own timeout and without limit behind one that has none. Delay, not loss.
+      The browser client's stops go ahead of the other frames; a Python equivalent (stops on
+      the canceller's path, which sends small frames without waiting for room, and the
+      `SendCommand` starts it overtakes ended `ABORTED`) is a follow-up. Meanwhile the docs
+      advise a second client for stops.
+    Tests: `TestStopIsJudgedLikeTheBridge` (the shared function, the vectors, which calls
+    count), `TestStopIsSentWhateverItsCallerDoes` (timeout while waiting for room, timeout
+    while in the writer's queue, the local deadline, an interrupt while waiting for room,
+    between `put` and the flag, while waiting for the answer and at `_start_call`'s return,
+    a stop stream cancelled, left by `with` and dropped, timeout 0 unsent; each shows no
+    cancel frame by a marker stream cancelled afterwards, `frames_up_to_a_cancelled_marker`,
+    and the id taken until `end`, `assert_id_taken_until_its_end`), `TestStopThatCannotBeSent`
+    (a closed client, `close()` while the stop waits for room, the warning). All but the
+    judgement and timeout-0 tests fail against the client before the change.
   - A request whose `ClientFrame` exceeds `max_message_bytes` fails locally with
     `RESOURCE_EXHAUSTED` and nothing is sent (the bridge would close the connection, 1009).
   - Streams buffer at most `DEFAULT_MAX_BUFFERED_STREAM_MESSAGES` (1024; client
@@ -197,7 +256,9 @@ paths:
     yielding buffered messages until the server's `end` (a stream without a timeout whose
     server never answered waited for ever). The id stays taken until the server's `end`.
     `__exit__` logs a cancel that fails while the `with` block is left because of an
-    exception, so the block's exception is the one raised. `TestCancelEndsTheStreamAtOnce`,
+    exception, so the block's exception is the one raised. A stream of a stop ends for the
+    caller the same way, but no cancel is queued and the stop is still sent (see above).
+    `TestCancelEndsTheStreamAtOnce`,
     `TestCancelDuringAClosingHandshake`.
   - `proxy=True` lets `websockets` follow the environment's proxy settings, except that a
     loopback URL (`localhost`, 127/8, `::1`; `_is_loopback_url`) connects directly, as a

@@ -150,7 +150,8 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     fault in the bridge or in `websockets`.
     `test_failure_while_reading_ends_the_connection_like_any_other_end`.
   - **A stop is never cancelled because its connection ended.** `_start_call` decodes every
-    `SendCommand` request once (`_request_only_stops_things`, the request no larger than
+    `SendCommand` request once (`stop_commands.encoded_request_only_stops_things`, shared with
+    the Python client; the request no larger than
     `MAX_COMMAND_REQUEST_BYTES`) and sets `_BridgedCall.is_stop`; `serve()`'s `finally` skips
     those calls. Reason, from grpcio's server and reproduced by the test below: the server's
     servicer sends a stop whatever became of its client, but only once its handler runs, and
@@ -160,8 +161,24 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     stop. The connection does not wait for the stop beyond the grace time: its thread ends,
     the bridge forgets it, and only gRPC's done-callback keeps the connection object until
     the call ends (`_finish_call` then finds the sending thread gone and queues nothing).
-    What still ends a stop early: the client's `cancel` frame for it, its own `timeout_ms`
-    (both the client's decision), and `channel.close()` in `close()` after the wait below.
+    What still ends a stop early: its own `timeout_ms` (the client's decision) and
+    `channel.close()` in `close()` after the wait below.
+  - **A `cancel` frame for a stop is ignored** (`_cancel_call` returns for `call.is_stop`),
+    for the same reason: a stop cancelled while it waits for a command thread is dropped by
+    gRPC before its handler runs. Reproduced before the change with
+    `stop_queued_behind_busy_command_threads()` and a cancel for the stop: the answer was
+    `end` CANCELLED ("Locally cancelled by application!"), the servicer never saw the stop's
+    serial and the command queued with it ran. Now the call runs to its answer or its own
+    deadline and its `end` is that answer. A stop never waits in the bridge
+    (`take_call_slot` hands every SendCommand on), so `_end_waiting_call` is not involved.
+    Cost: a client that cancels a stop keeps its id, and one of the 256 `SendCommand` places,
+    until the server answers, which is what a stop costs anyway. Neither included client
+    sends such a frame (see `websocket-clients.md`); the protocol already says a client must
+    cope with a real answer after a cancel.
+    `TestCancelFrameForAStop::test_cancel_frame_does_not_drop_a_stop_that_waits_for_a_command_thread`
+    (the cancels for the stop and for the command, then a GetStatus whose `end` shows both
+    cancels were read; the stop's `end` is OK with its `CommandResponse`, the command's is
+    CANCELLED and it never runs; it fails with the early return removed).
     The bridge keeps the gRPC calls of the stops handed on in `_stops_in_flight`
     (`watch_stop_in_flight`, from `_hand_call_to_grpc_locked`: `_state` then `_lock`; removed
     by a done-callback, `_forget_stop_in_flight`).
@@ -203,8 +220,8 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   `test_request_limits_fit_what_the_methods_carry`), then `MAX_COMMANDS_PER_CONNECTION` (256)
   for `SEND_COMMAND_METHOD` (`/linuxcnc.LinuxCNCService/SendCommand` only; HAL's
   `SendCommand` is an ordinary short call). A command at the cap is still forwarded when
-  `_request_only_stops_things` (the request decoded with `linuxcnc_pb2`, then
-  `stop_commands.only_stops_things`; a request that does not decode is not a stop) says it
+  `stop_commands.encoded_request_only_stops_things` (the request decoded with `linuxcnc_pb2`,
+  then `only_stops_things`; a request that does not decode is not a stop) says it
   only stops something; it is counted like any command
   (`test_commands_have_a_limit_of_their_own_which_never_refuses_a_stop`). Then
   `MAX_LONG_RUNNING_CALLS_PER_CONNECTION` (4) for a long-running call, **a stream or a
@@ -720,7 +737,14 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     included) is kept and not raised until the server has stopped: main's stop sequence runs
     unchanged, `server.stop(grace=SHUTDOWN_GRACE_PERIOD)` (which `create_server`'s wrapper
     turns into health `NOT_SERVING` and `servicer.close()`, see "Starting without LinuxCNC")
-    and the wait bounded by `SHUTDOWN_WAIT_TIMEOUT`; then the kept bridge failure is raised;
+    and the wait bounded by `SHUTDOWN_WAIT_TIMEOUT`; then the kept bridge failure is raised.
+    If `server.stop` (or the wait) raises as well, that failure is raised and the kept bridge
+    failure is logged ("Closing the WebSocket bridge failed as well", `exc_info=` the kept
+    exception), so neither is lost; not the stop wrapper's "raise the first failure" rule,
+    because the later failure is the one already propagating and may be an interrupt, which
+    an earlier `Exception` must not replace (`TestBridgeAndServerStopBothFail`: both fail, the
+    stop's is raised and the bridge's logged; with a failure already propagating, that one is
+    raised and the other two logged);
     the signal handlers are put back in the outer `finally` after all of that. **On the
     unrecoverable path** (the loop ended because `on_unrecoverable` reported) a bridge
     `Exception` is logged with `logger.exception` ("Closing the WebSocket bridge failed") and
