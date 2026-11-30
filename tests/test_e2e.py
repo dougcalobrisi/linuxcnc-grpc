@@ -2593,6 +2593,9 @@ def settle_after_freeze(stub, send, outcome):
 class TestE2EUnresponsiveTask:
     """A command for a frozen task does not stall the rest of the server."""
 
+    # Up to HUNT_SECONDS to freeze the task holding nothing, then 60 s RPC
+    # deadlines and the settle after the thaw: near 300 s in the worst case.
+    @pytest.mark.timeout(600)
     def test_frozen_task_blocks_only_the_command(self, linuxcnc_stub, grpc_channel):
         from concurrent import futures
 

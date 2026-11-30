@@ -86,7 +86,8 @@ next test, its teardown, the summary and the JUnit file (the e2e job reads one).
   legitimately take longer carries its own `@pytest.mark.timeout(...)`** with a comment saying
   why: the health storm (`STORM_HARD_TIMEOUT + 30`; its child's own hard timeout stays the
   mechanism that names the failure), `tests/test_e2e.py` (`pytestmark` 300 s for the module, 600
-  s for the status-buffer hunt, 900 s for `FROZEN_STOP_ROUNDS` frozen rounds). Do not switch it
+  s for the two tests that freeze the task once (the status-buffer hunt and the frozen-task
+  test), 900 s for `FROZEN_STOP_ROUNDS` frozen rounds). Do not switch it
   off (`timeout(0)`): an e2e hang costs the job's 30 minutes.
 - Do not give a helper such as `get_status_through` a default timeout instead: a timeout changes
   what the client does. A call meant to return goes through `outcome_within(STEP_TIMEOUT_SECONDS,

@@ -833,7 +833,7 @@ class TestInterruptedSend:
                     websocket_client_under_test._websocket, "send", send_and_interrupt_the_caller
                 )
                 try:
-                    with main_thread_interrupts.expected(), pytest.raises(KeyboardInterrupt):
+                    with pytest.raises(KeyboardInterrupt), main_thread_interrupts.expected():
                         start_status_stream(websocket_client_under_test)
                 finally:
                     interrupt_caught.set()
@@ -864,7 +864,7 @@ class TestInterruptedSend:
                     writer, "wait_for_room", interrupt_the_caller_while_there_is_no_room
                 )
                 try:
-                    with main_thread_interrupts.expected(), pytest.raises(KeyboardInterrupt):
+                    with pytest.raises(KeyboardInterrupt), main_thread_interrupts.expected():
                         start_status_stream(websocket_client_under_test)
                 finally:
                     room_given.set()
@@ -919,7 +919,7 @@ class TestInterruptedSend:
 
         server = scripted_server(interrupts_the_caller_once_the_call_started)
         with WebSocketClient(server.url) as websocket_client_under_test:
-            with main_thread_interrupts.expected(), pytest.raises(KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt), main_thread_interrupts.expected():
                 get_status_through(websocket_client_under_test)
 
             assert wait_until(lambda: server.kinds_received() == ["start", "cancel"])
