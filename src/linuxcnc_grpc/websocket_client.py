@@ -1961,7 +1961,7 @@ class WebSocketClient:
         if not connection_is_over:
             # The socket can still take the stops queued: they go out first,
             # and are then not failed as "not sent" below.
-            self._flush_queued_stops()
+            self._flush_queued_stops_or_log()
         # Before the closing handshake below, so that no caller waits behind
         # it (nobody reads the connection any more, so it can take the whole
         # handshake timeout).
@@ -1978,8 +1978,15 @@ class WebSocketClient:
         still open, so the stops queued are handed over and written first
         (`_flush_queued_stops`), then it is closed with `close_code`.
         """
-        self._flush_queued_stops()
+        self._flush_queued_stops_or_log()
         self._close_after_unreadable_frame(close_code)
+
+    def _flush_queued_stops_or_log(self) -> None:
+        """Reader thread: `_flush_queued_stops`, whose failure must not keep it from closing."""
+        try:
+            self._flush_queued_stops()
+        except Exception:
+            logger.exception("Sending the stops queued before the connection closes failed")
 
     def _close_after_unreadable_frame(self, close_code) -> None:
         try:
