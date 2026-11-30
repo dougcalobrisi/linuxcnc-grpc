@@ -242,7 +242,8 @@ export interface CallOptions {
    * carries the time that is left as CallStart.timeout_ms, and the server
    * ends the call with DEADLINE_EXCEEDED when that passes. A start still
    * waiting when the deadline passes is never sent: the call fails with
-   * DEADLINE_EXCEEDED ("Nothing was sent"). 0 always ends there.
+   * DEADLINE_EXCEEDED ("Nothing was sent"). 0 always ends there, except
+   * for a stop (below).
    *
    * A call that was sent and has no answer LOCAL_DEADLINE_MARGIN_MS after
    * its deadline (a connection that no longer carries anything) is given up
@@ -255,9 +256,10 @@ export interface CallOptions {
    * start always carries the whole timeoutMs. If it still waits in the client
    * at its deadline, the call fails with DEADLINE_EXCEEDED then and the stop
    * is still sent once the connection lets it through; if it was sent, the
-   * call is given up as above but no cancel frame is sent. A timeoutMs of 0
-   * is the exception: the bridge refuses such a start unsent, so it is not
-   * sent at all.
+   * call is given up as above but no cancel frame is sent. The bridge does
+   * not apply timeout_ms to a stop, so a timeoutMs of 0 sends it too: the
+   * caller gets the answer if it comes within LOCAL_DEADLINE_MARGIN_MS, else
+   * DEADLINE_EXCEEDED (at once, "still sent", if the start still waits).
    */
   timeoutMs?: number;
   /**
@@ -271,7 +273,11 @@ export interface CallOptions {
    * A stop (a SendCommand that only stops something) is the exception: it
    * is still sent, also when the signal had already fired when the call was
    * made, and no cancel frame is sent for it; the call fails with CANCELLED
-   * all the same.
+   * all the same. An abort that fires inside the WebSocket's send() of the
+   * start is heard like any other. A call the client could not start (the
+   * connection is over, too large, a timeoutMs of 0 for a call that is not a
+   * stop) fails with its own reason, also if the signal fires before that
+   * failure arrives.
    */
   signal?: AbortSignalLike;
   /**
@@ -661,6 +667,8 @@ export class ServerStream<T> implements AsyncIterable<T> {
   /**
    * Cancels the call. A reader waiting for the next message gets CANCELLED.
    * A stop is not taken back: it is still sent, only its answer is not reported.
+   * A call that could not be started is not changed: it fails with its own
+   * reason ("This stop was not sent" for a stop).
    */
   cancel(): void {
     if (this.finished || this.callHandle === NOT_STARTED_HANDLE) {

@@ -1103,7 +1103,11 @@ not exported.
   starts when the method is called. Leaving a `for await` loop early
   cancels the call, and so do `stream.cancel()` and the `signal` (except
   for a stop made with `callStream`, which is still sent, see above). After
-  `cancel()` or the signal, the iteration throws `CANCELLED`. `stream.accepted` is a `Promise`
+  `cancel()` or the signal, the iteration throws `CANCELLED`, except for a
+  call the client could not start (the connection is over, too large, a
+  `timeoutMs` of 0 for a call that is not a stop, a request that does not
+  encode): that one throws its own error, "This stop
+  was not sent" for a stop. `stream.accepted` is a `Promise`
   that resolves when the `headers` frame or the first message arrives (for
   `StreamErrors`: the subscription is in place), and rejects if the call
   fails first. A stream can be iterated once.

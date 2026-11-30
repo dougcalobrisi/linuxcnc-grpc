@@ -415,10 +415,12 @@ paths:
     (its start went out; the id is kept until `end`), a stop gets `stopCancelledError` and no
     cancel frame. Adding the listener before `startCall` does not work in `runUnary` (the
     abort handler needs the handle being assigned). A `NOT_STARTED_HANDLE` (connection over,
-    `timeoutMs` 0 for a call that is not a stop, too large, a send that threw) gets no
-    listener and no abort: its `onEnd` is a microtask away with the real reason, "This stop
-    was not sent" included, and `ServerStream.cancel()` returns without finishing for it, for
-    the same reason. Do not take a stream's cancel text from `callIsAStop` (true also for a
+    `timeoutMs` 0 for a call that is not a stop, too large, an encode failure in
+    `streamMethod`) gets no listener and no abort: its `onEnd` is a microtask away with the
+    real reason, "This stop was not sent" included, and `ServerStream.cancel()` returns
+    without finishing for it, for the same reason. A start whose `send()` threw also returns
+    `NOT_STARTED_HANDLE`, but its `onEnd` already ran inside `startCall` (`shutDown`); the
+    `settled`/`finished` check before the handle test is what returns there. Do not take a stream's cancel text from `callIsAStop` (true also for a
     stop that could not be started); it comes from `callHandle.isStop`. Tests:
     `describe('an abort inside send(), and a call that was never started')`.
   - **Not sent only when it cannot be**: the connection is over or ends first (`shutDown`
@@ -517,7 +519,8 @@ paths:
   `DEFAULT_MAX_BUFFERED_STREAM_MESSAGES` (1024), the client option `maxBufferedStreamMessages`
   or the call option `maxBufferedMessages`. One more cancels the call and fails the stream
   with `RESOURCE_EXHAUSTED` after the kept messages. No reconnect: after a close every call
-  fails with `UNAVAILABLE`. A frame it cannot read closes the socket with 4000.
+  fails with `UNAVAILABLE`. A frame it cannot read closes the socket with 4000, after the
+  queued stops have been handed over (`closeOpenSocket`).
   A `send()` that throws (the flush at open, a start, a cancel) ends the connection
   (`sendFrame` returns the error, `failSend` calls `shutDown`): nothing more is sent, the
   socket is closed with 4001, `opened()` and every call fail `UNAVAILABLE` (the detail uses

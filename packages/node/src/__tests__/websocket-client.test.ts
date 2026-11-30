@@ -12,6 +12,7 @@ import {
   JogType,
   LinuxCNCCommand,
   LinuxCNCStatus,
+  SpindleCommand,
   TaskMode,
   TaskState,
 } from '../browser';
@@ -1922,15 +1923,31 @@ describe('a frame from the server that cannot be read, with stops queued', () =>
     const { client, socket, framesSentBeforeClose } = await fullBufferClient();
     const estop = client.linuxcnc.sendCommand({ state: { state: TaskState.STATE_ESTOP } });
     const jogStop = client.linuxcnc.sendCommand({ jog: { type: JogType.JOG_STOP, index: 0 } });
+    // A stop whose caller has already been answered (CANCELLED) is flushed too.
+    const abortController = new AbortController();
+    const abortedSpindleOff = client.linuxcnc.sendCommand(
+      { spindle: { command: SpindleCommand.SPINDLE_CMD_OFF, spindle: 0 } },
+      { signal: abortController.signal }
+    );
+    abortController.abort();
+    await expectRpcError(abortedSpindleOff, GrpcStatusCode.CANCELLED);
     // Made after the stops, so not overtaken: they wait in the other lane.
     const mdiCall = client.linuxcnc.sendCommand({ mdi: { command: 'G0 X1' } });
     const statusCall = client.linuxcnc.getStatus();
     expect(sentMethods(socket)).toEqual(['/linuxcnc.LinuxCNCService/UploadFile']);
 
     socket.deliverRaw(rawFrame);
-    expect(sentMethods(socket)).toEqual(['/linuxcnc.LinuxCNCService/UploadFile', SEND_COMMAND, SEND_COMMAND]);
-    expect(socket.sentFrames.slice(1).map((frame) => frame.callId)).toEqual([2, 3]);
-    expect(framesSentBeforeClose).toEqual([3]);
+    expect(sentMethods(socket)).toEqual([
+      '/linuxcnc.LinuxCNCService/UploadFile',
+      SEND_COMMAND,
+      SEND_COMMAND,
+      SEND_COMMAND,
+    ]);
+    expect(socket.sentFrames.slice(1).map((frame) => frame.callId)).toEqual([2, 3, 4]);
+    expect(LinuxCNCCommand.decode(socket.sentFrames[3].start!.request).spindle?.command).toBe(
+      SpindleCommand.SPINDLE_CMD_OFF
+    );
+    expect(framesSentBeforeClose).toEqual([4]);
     expect(socket.closeCalls).toEqual([{ code: 4000, reason: 'protocol error' }]);
     for (const sentStop of [estop, jogStop]) {
       const stopError = await expectRpcError(sentStop, GrpcStatusCode.UNAVAILABLE);
