@@ -21,6 +21,7 @@ import contextlib
 import inspect
 import ipaddress
 import itertools
+import logging
 import math
 import queue
 import socket
@@ -49,6 +50,8 @@ from .websocket_bridge import (
     WriteTicket,
     connection_with_queued_writes,
 )
+
+logger = logging.getLogger(__name__)
 
 # call_id is a uint32 on the wire.
 MAX_CALL_ID = 2**32 - 1
@@ -151,6 +154,24 @@ def _checked_timeout_seconds(timeout, argument_name: str = "timeout"):
     if math.isinf(timeout):
         return None
     return min(timeout, MAX_TIMEOUT_MILLISECONDS / 1000.0)
+
+
+def _checked_positive_count(count, argument_name: str) -> int:
+    """
+    `count` checked as a number of messages or bytes: a whole number of at
+    least 1. Checked where it is given, before anything is sent: used
+    unchecked, a bad value fails only once the first message arrives, in the
+    reader thread, which ends the connection for every call on it.
+
+    Raises:
+        TypeError: `count` is not an int (a bool is not one).
+        ValueError: `count` is less than 1.
+    """
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise TypeError(f"{argument_name} must be a whole number, not {count!r}")
+    if count < 1:
+        raise ValueError(f"{argument_name} must be at least 1, not {count}")
+    return count
 
 
 def timeout_to_milliseconds(timeout) -> int | None:
@@ -707,6 +728,10 @@ class WebSocketClient:
         max_buffered_stream_messages: Messages of one stream kept for a
             caller that has not read them yet. Default:
             `DEFAULT_MAX_BUFFERED_STREAM_MESSAGES`.
+
+            `max_message_bytes` and `max_buffered_stream_messages` must be
+            whole numbers of at least 1 (TypeError, ValueError otherwise,
+            before anything is built).
         proxy: True (the default) uses the proxy the environment or the
             system configures for the address (`http_proxy`, `no_proxy`,
             ...), except that a loopback address ("localhost", 127.x.x.x,
@@ -725,10 +750,12 @@ class WebSocketClient:
     ):
         # Checked before anything is built, by the rules of a call's timeout.
         open_timeout = _checked_timeout_seconds(open_timeout, "open_timeout")
-        self._max_message_bytes = max_message_bytes
+        self._max_message_bytes = _checked_positive_count(max_message_bytes, "max_message_bytes")
         if max_buffered_stream_messages is None:
             max_buffered_stream_messages = DEFAULT_MAX_BUFFERED_STREAM_MESSAGES
-        self._max_buffered_stream_messages = max_buffered_stream_messages
+        self._max_buffered_stream_messages = _checked_positive_count(
+            max_buffered_stream_messages, "max_buffered_stream_messages"
+        )
         # Every connection `websockets` begins to build, recorded by the
         # connection itself before it starts its receiving thread, so that a
         # failed constructor can close it whenever the failure comes. Its
@@ -1013,9 +1040,16 @@ class WebSocketClient:
         the call are raised while iterating the result. A request that is too
         large, a bad `timeout`, a request that could not be sent within its
         timeout (DEADLINE_EXCEEDED) and a closed connection are raised here.
+
+        Raises:
+            TypeError, ValueError: `max_buffered_messages` is not a whole
+                number of at least 1 (nothing is sent), or `timeout` is bad.
         """
         if max_buffered_messages is None:
             max_buffered_messages = self._max_buffered_stream_messages
+        else:
+            # Before anything is sent; see `_checked_positive_count`.
+            _checked_positive_count(max_buffered_messages, "max_buffered_messages")
         sent_calls = []
         try:
             pending_call = self._start_call(
@@ -1481,16 +1515,33 @@ class WebSocketClient:
         next.
         """
         closed_details = None
+        # False if this thread ends while the connection is still open: an
+        # exception it did not expect. The connection is then closed here,
+        # or the server would go on sending into a connection nobody reads.
+        connection_is_over = False
         try:
             while closed_details is None:
                 closed_details = self._read_next_frame()
+            connection_is_over = True  # `_read_next_frame` closed it
         except ConnectionClosed as connection_closed:
             closed_details = _describe_close(connection_closed)
+            connection_is_over = True
+        except Exception as reader_error:
+            logger.exception("The WebSocket client's reader thread failed; closing the connection")
+            closed_details = (
+                f"{_CONNECTION_CLOSED}: the client's reader thread failed "
+                f"({type(reader_error).__name__}: {reader_error})"
+            )
         finally:
+            # First, so that no caller waits behind the closing handshake
+            # below (nobody reads the connection any more, so it can take
+            # the whole handshake timeout).
             self._fail_pending_calls(closed_details)
             # Nothing can be sent or cancelled any more: let those threads end.
             self._calls_to_cancel.put(None)
             self._starts_to_send.put(None)
+            if not connection_is_over:
+                self._close_after_unreadable_frame(CloseCode.INTERNAL_ERROR)
 
     def _read_next_frame(self) -> str | None:
         """

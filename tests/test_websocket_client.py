@@ -2034,3 +2034,106 @@ class TestCancelAfterTheCancellerEnded:
         del late_call
         gc.collect()
         assert late_call_reference() is None
+
+
+BAD_COUNTS = [
+    (0, ValueError),
+    (-1, ValueError),
+    (True, TypeError),
+    ("10", TypeError),
+    (10.0, TypeError),
+]
+
+
+class TestCountOptionsChecked:
+    """
+    Counts of messages and bytes are checked where they are given. Used
+    unchecked, a bad one failed only in the reader thread, at the first
+    message, and took every other call on the connection with it.
+    """
+
+    @pytest.mark.parametrize(
+        ("option_name", "bad_count", "expected_error"),
+        [
+            (option_name, bad_count, expected_error)
+            for option_name in ("max_message_bytes", "max_buffered_stream_messages")
+            for bad_count, expected_error in BAD_COUNTS
+        ]
+        # None means the default for the buffer, but there is no default
+        # in place of a given max_message_bytes.
+        + [("max_message_bytes", None, TypeError)],
+    )
+    def test_bad_client_option_is_refused_before_anything_is_built(
+        self, no_threads_left_behind, monkeypatch, option_name, bad_count, expected_error
+    ):
+        def connect_that_must_not_run(*connect_arguments, **connect_options):
+            raise AssertionError("a connection was begun")
+
+        monkeypatch.setattr(websocket_client, "connect_websocket", connect_that_must_not_run)
+        with pytest.raises(expected_error) as option_error:
+            WebSocketClient("ws://127.0.0.1:9", **{option_name: bad_count})
+        assert option_name in str(option_error.value)
+        assert client_thread_names() == []
+
+    @pytest.mark.parametrize(("bad_count", "expected_error"), BAD_COUNTS)
+    def test_bad_max_buffered_messages_is_refused_with_nothing_sent(
+        self, scripted_server, bad_count, expected_error
+    ):
+        server = scripted_server(answers_streams_with_messages(2, 16))
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            running_stream = start_status_stream(websocket_client_under_test)
+            with pytest.raises(expected_error) as option_error:
+                start_status_stream(websocket_client_under_test, max_buffered_messages=bad_count)
+            assert "max_buffered_messages" in str(option_error.value)
+            # The other stream and the connection are untouched.
+            assert [status.version[:1] for status in itertools.islice(running_stream, 2)] == [
+                "0", "1"
+            ]
+            assert server.kinds_received() == ["start"]
+            assert websocket_client_under_test._pending_calls_by_id.keys() == {
+                running_stream._pending_call.call_id
+            }
+
+
+class TestReaderThreadFailure:
+    def test_unexpected_reader_failure_fails_the_calls_and_closes_the_connection(
+        self, scripted_server, monkeypatch, caplog
+    ):
+        connection_closed_for_the_server = threading.Event()
+        server_saw_close_code = []
+
+        def answers_once_then_waits_for_the_close(scripted_server, websocket):
+            client_frame = scripted_server.read_client_frame(websocket)
+            send_server_frame(websocket, call_id=client_frame.call_id, message=b"")
+            try:
+                while True:
+                    scripted_server.read_client_frame(websocket)
+            except ConnectionClosed as connection_closed:
+                server_saw_close_code.append(connection_closed.rcvd and connection_closed.rcvd.code)
+                connection_closed_for_the_server.set()
+                raise
+
+        server = scripted_server(answers_once_then_waits_for_the_close)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+
+            def route_that_fails(server_frame):
+                raise RuntimeError("a bug in the reader")
+
+            monkeypatch.setattr(websocket_client_under_test, "_route_frame", route_that_fails)
+            with caplog.at_level("ERROR", logger=websocket_client.__name__):
+                stream = start_status_stream(websocket_client_under_test)
+                outcome_kind, stream_error = outcome_within(PROMPT_SECONDS, lambda: next(stream))
+            assert outcome_kind == "raised"
+            assert stream_error.code is grpc.StatusCode.UNAVAILABLE
+            assert "reader thread failed (RuntimeError: a bug in the reader)" in (
+                stream_error.details
+            )
+            assert any("reader thread failed" in record.message for record in caplog.records)
+            # The server is told, rather than left sending into a connection
+            # nobody reads.
+            assert connection_closed_for_the_server.wait(PROMPT_SECONDS)
+            assert server_saw_close_code == [1011]
+            with pytest.raises(WebSocketRpcError) as later_error:
+                get_status_through(websocket_client_under_test)
+            assert later_error.value.code is grpc.StatusCode.UNAVAILABLE
+            assert "reader thread failed" in later_error.value.details
