@@ -1,6 +1,6 @@
 {
   "name": "linuxcnc-grpc",
-  "version": "1.0.0",
+  "version": "1.1.0-rc.1",
   "description": "TypeScript/JavaScript gRPC client for LinuxCNC machine control and HAL",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

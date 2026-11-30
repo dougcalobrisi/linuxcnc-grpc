@@ -2,7 +2,7 @@
 
 All notable changes to linuxcnc-grpc (the server and the Python, Go, Node.js and Rust clients) are listed here. Versions follow [semantic versioning](https://semver.org).
 
-## 1.2.0
+## Unreleased
 
 Adds a WebSocket bridge, so that web pages can use the API. Additive: the gRPC API is unchanged, and the bridge is off unless the server is started with `--websocket-port`.
 
@@ -40,7 +40,7 @@ These do not affect users of the packages.
 
 - `scripts/generate-protos.sh --node` runs ts-proto a second time, without service code, into `packages/node/src/browser/`, and its 64-bit decoding step also covers those files. `tests/mock_server.py --websocket-port PORT` starts the bridge in front of the mock and prints `WEBSOCKET_READY:<port>`; with `--port 0` and `--websocket-port 0` it prints the ports it bound. Its signal handler only records the signal, and the main thread stops the bridge and then the server. CI runs both `websocket_status` examples against the mock, and the e2e workflow starts the server with `--websocket-port` and runs `TestE2EWebSocketBridge`.
 
-## Unreleased
+## 1.1.0-rc.1
 
 Everything in this release is additive on the wire: 1.0 clients work with a 1.1 server, and 1.1 clients work with a 1.0 server apart from the new RPCs and fields. The package version is the API version; the protos carry no version of their own and the `linuxcnc` and `hal` package names are unchanged.
 
