@@ -1662,20 +1662,26 @@ class TestFailedConstruction:
         """
         gate = threading.Event()
         work_began = threading.Event()
-        real_run_worker = WebSocketClient._run_worker
+        real_run_worker = websocket_client._run_client_worker
 
-        def run_worker_behind_the_gate(client, worker_target, has_begun_to_run):
+        def run_worker_behind_the_gate(
+            client_reference, worker_loop, loop_arguments, has_begun_to_run
+        ):
             if threading.current_thread().name != thread_name:
-                return real_run_worker(client, worker_target, has_begun_to_run)
+                return real_run_worker(
+                    client_reference, worker_loop, loop_arguments, has_begun_to_run
+                )
             assert gate.wait(STEP_TIMEOUT_SECONDS)
 
-            def recorded_worker_target():
+            def recorded_worker_loop(*worker_loop_arguments):
                 work_began.set()
-                worker_target()
+                worker_loop(*worker_loop_arguments)
 
-            return real_run_worker(client, recorded_worker_target, has_begun_to_run)
+            return real_run_worker(
+                client_reference, recorded_worker_loop, loop_arguments, has_begun_to_run
+            )
 
-        monkeypatch.setattr(WebSocketClient, "_run_worker", run_worker_behind_the_gate)
+        monkeypatch.setattr(websocket_client, "_run_client_worker", run_worker_behind_the_gate)
         return gate, work_began
 
     def test_interrupt_after_launch_waits_for_a_thread_that_has_not_run_yet(
@@ -2408,3 +2414,125 @@ class TestCloseUnderAStreamNobodyReads:
         websocket_client_under_test.close()
         # Far below the 2 s handshake timeout the close would otherwise wait.
         assert time.monotonic() - close_started < 1.0
+
+
+def answers_get_status_and_reports_the_close(connection_closed_for_the_server):
+    """Answers every GetStatus; sets the event when the client closes the connection."""
+
+    def handler(scripted_server, websocket):
+        try:
+            while True:
+                client_frame = scripted_server.read_client_frame(websocket)
+                if client_frame.WhichOneof("kind") != "start":
+                    continue
+                if client_frame.start.method == GET_STATUS_METHOD:
+                    send_server_frame(
+                        websocket,
+                        call_id=client_frame.call_id,
+                        message=linuxcnc_pb2.LinuxCNCStatus().SerializeToString(),
+                    )
+                    send_server_frame(websocket, call_id=client_frame.call_id, end=end_of_call())
+        except ConnectionClosed:
+            connection_closed_for_the_server.set()
+            raise
+
+    return handler
+
+
+class TestClientDroppedWithoutClose:
+    """
+    A client nobody refers to closes its connection when it is collected,
+    as a gRPC channel does, and its threads end. Whatever still uses it (a
+    stub, a stream) keeps it alive.
+    """
+
+    def test_dropped_client_closes_its_connection_and_its_threads_end(self, scripted_server):
+        connection_closed_for_the_server = threading.Event()
+        server = scripted_server(
+            answers_get_status_and_reports_the_close(connection_closed_for_the_server)
+        )
+        dropped_client = WebSocketClient(server.url)
+        get_status_through(dropped_client, timeout=STEP_TIMEOUT_SECONDS)
+        dropped_client_reference = weakref.ref(dropped_client)
+        del dropped_client
+        # The reader may hold it for a moment more, while it routes a frame.
+        assert wait_until(
+            lambda: (gc.collect(), dropped_client_reference() is None)[1],
+            timeout=PROMPT_SECONDS,
+        )
+        assert connection_closed_for_the_server.wait(PROMPT_SECONDS)
+        assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
+
+    def test_a_stub_and_a_stream_keep_the_client_alive(self, scripted_server):
+        connection_closed_for_the_server = threading.Event()
+        server = scripted_server(
+            answers_get_status_and_reports_the_close(connection_closed_for_the_server)
+        )
+        stub = websocket_client.LinuxCNCWebSocketStub(WebSocketClient(server.url))
+        gc.collect()
+        stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=STEP_TIMEOUT_SECONDS)
+        stream = stub.StreamStatus(linuxcnc_pb2.StreamStatusRequest())
+        del stub
+        gc.collect()
+        time.sleep(0.1)
+        assert not connection_closed_for_the_server.is_set()
+        assert not stream._pending_call.is_over
+
+        del stream
+        gc.collect()
+        assert connection_closed_for_the_server.wait(PROMPT_SECONDS)
+        assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
+
+    def test_closed_client_leaves_nothing_for_the_finalizer(self, scripted_server):
+        server = scripted_server(reads_and_never_answers)
+        websocket_client_under_test = WebSocketClient(server.url)
+        close_when_dropped = websocket_client_under_test._close_when_dropped
+        assert close_when_dropped.alive
+        websocket_client_under_test.close()
+        assert not close_when_dropped.alive
+
+    def test_client_whose_last_reference_is_in_its_canceller_closes_once_it_lets_go(
+        self, scripted_server, monkeypatch
+    ):
+        """
+        The finalizer then runs in the canceller itself, in the middle of a
+        send: it must only queue the close, which the canceller does next.
+        """
+        connection_closed_for_the_server = threading.Event()
+        server = scripted_server(
+            answers_get_status_and_reports_the_close(connection_closed_for_the_server)
+        )
+        dropped_client = WebSocketClient(server.url)
+        websocket = dropped_client._websocket
+        real_send = websocket.send
+        cancel_send_entered = threading.Event()
+        cancel_may_go_on = threading.Event()
+
+        # Refers to the connection only, never to the client.
+        def send_that_holds_the_cancel(encoded_frame):
+            if frame_kind(encoded_frame) == "cancel":
+                cancel_send_entered.set()
+                assert cancel_may_go_on.wait(STEP_TIMEOUT_SECONDS)
+            return real_send(encoded_frame)
+
+        monkeypatch.setattr(websocket, "send", send_that_holds_the_cancel)
+        stream = start_status_stream(dropped_client)
+        assert wait_until(lambda: server.kinds_received() == ["start"])
+        dropped_client_reference = weakref.ref(dropped_client)
+        stream.cancel()
+        assert cancel_send_entered.wait(PROMPT_SECONDS)
+        del stream, dropped_client
+        gc.collect()
+        # The canceller, inside `_send_cancel`, holds the client.
+        assert dropped_client_reference() is not None
+        time.sleep(0.1)
+        assert not connection_closed_for_the_server.is_set()
+
+        cancel_may_go_on.set()
+        assert wait_until(
+            lambda: (gc.collect(), dropped_client_reference() is None)[1],
+            timeout=PROMPT_SECONDS,
+        )
+        assert connection_closed_for_the_server.wait(PROMPT_SECONDS)
+        assert server.kinds_received() == ["start", "cancel"]
+        assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
