@@ -31,8 +31,8 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
 - **Envelope**: `proto/websocket.proto`, package `linuxcnc.websocket`. `ClientFrame{call_id,
   start | cancel}`, `ServerFrame{call_id, headers | message | end}`. `end` (`CallEnd`, a gRPC
   status code and message, and `reason`) is always the last frame of a call. `CallStart.timeout_ms` becomes
-  the gRPC deadline, counted from the frame's arrival; 0 ends the call at once with
-  `DEADLINE_EXCEEDED`. `websocket.proto` is generated for Python and Node only: it is not in
+  the gRPC deadline, counted from the frame's arrival, for every call that is not a stop; 0
+  ends such a call at once with `DEADLINE_EXCEEDED`. A stop has no deadline (below). `websocket.proto` is generated for Python and Node only: it is not in
   the Go or Rust generation and not in `packages/rust/proto`.
 - **`CallEnd.reason` (by decision a narrow field, not a metadata map)**: the value of the
   server's `linuxcnc-grpc-reason` trailing metadata, so WebSocket clients can tell LinuxCNC's
@@ -161,15 +161,40 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     stop. The connection does not wait for the stop beyond the grace time: its thread ends,
     the bridge forgets it, and only gRPC's done-callback keeps the connection object until
     the call ends (`_finish_call` then finds the sending thread gone and queues nothing).
-    What still ends a stop early: its own `timeout_ms` (the client's decision) and
-    `channel.close()` in `close()` after the wait below.
+    What still ends a stop early: only `channel.close()` in `close()` after the wait below.
+  - **A stop's `timeout_ms` is not applied** (by decision, round 3 of #38). `_start_call`
+    sets `call.deadline = None` for a stop, so `_hand_call_to_grpc_locked` hands it on with no
+    gRPC deadline and never refuses it as past its deadline, and the `timeout_ms` 0 refusal
+    and the grace cutoff (`_unary_grace_is_over_locked`, hardening only: no path reaches it
+    for a stop) skip it. Its `end` is the server's answer whenever that comes. Why no
+    deadline at all, not a long one: any deadline can pass while the stop waits for a thread
+    of the server's command pool, and gRPC then drops it before its handler runs (codex's
+    second path: `stop_queued_behind_busy_command_threads(stop_timeout_ms=50)`); a "long
+    enough" value is a guess about how many stops and LinuxCNC waits are ahead, and the
+    server bounds a stop's RPC itself. Why no bridge timer that answers `DEADLINE_EXCEEDED`
+    at the timeout while the call runs on: it needs a timer for calls handed to gRPC (the
+    dispatcher's heap is only for waiting calls), a second caller of `_finish_call` racing
+    gRPC's done-callback, and a decision on when the place among the 256 is given back, and
+    it throws away the real answer (an E-stop answered `RCS_ERROR` `not_sent` after 5.2 s).
+    The included clients end the call for their caller at the timeout (plus their 1 s
+    margin) and keep the id until `end`, as they do for a `cancel`. One sentence covers
+    cancel, deadline and the end of the connection: **the bridge never ends a stop.** 0 is
+    forwarded too: under this rule the timeout decides nothing at the bridge, and its
+    realistic source is a computed budget (`max(0, deadline - now)`) in a cleanup path that
+    sends a jog stop. Costs: a third-party client with no timer of its own waits past
+    `timeout_ms` for a stop's `end`; stops that used to end at their deadline stay in
+    `_stops_in_flight` and among the 256 until answered, and `close()` waits for them up to
+    the same 12 s. Tests: `test_a_stop_with_zero_is_forwarded_without_a_deadline`,
+    `test_stop_whose_deadline_passes_in_admission_is_forwarded_without_one`,
+    `test_stop_whose_timeout_passes_while_it_waits_for_a_command_thread_is_carried_out` (all
+    three fail with the old rule).
   - **A `cancel` frame for a stop is ignored** (`_cancel_call` returns for `call.is_stop`),
     for the same reason: a stop cancelled while it waits for a command thread is dropped by
     gRPC before its handler runs. Reproduced before the change with
     `stop_queued_behind_busy_command_threads()` and a cancel for the stop: the answer was
     `end` CANCELLED ("Locally cancelled by application!"), the servicer never saw the stop's
-    serial and the command queued with it ran. Now the call runs to its answer or its own
-    deadline and its `end` is that answer. A stop never waits in the bridge
+    serial and the command queued with it ran. Now the call runs to its answer (it has no
+    deadline) and its `end` is that answer. A stop never waits in the bridge
     (`take_call_slot` hands every SendCommand on), so `_end_waiting_call` is not involved.
     Cost: a client that cancels a stop keeps its id, and one of the 256 `SendCommand` places,
     until the server answers, which is what a stop costs anyway. Neither included client
@@ -210,9 +235,9 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   `test_cancel_frame_wins_over_the_grace_time`. A `cancel` can arrive after the call was
   carried out; `websocket.proto` and the docs say so.
 - **Admission** (`_start_call`, under `_state`, in this order): `call_id` in flight (above),
-  `timeout_ms` 0 (`DEADLINE_EXCEEDED` "timeout_ms is 0: the deadline passed when the call
-  arrived, and it was not carried out"; handed to gRPC, a timeout of 0 would mean no
-  deadline), unknown method (`UNIMPLEMENTED` "Unknown method: ..." with at most 200
+  `timeout_ms` 0 for a call that is not a stop (`DEADLINE_EXCEEDED` "timeout_ms is 0: the
+  deadline passed when the call arrived, and it was not carried out"; handed to gRPC, a
+  timeout of 0 would mean no deadline), unknown method (`UNIMPLEMENTED` "Unknown method: ..." with at most 200
   characters of the name), request size (`max_request_bytes(method)`: `MAX_COMMAND_REQUEST_BYTES`
   64 KiB for `SEND_COMMAND_METHOD`, the whole `max_message_bytes` for `UPLOAD_FILE_METHOD`,
   `MAX_REQUEST_BYTES` 256 KiB for the rest; the bounds come from the 10000-character MDI line
@@ -260,14 +285,16 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     `test_cancelled_streams_started_over_and_over_do_not_take_every_worker`.
   - **Deadlines count from the frame's arrival, once.** `_read_frames` takes `received_at`
     as soon as the whole message has been received, before it is decoded, and `_start_call`
-    sets `_BridgedCall.deadline` (`received_at + timeout_ms`) for every call. Both hand-overs
+    sets `_BridgedCall.deadline` (`received_at + timeout_ms`) for every call that is not a
+    stop (None for a stop, see above). Both hand-overs
     (the immediate one in `_start_call` and the dispatcher's) go through
     `_hand_call_to_grpc_locked`, which reads the clock, checks the grace cutoff
     (`_unary_grace_is_over_locked`) and the deadline, and creates the gRPC call with what is
     left, all in one `_state` hold. It never gives the place back; its caller does on a
     refusal. A call whose deadline passed before the immediate hand-over is refused `DEADLINE_EXCEEDED` ("The deadline passed before the
     WebSocket bridge could hand the call on; it was not carried out"), unforwarded, its
-    place given back; a SendCommand too (it is the client's deadline, not a bridge count).
+    place given back; a SendCommand that is not a stop too (it is the client's deadline, not a
+    bridge count).
     No field means no deadline. `TestDeadlineCountsFromArrival` moves the bridge module's
     clock (`ClockAheadOfTime`) inside `take_call_slot` and in the frame decode, with the
     clock frozen, and checks the exact timeout handed to gRPC.
@@ -588,7 +615,11 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
   and shut the stream pool down. So close() waits up to 5 s for short unary calls already
   handed on, a command that is not a stop among them
   (`test_close_waits_for_a_command_that_was_handed_on`), not for a WaitComplete
-  (`test_close_does_not_wait_for_a_wait_complete`), and up to 12 s for stops.
+  (`test_close_does_not_wait_for_a_wait_complete`), and up to 12 s for stops (which have no
+  deadline, so every stop handed on is waited for, whatever its `timeout_ms`; the 12 s is a
+  documented limit: the bridge cannot tell "handler started" from "still queued" for a unary
+  call, and waiting longer only delays `serve()`'s stop of the gRPC server, whose own grace
+  then cancels the same stop).
   `channel.close()` cancels whatever is in flight, and a stop cancelled in the command
   pool's queue is lost (above), so the stops are waited for first. **The 12 s (from the
   server's documented behaviour, not measured through the bridge):** the server answers a

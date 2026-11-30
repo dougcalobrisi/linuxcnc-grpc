@@ -321,6 +321,16 @@ carried out"). A `timeout_ms` of 0 ends the call at once with
 `DEADLINE_EXCEEDED` ("timeout_ms is 0: the deadline passed when the call
 arrived, and it was not carried out"), and the call is not forwarded.
 
+**`timeout_ms` is not applied to a `SendCommand` that only stops
+something** (E-stop, machine off, abort, pause, jog stop, spindle off). The
+bridge forwards such a stop whatever its `timeout_ms`, 0 included, with no
+deadline, and its `end` is the server's answer whenever that comes. A
+deadline would let gRPC drop the stop while it waits for one of the
+server's `SendCommand` threads, before it reaches LinuxCNC. A client that
+does not want to wait that long ends the call for its caller with a timer of
+its own, sends no `cancel` (it would be ignored), and keeps the `call_id`
+until the stop's `end`. The two clients included here do.
+
 **A `call_id` that is still in use** is a protocol violation. The bridge
 closes the connection with close code 1008 ("call_id N belongs to a call
 that is still running"). The connection then ends as described below. A
@@ -360,9 +370,11 @@ frame protocol, or the client stops taking data.
   ended. The bridge leaves it with the server until the server has answered
   it, also when it is still waiting for one of the server's `SendCommand`
   threads after those 5 seconds (cancelled there, it would never reach
-  LinuxCNC). Only the stop's own `timeout_ms` or the server shutting down
-  ends it earlier (a `cancel` frame for it is ignored); a server that
-  shuts down waits for it first (see
+  LinuxCNC). Only the server shutting down ends it earlier (its
+  `timeout_ms` is not applied, and a `cancel` frame for it is ignored); a
+  server that shuts down waits for it first: a stop that has not been
+  answered 12 seconds after the bridge began closing is cancelled, and it is
+  lost only if its handler on the server had not started (see
   [Start the bridge](#start-the-bridge)).
 - Other unary calls received before that point are carried out if the bridge
   gets to them within 5 seconds. Those still waiting for their turn after
@@ -370,7 +382,7 @@ frame protocol, or the client stops taking data.
 - Other unary calls that were handed on and are still running 5 seconds
   after the connection ended are cancelled.
 - A `cancel` frame received earlier, or the call's own deadline, still stops
-  a call (a `cancel` does not stop a stop). The answers are lost.
+  a call (neither stops a stop). The answers are lost.
 - Streams and `WaitComplete` calls are cancelled at once. Cancelling a
   `WaitComplete` changes nothing on the machine: the command it waited for
   runs on.
@@ -461,7 +473,8 @@ A page that makes many calls at once gets them answered a few at a time,
 with up to 64 calls of one connection waiting for their turn. The bridge
 limits what it forwards to the gRPC server, and none of its counts or queues
 holds back a `SendCommand` that only stops something (a stop is still
-refused for a request over 64 KiB or a `timeout_ms` of 0, like any command).
+refused for a request over 64 KiB, like any command; its `timeout_ms` is not
+applied).
 The one limit that can keep a well-formed stop out is the number of connections: a page that cannot connect
 cannot send one (see [Start the bridge](#start-the-bridge)). Its calls are calls of the gRPC server like any other
 client's, so the server's own limits apply to them as well (see
@@ -666,13 +679,14 @@ LinuxCNC, and so on. These come from the bridge and the frame protocol:
 | Code | Number | Condition |
 |------|--------|-----------|
 | `CANCELLED` | 1 | The client sent `cancel` for the call (never for a stop, whose `cancel` is ignored) |
-| `DEADLINE_EXCEEDED` | 4 | `timeout_ms` passed, also while the call waited for its turn or before the bridge handed it on, or `timeout_ms` is 0 |
+| `DEADLINE_EXCEEDED` | 4 | `timeout_ms` passed, also while the call waited for its turn or before the bridge handed it on, or `timeout_ms` is 0 (never for a `SendCommand` that only stops something, which has no deadline in the bridge) |
 | `RESOURCE_EXHAUSTED` | 8 | One of the call [limits](#limits) is reached, or the request is larger than the bridge forwards for its method. The message names the limit and its value |
 | `UNIMPLEMENTED` | 12 | `method` is not a method of `LinuxCNCService`, `HalService` or `grpc.health.v1.Health`. The message repeats at most 200 characters of the name |
 | `INTERNAL` | 13 | The bridge itself failed. The message starts with `WebSocket bridge failure` |
 
 A new call is checked in this order: `call_id` in use (which closes the
-connection, see above), `timeout_ms` of 0 (`DEADLINE_EXCEEDED`), unknown
+connection, see above), `timeout_ms` of 0 (`DEADLINE_EXCEEDED`; not for a
+stop), unknown
 method (`UNIMPLEMENTED`, "Unknown method: ..."), the request size for its
 method ("The request of N bytes is larger than the WebSocket bridge forwards
 for ... (the limit is N bytes)"), then the `SendCommand` limit for a
@@ -681,7 +695,8 @@ for ... (the limit is N bytes)"), then the `SendCommand` limit for a
 refused when 13 are running, and a short call waits for its turn (refused
 only when its connection already has 64 calls waiting, or their requests
 would take more than the message size). A call handed on at once whose
-deadline has already passed is refused with `DEADLINE_EXCEEDED`. A refused
+deadline has already passed is refused with `DEADLINE_EXCEEDED` (a stop has
+none). A refused
 call is not forwarded.
 
 The clients also end calls themselves, without an `end` from the server:

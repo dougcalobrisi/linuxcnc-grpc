@@ -135,8 +135,10 @@ class BridgeTestLinuxCNCServicer(mock_server.MockLinuxCNCServicer):
         self.error_stream_ended = threading.Event()
         self.read_file_answered = threading.Semaphore(0)
         self._records_lock = threading.Lock()
-        # `serial` of every SendCommand request, in the order they arrived.
+        # `serial` of every SendCommand request, in the order they arrived,
+        # and what each had left of its deadline.
         self.received_command_serials = []
+        self.command_seconds_remaining = []
         self.command_received = threading.Semaphore(0)
         self.status_streams_running = 0
         self.status_streams_started = 0
@@ -166,6 +168,7 @@ class BridgeTestLinuxCNCServicer(mock_server.MockLinuxCNCServicer):
     def SendCommand(self, request, context):
         with self._records_lock:
             self.received_command_serials.append(request.serial)
+            self.command_seconds_remaining.append(context.time_remaining())
         context.add_callback(functools.partial(self._record_command_rpc_ended, request.serial))
         self.command_received.release()
         if self.hold_commands.is_set():
@@ -520,12 +523,13 @@ QUEUED_COMMAND_SERIAL = 98
 
 
 @contextlib.contextmanager
-def stop_queued_behind_busy_command_threads():
+def stop_queued_behind_busy_command_threads(stop_timeout_ms=None):
     """
     A backend built like the real server (8 workers: a command pool of 4
     threads), every command thread held by a command a gRPC client sent, and
     a bridge whose one connection has sent a command that is not a stop and
-    then a stop: both wait in gRPC's queue for a command thread.
+    then a stop (with `stop_timeout_ms`, if given): both wait in gRPC's
+    queue for a command thread.
     Gives (servicer, bridge, raw_connection). The bridge's grace time for
     the unary calls of a connection that ended is 0.2 s.
     """
@@ -554,7 +558,8 @@ def stop_queued_behind_busy_command_threads():
                 machine_on_command(serial=QUEUED_COMMAND_SERIAL),
             )
             send_start(
-                raw_connection, 2, SEND_COMMAND_METHOD, estop_command(serial=QUEUED_STOP_SERIAL)
+                raw_connection, 2, SEND_COMMAND_METHOD, estop_command(serial=QUEUED_STOP_SERIAL),
+                timeout_ms=stop_timeout_ms,
             )
             assert wait_until(lambda: stops_in_flight_of(bridge) == 1)
             # Neither has a thread: the pool's are all held.
@@ -2447,7 +2452,7 @@ class TestTimeoutOfZero:
         "method, request_message",
         [
             (GET_STATUS_METHOD, linuxcnc_pb2.GetStatusRequest()),
-            (SEND_COMMAND_METHOD, estop_command(serial=7)),
+            (SEND_COMMAND_METHOD, machine_on_command(serial=7)),
             (STREAM_STATUS_METHOD, linuxcnc_pb2.StreamStatusRequest(interval_ms=20)),
         ],
     )
@@ -2473,6 +2478,22 @@ class TestTimeoutOfZero:
         assert linuxcnc_servicer.status_streams_started == 0
         assert linuxcnc_servicer.short_calls_received == ["status"]
         (seconds_remaining,) = linuxcnc_servicer.status_seconds_remaining
+        assert seconds_remaining > SECONDS_REMAINING_WITHOUT_A_DEADLINE
+
+    def test_a_stop_with_zero_is_forwarded_without_a_deadline(self, bridge, linuxcnc_servicer):
+        """
+        The bridge does not apply `timeout_ms` to a stop, 0 included: a
+        computed budget that reached 0 in a cleanup path must not drop the
+        jog stop it was sending.
+        """
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(raw_connection, 5, SEND_COMMAND_METHOD, estop_command(serial=7), timeout_ms=0)
+            received_frames = receive_frames_until_end(raw_connection, 5)
+        assert frame_kinds(received_frames) == ["message", "end"]
+        assert received_frames[-1].end.status_code == status_code_number(grpc.StatusCode.OK)
+        assert linuxcnc_pb2.CommandResponse.FromString(received_frames[0].message).serial == 7
+        assert linuxcnc_servicer.received_command_serials == [7]
+        (seconds_remaining,) = linuxcnc_servicer.command_seconds_remaining
         assert seconds_remaining > SECONDS_REMAINING_WITHOUT_A_DEADLINE
 
     def test_zero_on_an_id_that_is_in_use_is_still_a_protocol_violation(
@@ -2529,7 +2550,7 @@ class TestDeadlineCountsFromArrival:
         "method, request_message",
         [
             (GET_STATUS_METHOD, linuxcnc_pb2.GetStatusRequest()),
-            (SEND_COMMAND_METHOD, estop_command(serial=7)),
+            (SEND_COMMAND_METHOD, machine_on_command(serial=7)),
             (WAIT_COMPLETE_METHOD, blocking_wait_request()),
         ],
     )
@@ -2558,6 +2579,53 @@ class TestDeadlineCountsFromArrival:
         with bridge._lock:
             assert bridge._short_call_count == 0
             assert bridge._long_running_call_count == 0
+
+    def test_stop_whose_deadline_passes_in_admission_is_forwarded_without_one(
+        self, bridge, linuxcnc_servicer, bridge_clock
+    ):
+        """A stop has no deadline in the bridge, so a late hand-over refuses nothing."""
+        move_clock_on_while_admitting(bridge, bridge_clock, 1.0)
+        timeouts_handed_to_grpc = []
+        real_start_grpc_call = bridge.start_grpc_call
+
+        def record_the_timeout(method_name, is_stream, request_bytes, timeout_seconds):
+            timeouts_handed_to_grpc.append(timeout_seconds)
+            return real_start_grpc_call(method_name, is_stream, request_bytes, timeout_seconds)
+
+        bridge.start_grpc_call = record_the_timeout
+        with open_raw_connection(bridge) as raw_connection:
+            send_start(raw_connection, 5, SEND_COMMAND_METHOD, estop_command(serial=7), timeout_ms=1)
+            received_frames = receive_frames_until_end(raw_connection, 5)
+        assert frame_kinds(received_frames) == ["message", "end"]
+        assert received_frames[-1].end.status_code == status_code_number(grpc.StatusCode.OK)
+        assert timeouts_handed_to_grpc == [None]
+        assert linuxcnc_servicer.received_command_serials == [7]
+        (seconds_remaining,) = linuxcnc_servicer.command_seconds_remaining
+        assert seconds_remaining > SECONDS_REMAINING_WITHOUT_A_DEADLINE
+
+    def test_stop_whose_timeout_passes_while_it_waits_for_a_command_thread_is_carried_out(
+        self, no_threads_left_behind
+    ):
+        """
+        With every command thread of the server busy, a stop of 50 ms waits
+        in gRPC's queue for 0.5 s. With a deadline gRPC would drop it there;
+        it is carried out, and its `end` is the server's answer.
+        """
+        with stop_queued_behind_busy_command_threads(stop_timeout_ms=50) as (
+            servicer, bridge, raw_connection
+        ):
+            time.sleep(0.5)
+            assert QUEUED_STOP_SERIAL not in servicer.received_command_serials
+            servicer.release_blocked_waits.set()
+            frames_by_call_id = answers_by_call_id(raw_connection, 2)
+            stop_frames = frames_by_call_id[2]
+            assert frame_kinds(stop_frames) == ["message", "end"]
+            assert stop_frames[-1].end.status_code == status_code_number(grpc.StatusCode.OK)
+            assert linuxcnc_pb2.CommandResponse.FromString(
+                stop_frames[0].message
+            ).serial == QUEUED_STOP_SERIAL
+            assert QUEUED_STOP_SERIAL in servicer.received_command_serials
+            assert wait_until(lambda: stops_in_flight_of(bridge) == 0)
 
     def test_call_handed_on_at_once_gets_only_what_is_left_of_its_deadline(
         self, bridge, linuxcnc_servicer, bridge_clock, monkeypatch

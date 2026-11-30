@@ -861,8 +861,9 @@ class _BridgedCall:
         # connection ended: cancelled while it waits for a thread of the
         # server's command pool, gRPC drops it before its handler runs, and
         # the stop the client sent is lost. For the same reason a `cancel`
-        # frame from the client does nothing to it (`_cancel_call`). Only its
-        # own deadline and the closing of the channel end it early.
+        # frame from the client does nothing to it (`_cancel_call`), and it
+        # is handed on without a deadline, whatever its `timeout_ms`. Only
+        # the closing of the channel ends it early.
         self.is_stop = False
         # None until the call is handed to gRPC.
         self.grpc_call = None
@@ -1107,7 +1108,7 @@ class _BridgeConnection:
                 self._state.notify_all()
             for call in calls_in_flight:
                 if call.is_stop:
-                    # Left to run to its answer or its own deadline. Nothing
+                    # Left to run to its answer (it has no deadline). Nothing
                     # of the connection waits for it: its answer finds the
                     # sending thread gone and is dropped, and the bridge
                     # knows it as a stop in flight until then (close() waits
@@ -1305,10 +1306,11 @@ class _BridgeConnection:
                 return False
             if call_id in self._calls_by_id:
                 call_id_in_use = True
-            elif timeout_seconds == 0:
+            elif timeout_seconds == 0 and not is_stop:
                 # A deadline counts from when the frame arrives, so this one
                 # has passed. (Handed to gRPC, a timeout of 0 would mean no
-                # deadline at all.)
+                # deadline at all.) Not for a stop, which has no deadline
+                # here (see below).
                 refusal = (
                     grpc.StatusCode.DEADLINE_EXCEEDED,
                     "timeout_ms is 0: the deadline passed when the call arrived, "
@@ -1347,7 +1349,14 @@ class _BridgeConnection:
                 )
             else:
                 call = _BridgedCall(self, call_id, method_name, is_stream)
-                call.deadline = deadline
+                # A stop gets no deadline, whatever `timeout_ms` says: one
+                # that passes while the stop waits for one of the server's
+                # command threads makes gRPC drop it before its handler runs,
+                # and a stop must never be dropped. Its `end` is the server's
+                # answer, whenever that comes; ending the call for its caller
+                # at the timeout is the client's matter. None here, so that
+                # nothing downstream can use the timeout by mistake.
+                call.deadline = None if is_stop else deadline
                 call.is_stop = is_stop
                 if self._bridge.take_call_slot(is_command, is_long_running):
                     # Inside the lock: a call that exists is in
@@ -1434,10 +1443,14 @@ class _BridgeConnection:
         The last checks are made here, right before the gRPC call is created
         and in the same hold of `_state`: a call whose deadline has passed is
         refused with `deadline_passed_message`, and one whose connection's
-        time for unary calls is over is dropped. Neither is forwarded.
+        time for unary calls is over is dropped. Neither is forwarded. A
+        stop has no deadline (`call.deadline` is None) and is never dropped.
         """
         now = time.monotonic()
-        if self._unary_grace_is_over_locked(now):
+        # Never for a stop, which is not cancelled because its connection
+        # ended (`_start_call` refuses nothing once the connection has ended
+        # anyway, so this only hardens the rule).
+        if not call.is_stop and self._unary_grace_is_over_locked(now):
             return (grpc.StatusCode.CANCELLED, "WebSocket connection closed")
         timeout_seconds = None
         if call.deadline is not None:
@@ -1565,7 +1578,7 @@ class _BridgeConnection:
             # the end of its connection: cancelled while it still waits for
             # one of the server's command threads, gRPC drops it before its
             # handler runs, and it never reaches LinuxCNC. It runs on to its
-            # answer or its own deadline, and its `end` is that answer. (A
+            # answer (it has no deadline), and its `end` is that answer. (A
             # stop never waits in the bridge: `take_call_slot` hands every
             # SendCommand on at once.)
             return
