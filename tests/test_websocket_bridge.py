@@ -451,25 +451,49 @@ class EncodedRequest:
         return self._request_bytes
 
 
+PADDING_FIELD_TAG = b"\xc2\x3e"  # field 1000, length-delimited: (1000 << 3) | 2
+EMPTY_PADDING_FIELD = PADDING_FIELD_TAG + b"\x00"
+LONGEST_VARINT_BYTES = 5
+
+
+def encoded_varint(value):
+    encoded = bytearray()
+    while True:
+        seven_bits = value & 0x7F
+        value >>= 7
+        encoded.append(seven_bits | (0x80 if value else 0))
+        if not value:
+            return bytes(encoded)
+
+
+def padding_of(padding_size_bytes):
+    """
+    Unknown-field bytes exactly `padding_size_bytes` long: one field 1000 or,
+    where no single field has that length, an empty one followed by another.
+    """
+    if padding_size_bytes == 0:
+        return b""
+    for length_varint_size in range(1, LONGEST_VARINT_BYTES + 1):
+        payload_length = padding_size_bytes - len(PADDING_FIELD_TAG) - length_varint_size
+        if payload_length < 0:
+            break
+        length_varint = encoded_varint(payload_length)
+        if len(length_varint) == length_varint_size:
+            return PADDING_FIELD_TAG + length_varint + bytes(payload_length)
+    if padding_size_bytes >= 2 * len(EMPTY_PADDING_FIELD):
+        # 131, 16388, 2097157, 268435462: the payload length that fits needs a longer
+        # varint, and the next shorter one a shorter varint.
+        return EMPTY_PADDING_FIELD + padding_of(padding_size_bytes - len(EMPTY_PADDING_FIELD))
+    raise AssertionError(f"no padding is {padding_size_bytes} bytes long")
+
+
 def padded_request(request_message, encoded_size_bytes):
     """
     `request_message` made exactly `encoded_size_bytes` long with a field the
     receiver does not know (number 1000, length-delimited) and ignores.
     """
     request_bytes = request_message.SerializeToString()
-    for padding_length in range(encoded_size_bytes):
-        length_varint = bytearray()
-        remaining_length = padding_length
-        while True:
-            seven_bits = remaining_length & 0x7F
-            remaining_length >>= 7
-            length_varint.append(seven_bits | (0x80 if remaining_length else 0))
-            if not remaining_length:
-                break
-        padding_field = b"\xc2\x3e" + bytes(length_varint) + bytes(padding_length)
-        if len(request_bytes) + len(padding_field) == encoded_size_bytes:
-            return EncodedRequest(request_bytes + padding_field)
-    raise AssertionError(f"no padding gives {encoded_size_bytes} bytes")
+    return EncodedRequest(request_bytes + padding_of(encoded_size_bytes - len(request_bytes)))
 
 
 def connections_of(bridge):
@@ -826,6 +850,39 @@ def wait_for_close_code(raw_connection):
         while True:
             raw_connection.recv(timeout=STEP_TIMEOUT_SECONDS)
     return closed.value.rcvd.code
+
+
+class TestPaddedRequest:
+    """The test helper itself: the gap sizes are where its arithmetic would break."""
+
+    @pytest.mark.parametrize(
+        "encoded_size_bytes",
+        [3, 130, 131, 132, 16387, 16388, 16389, 2097156, 2097157, 2097158],
+    )
+    def test_request_has_the_asked_length_and_parses(self, encoded_size_bytes):
+        request_bytes = padded_request(
+            linuxcnc_pb2.GetStatusRequest(), encoded_size_bytes
+        ).SerializeToString()
+        assert len(request_bytes) == encoded_size_bytes
+        # It parses, and the padding is only an unknown field.
+        assert linuxcnc_pb2.GetStatusRequest.FromString(request_bytes).ListFields() == []
+
+    @pytest.mark.parametrize("padding_size_bytes", [131, 16388, 2097157])
+    def test_a_size_no_single_field_has_starts_with_an_empty_field(self, padding_size_bytes):
+        padding = padding_of(padding_size_bytes)
+        assert len(padding) == padding_size_bytes
+        assert padding.startswith(EMPTY_PADDING_FIELD)
+        # Its neighbours are one field each.
+        for neighbour_size_bytes in (padding_size_bytes - 1, padding_size_bytes + 1):
+            assert not padding_of(neighbour_size_bytes).startswith(EMPTY_PADDING_FIELD)
+
+    def test_a_padded_message_keeps_its_own_fields(self):
+        request_message = linuxcnc_pb2.WaitCompleteRequest(serial=7, timeout=2.5)
+        request_bytes = padded_request(request_message, 500).SerializeToString()
+        assert len(request_bytes) == 500
+        assert linuxcnc_pb2.WaitCompleteRequest.FromString(request_bytes).ListFields() == (
+            request_message.ListFields()
+        )
 
 
 # =============================================================================
@@ -1981,15 +2038,16 @@ class TestShortCallsWait:
     def test_request_size_limit_applies_when_the_call_arrives(
         self, start_bridge, linuxcnc_servicer
     ):
+        # Built before call 1 is held: nothing slow sits between the hold and call 2.
+        request_over_the_limit = padded_request(
+            linuxcnc_pb2.GetStatusRequest(), MAX_REQUEST_BYTES + 1
+        )
         bridge = start_bridge(max_short_calls=1)
         linuxcnc_servicer.hold_status.set()
         with open_raw_connection(bridge) as raw_connection:
             send_start(raw_connection, 1, GET_STATUS_METHOD)
             assert linuxcnc_servicer.status_received.acquire(timeout=STEP_TIMEOUT_SECONDS)
-            send_start(
-                raw_connection, 2, GET_STATUS_METHOD,
-                padded_request(linuxcnc_pb2.GetStatusRequest(), MAX_REQUEST_BYTES + 1),
-            )
+            send_start(raw_connection, 2, GET_STATUS_METHOD, request_over_the_limit)
             refusal = receive_frame(raw_connection)
             assert refusal.call_id == 2
             assert refusal.end.status_code == status_code_number(
