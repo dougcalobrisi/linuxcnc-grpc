@@ -928,16 +928,28 @@ def serve(
                         logger.exception("Closing the WebSocket bridge failed")
                     else:
                         bridge_close_failure = close_failure
-                if server is not None:
-                    stopped = server.stop(grace=SHUTDOWN_GRACE_PERIOD)
-                    # Bounded: a transport that never reports having stopped
-                    # (one whose start failed half-way, for example) must
-                    # not hold serve() for ever.
-                    if not stopped.wait(SHUTDOWN_WAIT_TIMEOUT):
+                try:
+                    if server is not None:
+                        stopped = server.stop(grace=SHUTDOWN_GRACE_PERIOD)
+                        # Bounded: a transport that never reports having
+                        # stopped (one whose start failed half-way, for
+                        # example) must not hold serve() for ever.
+                        if not stopped.wait(SHUTDOWN_WAIT_TIMEOUT):
+                            logger.error(
+                                f"The gRPC server did not finish stopping within "
+                                f"{SHUTDOWN_WAIT_TIMEOUT:g} seconds; not waiting any longer"
+                            )
+                except BaseException:
+                    # Stopping failed too: that failure is the one raised (it
+                    # may be an interrupt, which an earlier Exception must not
+                    # replace), and the bridge's, which would be lost, is
+                    # logged with its own traceback.
+                    if bridge_close_failure is not None:
                         logger.error(
-                            f"The gRPC server did not finish stopping within "
-                            f"{SHUTDOWN_WAIT_TIMEOUT:g} seconds; not waiting any longer"
+                            "Closing the WebSocket bridge failed as well",
+                            exc_info=bridge_close_failure,
                         )
+                    raise
                 if bridge_close_failure is not None:
                     raise bridge_close_failure
             finally:

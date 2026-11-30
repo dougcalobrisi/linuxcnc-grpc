@@ -935,3 +935,78 @@ def test_signal_handler_still_only_records_the_signal(server_module):
     serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
 
     assert events_seen_by_the_handler == ["bridge.bind", "server.start", "bridge.start"]
+
+
+class TestBridgeAndServerStopBothFail:
+    """
+    serve() closes the bridge, then stops the gRPC server. When both fail,
+    the stop's failure is raised and the bridge's is logged, not lost.
+    """
+
+    @staticmethod
+    def serve_run_where_both_fail(server_module):
+        serve_run = ServeRun(server_module)
+        bridge_failure = RuntimeError("bridge")
+
+        def fail_to_close():
+            serve_run.events.append("bridge.close")
+            raise bridge_failure
+
+        def fail_to_stop(grace):
+            serve_run.events.append("server.stop")
+            raise RuntimeError("stop")
+
+        serve_run.bridge.close.side_effect = fail_to_close
+        serve_run.grpc_server.stop.side_effect = fail_to_stop
+        return serve_run, bridge_failure
+
+    @staticmethod
+    def records_of_the_bridge_failure(caplog):
+        return [
+            log_record for log_record in caplog.records
+            if log_record.getMessage() == "Closing the WebSocket bridge failed as well"
+        ]
+
+    def test_the_stop_failure_is_raised_and_the_bridge_failure_logged(
+        self, server_module, caplog
+    ):
+        serve_run, bridge_failure = self.serve_run_where_both_fail(server_module)
+
+        with caplog.at_level(logging.ERROR, logger=server_module.logger.name), \
+                pytest.raises(RuntimeError, match="^stop$"):
+            serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+        assert serve_run.events == [
+            "bridge.bind", "server.start", "bridge.start", "bridge.close", "server.stop"
+        ]
+        [bridge_failure_record] = self.records_of_the_bridge_failure(caplog)
+        assert bridge_failure_record.levelno == logging.ERROR
+        assert bridge_failure_record.exc_info[1] is bridge_failure
+        assert serve_run.signal_registrations[-2:] == [
+            (signal.SIGINT, "handler-before-serve"),
+            (signal.SIGTERM, "handler-before-serve"),
+        ]
+
+    def test_with_a_failure_already_propagating_that_one_is_raised_and_both_logged(
+        self, server_module, caplog
+    ):
+        serve_run, bridge_failure = self.serve_run_where_both_fail(server_module)
+
+        def fail_to_start():
+            serve_run.events.append("bridge.start")
+            raise RuntimeError("start")
+
+        serve_run.bridge.start.side_effect = fail_to_start
+
+        with caplog.at_level(logging.ERROR, logger=server_module.logger.name), \
+                pytest.raises(RuntimeError, match="^start$"):
+            serve_run.run(host="0.0.0.0", port=50051, websocket_port=8080)
+
+        [bridge_failure_record] = self.records_of_the_bridge_failure(caplog)
+        assert bridge_failure_record.exc_info[1] is bridge_failure
+        stop_failure_records = [
+            log_record for log_record in caplog.records
+            if log_record.getMessage() == "Stopping the server after a failure failed as well"
+        ]
+        assert len(stop_failure_records) == 1
+        assert str(stop_failure_records[0].exc_info[1]) == "stop"
