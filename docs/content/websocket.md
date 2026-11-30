@@ -412,8 +412,9 @@ A client that stops reading is disconnected without a closing handshake
 reports that as code 1006.
 
 The browser client closes the connection with code 4000 (`protocol error`)
-when it receives a frame it cannot read, and with code 4001 (`send failed`)
-when the WebSocket's `send()` throws.
+when it receives a frame it cannot read (after handing the stops it still
+has queued to the WebSocket, which sends them before its close frame), and
+with code 4001 (`send failed`) when the WebSocket's `send()` throws.
 
 ### A worked call
 
@@ -1034,7 +1035,7 @@ not exported.
   queue below):
   - A call still waiting in the client when its deadline passes is never
     sent: it fails with `DEADLINE_EXCEEDED` ("... Nothing was sent"). A
-    `timeoutMs` of 0 always fails this way.
+    `timeoutMs` of 0 always fails this way, except for a stop (below).
   - A call sent after waiting carries only the time that is left, and the
     server ends it with `DEADLINE_EXCEEDED` when that passes.
   - A call that was sent and has no answer `LOCAL_DEADLINE_MARGIN_MS`
@@ -1047,9 +1048,13 @@ not exported.
     carries the whole `timeoutMs`. If it is still waiting in the client at
     its deadline, the call fails with `DEADLINE_EXCEEDED` then and the stop
     is still sent once the connection lets it through; if it was sent, the
-    call is given up as above but no `cancel` is sent. A `timeoutMs` of 0 is
-    the exception: the bridge refuses such a call unsent, so a stop with 0 is
-    not sent at all.
+    call is given up as above but no `cancel` is sent. The bridge does not
+    apply `timeout_ms` to a stop, so the value only decides when the client
+    stops waiting for the answer. A stop with a `timeoutMs` of 0 is sent too,
+    and its caller is treated like one whose deadline has passed: sent at once,
+    it gets the real answer if that comes within the 1-second margin, otherwise
+    `DEADLINE_EXCEEDED`; still waiting in the client, it fails with
+    `DEADLINE_EXCEEDED` ("... it is still sent") at once.
 - **A stop is sent whatever its caller does.** A stop is a call that only
   stops something: a `client.linuxcnc.sendCommand` (or `callUnary` /
   `callStream` of `SendCommand`) with an E-stop, machine off, jog stop,
@@ -1066,10 +1071,16 @@ not exported.
   waits). A stop made with a `signal` that has already fired is sent too,
   and rejects with the same `CANCELLED` (a component that aborts its
   controller on unmount and then sends its jog stop with the same signal
-  still stops the axis). A stop is not sent only when it cannot be: with a
-  `timeoutMs` of 0 (above), or when the connection is over or ends before
-  its `start` went out; the call then fails with `UNAVAILABLE` whose
-  details end with "This stop was not sent", so a page can raise an alarm.
+  still stops the axis). An abort that fires while the client is handing the
+  call's `start` to the WebSocket (from inside its `send()`) is heard like
+  any other abort. A stop is not sent only when it cannot be: when the
+  connection is over or ends before its `start` went out; the call then
+  fails with `UNAVAILABLE` whose details end with "This stop was not sent",
+  so a page can raise an alarm, also if its `signal` fires before that
+  failure arrives. `close()` on an open connection, and a frame from the
+  server that the client cannot read, first hand the stops still queued to
+  the WebSocket whatever it has buffered; such a stop fails with
+  `UNAVAILABLE` without "This stop was not sent", since it went out.
   A caller that has already been answered (`CANCELLED` after an abort,
   `DEADLINE_EXCEEDED` at its deadline) is not told again: if the connection
   then ends before its stop went out, nothing reports it. Check

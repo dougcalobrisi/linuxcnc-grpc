@@ -370,7 +370,8 @@ interface OutgoingFrame {
   isStart: boolean;
   /**
    * The start of a stop. Nothing withdraws it: only sendQueuedFrames (and
-   * close()) send it, and only shutDown drops it, when nothing can be sent.
+   * closeOpenSocket, for close() and an unreadable frame) send it, and only
+   * shutDown drops it, when nothing can be sent.
    */
   isStop: boolean;
   /**
@@ -634,16 +635,27 @@ export class ServerStream<T> implements AsyncIterable<T> {
       this.finish(cancelledError());
       return;
     }
-    this.stopListeningForAbort = listenForAbort(options.signal, () => this.cancel());
     this.callHandle = startCall({
       onHeaders: () => this.settleAccepted(undefined),
       onMessage: (messageBytes) => this.receiveMessage(messageBytes),
       onEnd: (error) => this.finish(error),
     });
-    if (alreadyAborted && this.callHandle.isStop) {
-      // A stop is sent whatever its caller does; the caller hears CANCELLED.
-      this.cancel();
+    if (this.finished || this.callHandle === NOT_STARTED_HANDLE) {
+      // Ended inside startCall (a send() threw), or never started: its
+      // reason arrives by microtask, "This stop was not sent" included, and
+      // no abort may replace it.
+      return;
     }
+    // Looked at again after startCall, not only before: the signal may have
+    // fired before the call (a stop is sent whatever its caller does) or
+    // inside a synchronous send() of the start. Either way the call is
+    // cancelled like any aborted call: a cancel frame for a call that is
+    // not a stop, CANCELLED with "still sent" for a stop.
+    if (options.signal?.aborted === true) {
+      this.cancel();
+      return;
+    }
+    this.stopListeningForAbort = listenForAbort(options.signal, () => this.cancel());
   }
 
   /**
@@ -651,7 +663,9 @@ export class ServerStream<T> implements AsyncIterable<T> {
    * A stop is not taken back: it is still sent, only its answer is not reported.
    */
   cancel(): void {
-    if (this.finished) {
+    if (this.finished || this.callHandle === NOT_STARTED_HANDLE) {
+      // A call that was never started fails on its own, in a microtask,
+      // with the reason it was not started.
       return;
     }
     this.callHandle?.cancel();
@@ -977,10 +991,7 @@ export class LinuxCNCWebSocketClient {
    * be sent, and those stops fail with "This stop was not sent".
    */
   close(): void {
-    if (this.connectionError === undefined && this.socket.readyState === SOCKET_OPEN) {
-      this.sendQueuedStopStarts();
-    }
-    this.shutDown(
+    this.closeOpenSocket(
       NORMAL_CLOSE_CODE,
       '',
       new WebSocketRpcError(GrpcStatusCode.UNAVAILABLE, 'The client closed the WebSocket connection')
@@ -1067,8 +1078,7 @@ export class LinuxCNCWebSocketClient {
     // A stop made with a signal that is already aborted is still sent (a
     // component's cleanup may send its jog stop with the signal it has just
     // aborted); the caller hears CANCELLED. Any other call is not started.
-    const alreadyAborted = options.signal?.aborted === true;
-    if (alreadyAborted && !callOnlyStopsThings(method, requestBytes)) {
+    if (options.signal?.aborted === true && !callOnlyStopsThings(method, requestBytes)) {
       return Promise.reject(cancelledError());
     }
 
@@ -1125,17 +1135,22 @@ export class LinuxCNCWebSocketClient {
         // The call ended inside startCall (its send threw): nothing to abort.
         return;
       }
+      if (callHandle === NOT_STARTED_HANDLE) {
+        // Never started (the connection is over, a timeoutMs of 0 for a call
+        // that is not a stop, too large): it fails on its own in a microtask
+        // with the reason, "This stop was not sent" included. Never aborted.
+        return;
+      }
       const abortCall = () =>
         settle(() => {
           callHandle.cancel();
           reject(callHandle.isStop ? stopCancelledError() : cancelledError());
         });
-      if (alreadyAborted) {
-        // A stop (see above). One the client could not take (the connection
-        // is over, timeoutMs 0) fails on its own with the reason it was not sent.
-        if (callHandle.isStop) {
-          abortCall();
-        }
+      // Looked at again after startCall: the signal may have fired before
+      // the call (only a stop gets here then, see above) or inside a
+      // synchronous send() of the start, before a listener could hear it.
+      if (options.signal?.aborted === true) {
+        abortCall();
         return;
       }
       stopListeningForAbort = listenForAbort(options.signal, abortCall);
@@ -1153,7 +1168,8 @@ export class LinuxCNCWebSocketClient {
    * A start frame larger than maxMessageBytes is not queued: the call fails
    * with RESOURCE_EXHAUSTED and nothing is sent (the bridge would close the
    * whole connection). A timeoutMs of 0 likewise fails at once with
-   * DEADLINE_EXCEEDED, unsent (the bridge refuses it unsent anyway).
+   * DEADLINE_EXCEEDED, unsent (the bridge refuses it unsent anyway), except
+   * for a stop, which is sent with timeout_ms 0 as with any other value.
    *
    * The start of a stop goes in the priority lane, and takes every waiting
    * SendCommand start that is not a stop out of the queue: those calls fail
@@ -1176,7 +1192,7 @@ export class LinuxCNCWebSocketClient {
    * never taken out of the queue, and its id stays taken until the server's
    * end or the end of the connection. It is not sent only when the
    * connection ends first (its call then fails with "This stop was not
-   * sent") or with a timeoutMs of 0.
+   * sent"); a timeoutMs of 0 does not keep it back.
    */
   private startCall(
     method: string,
@@ -1193,7 +1209,10 @@ export class LinuxCNCWebSocketClient {
       queueMicrotask(() => listener.onEnd(callError));
       return NOT_STARTED_HANDLE;
     }
-    if (timeoutMs === 0) {
+    if (timeoutMs === 0 && !isStop) {
+      // A stop with a timeoutMs of 0 is still sent (the bridge forwards a
+      // stop whatever its timeout_ms); its caller is treated like one whose
+      // deadline has passed (see watchCallDeadline).
       queueMicrotask(() => listener.onEnd(deadlinePassedBeforeSendingError(0)));
       return NOT_STARTED_HANDLE;
     }
@@ -1227,11 +1246,11 @@ export class LinuxCNCWebSocketClient {
       isCommandAStopWouldOvertake: method === SEND_COMMAND_METHOD && !isStop,
       // A stop is sent with the whole timeoutMs, never with what is left of
       // it, and never withdrawn at its deadline: sending a stop late is safe,
-      // dropping it is not. The bridge refuses unsent a call whose deadline
-      // has passed before it hands it on, so a stop sent with the few
-      // milliseconds left could be dropped there by a moment's stall; and the
-      // server writes a stop it has received whatever its deadline, so the
-      // whole value costs nothing.
+      // dropping it is not. The bridge does not apply timeout_ms to a stop
+      // (it forwards it whatever the value, with no gRPC deadline, and its
+      // end is the server's answer), so the value is only carried along: no
+      // re-encoding for the time that is left. The client's own deadline
+      // (watchCallDeadline) is what ends the call for its caller.
       timedStart:
         timeoutMs === undefined || isStop
           ? undefined
@@ -1501,7 +1520,7 @@ export class LinuxCNCWebSocketClient {
 
   /**
    * Hands every stop start still in the queue to the open socket, whatever
-   * its bufferedAmount (close() calls it before it closes). A call back in
+   * its bufferedAmount (closeOpenSocket calls it before it closes). A call back in
    * from a send() only queues, as in sendQueuedFrames.
    */
   private sendQueuedStopStarts(): void {
@@ -1655,8 +1674,38 @@ export class LinuxCNCWebSocketClient {
     );
   }
 
+  /**
+   * Closes the connection after a frame from the server that cannot be read.
+   * The socket is still open and the bridge reads independently of what it
+   * sent, so the queued stops are handed over first (see closeOpenSocket).
+   */
   private failProtocol(problem: string): void {
-    this.shutDown(PROTOCOL_ERROR_CLOSE_CODE, 'protocol error', new WebSocketRpcError(GrpcStatusCode.UNAVAILABLE, problem));
+    this.closeOpenSocket(
+      PROTOCOL_ERROR_CLOSE_CODE,
+      'protocol error',
+      new WebSocketRpcError(GrpcStatusCode.UNAVAILABLE, problem)
+    );
+  }
+
+  /**
+   * The one way this client closes a socket that is still open: the stops
+   * still in the outgoing queue are handed to send() first, whatever its
+   * bufferedAmount (the WebSocket sends what it has buffered before its
+   * close frame), then shutDown. A stop handed over here is no longer
+   * queued, so it fails with the error and without "This stop was not
+   * sent": it went out and its answer is unknown. close() and failProtocol
+   * use it; failSend (a send() has just thrown) and handleClose (the socket
+   * is closed) cannot, and call shutDown directly. Any new teardown that
+   * closes an open socket for another reason than a failed send goes
+   * through here.
+   */
+  private closeOpenSocket(closeCode: number, closeReason: string, error: WebSocketRpcError): void {
+    if (this.connectionError === undefined && this.socket.readyState === SOCKET_OPEN) {
+      // A send() that throws here ends the connection through failSend, and
+      // the shutDown below does nothing.
+      this.sendQueuedStopStarts();
+    }
+    this.shutDown(closeCode, closeReason, error);
   }
 
   /** Fails every call with the error and, given a close code, closes the socket. */

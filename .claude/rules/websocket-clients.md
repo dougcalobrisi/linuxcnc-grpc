@@ -402,22 +402,46 @@ paths:
     `queueCancelFrame`, so the id stays taken until the server's `end`, also for a start
     still queued. It is enforced where frames leave the queue too: `OutgoingFrame.isStop`,
     and `withdrawQueuedStart` returns false for a stop's start, so only `sendQueuedFrames`,
-    `close()` and `shutDown` take one out. The caller gets `CANCELLED`
+    `closeOpenSocket` (for `close()` and `failProtocol`) and `shutDown` take one out. The caller gets `CANCELLED`
     (`stopCancelledError`: "... a stop is not taken back: it is still sent (or was sent),
     and its answer will not be reported"). A stop made with an already aborted signal is
     still sent (`runUnary` and `ServerStream` start it, then cancel it; `ServerStream`
     learns `callIsAStop` from `callStream`/`streamMethod`); any other call is not started.
-    Not sent only when it cannot be: `timeoutMs` 0, or the connection is over or ends
-    first (`shutDown` notes the stop starts still queued and fails them with
-    `stopNotSentError`, details ending "This stop was not sent"; a stop made after the end
-    gets the same). `close()` on an open socket first hands every queued stop start to
-    `send()` whatever `bufferedAmount` says (`sendQueuedStopStarts`; the WebSocket sends
-    its buffer before the close frame, and the bridge does not cancel a stop because its
-    connection ended); before the open they fail as not sent. A caller that already got
-    `CANCELLED` or `DEADLINE_EXCEEDED` is not told (its listener is `IGNORING_LISTENER`), and
-    `failProtocol` (an unreadable frame) and a `send()` that throws end the connection
-    without the flush, as the design allows ("the connection is over"). Tests:
-    `describe('a stop is sent whatever its caller does')` in `websocket-client.test.ts`.
+  - **The signal is looked at again after `startCall`, and a call never started is never
+    aborted.** `runUnary` and the `ServerStream` constructor call `startCall` first and
+    only then test `signal.aborted` (then cancel at once) or add the abort listener. A
+    signal that fires inside a synchronous `send()` of the start (an adapter, or a listener
+    it runs) is heard that way: a call that is not a stop gets `CANCELLED` and a cancel frame
+    (its start went out; the id is kept until `end`), a stop gets `stopCancelledError` and no
+    cancel frame. Adding the listener before `startCall` does not work in `runUnary` (the
+    abort handler needs the handle being assigned). A `NOT_STARTED_HANDLE` (connection over,
+    `timeoutMs` 0 for a call that is not a stop, too large, a send that threw) gets no
+    listener and no abort: its `onEnd` is a microtask away with the real reason, "This stop
+    was not sent" included, and `ServerStream.cancel()` returns without finishing for it, for
+    the same reason. Do not take a stream's cancel text from `callIsAStop` (true also for a
+    stop that could not be started); it comes from `callHandle.isStop`. Tests:
+    `describe('an abort inside send(), and a call that was never started')`.
+  - **Not sent only when it cannot be**: the connection is over or ends first (`shutDown`
+    notes the stop starts still queued and fails them with `stopNotSentError`, details
+    ending "This stop was not sent"; a stop made after the end gets the same). A `timeoutMs`
+    of 0 does not keep a stop back (the bridge forwards a stop whatever its `timeout_ms`).
+  - **`closeOpenSocket(closeCode, closeReason, error)` is the one way the client closes a
+    socket that is still open**: if the connection is not over and the socket is open it
+    hands every queued stop start to `send()` whatever `bufferedAmount` says
+    (`sendQueuedStopStarts`; the WebSocket sends its buffer before the close frame, and the
+    bridge does not cancel a stop because its connection ended), then `shutDown`. `close()`
+    and `failProtocol` (a frame that is not binary or does not decode: the socket is open and
+    the bridge reads independently of what it sent) use it. `failSend` (a `send()` has just
+    thrown) and `handleClose` (the socket is closed) cannot flush and call `shutDown`
+    directly; before the open the stops fail as not sent. A stop handed over by the flush is
+    no longer queued, so it fails with the connection's error and without "not sent" (it went
+    out; its answer is unknown). A `send()` that throws during the flush ends the connection
+    through `failSend`; the stops after it say "not sent". Rule for the future: any teardown
+    that closes an open socket for a reason other than a failed send goes through
+    `closeOpenSocket`. A caller that already got `CANCELLED` or `DEADLINE_EXCEEDED` is not
+    told (its listener is `IGNORING_LISTENER`). Tests: `describe('a stop is sent whatever its
+    caller does')` and `describe('a frame from the server that cannot be read, with stops
+    queued')` in `websocket-client.test.ts`.
   - **Outgoing queue** (#41: a stop must not wait behind a large upload in the browser's
     buffer). Every frame goes through `priorityOutgoingFrames` (cancels, starts of stops) or
     `otherOutgoingFrames`, each FIFO, and `sendQueuedFrames` hands them to `socket.send` while
@@ -468,15 +492,21 @@ paths:
     frame is made of): `sendQueuedFrames` checks the deadline as the frame leaves the queue
     (also if its timer has not run) and re-encodes it with the time left; one still queued
     at its deadline is dropped and fails `DEADLINE_EXCEEDED` "... Nothing was sent" (id
-    freed). `timeoutMs` 0 fails at once, unsent. A call that was sent and has no answer
+    freed). `timeoutMs` 0 fails at once, unsent, for a call that is not a stop. A call that was sent and has no answer
     `LOCAL_DEADLINE_MARGIN_MS` (1000) after its deadline is given up locally
     (`DEADLINE_EXCEEDED`) and cancelled; timers longer than `setTimeout` can wait are waited
     out in steps. **Stops are the exception** (`callOnlyStopsThings`): never withdrawn and
-    never cancelled over a deadline, their start always carries the whole `timeoutMs`
-    (sending the time left could reach 0, which the bridge refuses unsent). A stop still
+    never cancelled over a deadline, their start always carries the whole `timeoutMs`, never
+    re-encoded: the bridge does not apply `timeout_ms` to a stop (forwarded whatever the
+    value, no gRPC deadline, its `end` is the server's answer), so the value is only carried
+    along, and the client's own timer is what ends the call for the caller. A stop still
     queued at its deadline fails `DEADLINE_EXCEEDED` for the caller and is still sent; one
-    sent is given up after the margin with no cancel. A stop with `timeoutMs` 0 is not sent
-    (the bridge would refuse it). `describe('deadlines')`.
+    sent is given up after the margin with no cancel. A stop with `timeoutMs` 0 is sent with
+    `timeout_ms` 0 and its caller is treated like one whose deadline has passed: sent at once
+    on an open socket with room, it gets the real answer if it comes within
+    `LOCAL_DEADLINE_MARGIN_MS`, else `DEADLINE_EXCEEDED`; queued (before the open or behind
+    `bufferedAmount`), `DEADLINE_EXCEEDED` "... still sent" at the 0 ms timer. Tests assert on
+    what was sent, not only on the status. `describe('deadlines')`.
   - **Size: `maxMessageBytes`** (default `DEFAULT_MAX_MESSAGE_BYTES`, 11,535,360, the
     bridge's default; a whole number of at least 1, `RangeError` otherwise). A start frame
     larger than it is not queued: the call fails `RESOURCE_EXHAUSTED` "... Nothing was sent",
