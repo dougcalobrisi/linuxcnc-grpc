@@ -813,7 +813,24 @@ module raises `ModuleNotFoundError` with the command to install it
   connection". The details say how the connection closed, for
   example `WebSocket connection closed: the server closed it with code 1001
   (server shutting down)`. A unary call that fails this way may still have
-  been carried out on the server.
+  been carried out on the server. Calling `close()` from several threads at
+  once is safe: each returns once the stops are flushed or the flush time
+  has passed. An interrupt anywhere in `close()` (a second Ctrl+C) shuts the
+  socket down at once, ends the client's threads and is raised; the stops
+  not yet written are reported as not sent, and a later `close()` returns
+  at once.
+- **Do not call `close()` from a signal handler**, a `__del__` method or a
+  weakref finalizer: anything that can run in the middle of the client's own
+  code on the same thread. `close()` waits for the client's threads, which
+  may need a lock the interrupted code holds, and it would hang. Either
+  raise from the handler (`raise KeyboardInterrupt`, `sys.exit(...)`;
+  Python's default Ctrl+C handler already raises) and let the `with` block
+  or a `finally` call `close()`, or set a flag and act on it in the main
+  loop. A `close()` that finds its thread inside the client's lock raises
+  `RuntimeError` and changes nothing (raised from a handler, that unwinds
+  the interrupted call, and the `with` block then closes the client); this
+  check covers the most common case only. A stop being made when the
+  handler raises may not have been made.
 - A client that is dropped without `close()` (nothing refers to it any more:
   no variable, stub or stream) closes its connection when it is garbage
   collected, as a gRPC channel does, and its threads end. It sends the stops
@@ -885,8 +902,9 @@ module raises `ModuleNotFoundError` with the command to install it
     connection.
 
   **`close()` sends the stops first.** `close()` and leaving the client's
-  `with` block first hand every stop still waiting to the connection,
-  without waiting for room, and then wait up to 5 seconds
+  `with` block first hand every stop still waiting to the connection, as
+  fast as the connection's queue has room for them (they never overflow it,
+  which would drop the stops handed over before), and then wait up to 5 seconds
   (`STOP_FLUSH_TIMEOUT_SECONDS`) for them to be written to the socket, before
   the connection is closed. So a stop whose caller got `DEADLINE_EXCEEDED`
   ("... it is still sent ...") is still sent when the `with` block ends right
@@ -894,7 +912,8 @@ module raises `ModuleNotFoundError` with the command to install it
   writing (up to 1 MiB of other requests and one message of up to about
   11 MiB, such as an upload): over a slow link that can take longer than the
   5 seconds; send stops on a second client then. A stop that is not written
-  by then is dropped, and the client logs a warning.
+  by then (or not handed over for lack of room) is dropped, its caller is
+  told "This stop was not sent", and the client logs one warning.
 
   A stop is not sent only when the connection ends before it was written
   (the server closed it or stopped taking data, or `close()` gave up on it).

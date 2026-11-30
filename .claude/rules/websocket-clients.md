@@ -56,8 +56,15 @@ paths:
     handshake, which ends the reader and the writer. The two threads get the connection and
     the event as loop arguments (neither refers to the client). It matters when the sender
     holds the client while it deals with one item and stops are queued behind it
-    (`test_stop_queued_behind_the_item_of_a_dropped_client_is_sent`). Stops registered but in
-    no queue die with the client. A stub or a stream made from the client keeps it alive. A fallback; the docs
+    (`test_stop_queued_behind_the_item_of_a_dropped_client_is_sent`). At the marker the
+    sender scans the registry (`_pending_calls_by_id`, the same dict, handed to it as a loop
+    argument at construction; it holds the calls, never the client), so a stop registered
+    but never queued (two interrupts, see below) is sent too
+    (`TestAStopRegisteredInNoQueue::test_a_dropped_client_sends_it`, which also checks the
+    client is collected). No lock: with the client gone nothing else changes the dict.
+    `_stop_still_to_send` is the one predicate for both. The sends are paced like a flush
+    (below), without a deadline: the canceller's close at the end of the flush time stops
+    the writer and ends the wait. A stub or a stream made from the client keeps it alive. A fallback; the docs
     still tell users to call `close()` or use `with`. `TestClientDroppedWithoutClose`.
   - **A reader thread that fails closes the connection.** `_read_frames` catches
     `ConnectionClosed` (the normal end) and any other `Exception`: that one is logged, every
@@ -121,6 +128,35 @@ paths:
     unwritten, `STOP_FLUSH_TIMEOUT_SECONDS` (5.0): the flush of the stops (below), then the
     closing handshake in `websocket-client-closer` with `CLOSE_HANDSHAKE_TIMEOUT_SECONDS`
     (2.0), and the socket is shut down if it has not returned by then (`TestCloseFallback`).
+    **Its whole body is one `try`; any `BaseException` there runs `_abort_close()`** (shut
+    the socket down, `None` on both queues; no client lock, may run twice) and is raised: the
+    caller's way out, wherever the interrupt lands (setup, waits, handshake, joins). The
+    reader then fails every call, each unwritten stop "not sent", and the threads end. The
+    finalizer (`_close_when_dropped`) is detached only after the teardown, so a `close()`
+    that raised leaves it armed. A later `close()` finds the writer stopped and returns at
+    once. `TestInterruptedClose` injects `KeyboardInterrupt` at every statement of `close()`
+    and of the flush, and a second one at every statement of the handler and of
+    `_abort_close` (sys.monitoring), and checks: close raised iff it fired, finalizer alive
+    iff close raised, the threads end (without a second close where the abort ran), a second
+    close returns promptly, and the stop is received or reported "not sent".
+    **Do not call `close()` from a signal handler, a `__del__` or a weakref finalizer** (by
+    decision; documented in the docstring and the docs): a handler runs on top of the code
+    it interrupted, and `close()` waits for threads that need `_lock` (the sender in
+    `_start_is_wanted`/`_hand_over_registered_stops`, the reader in `_fail_pending_calls`),
+    the writer's `_state`, a call's `_state` or `deadline_stage_lock`, any of which the
+    interrupted code may hold. Measured: a handler's `close()` inside `_start_call`'s lock
+    hold hung for good with 0 stops sent; with an RLock the hang moves to the join of the
+    client threads and a stop registered by the interrupted call is queued behind the
+    marker. The pattern: raise from the handler (the default SIGINT handler does) and let
+    `with`/`finally` close, or set a flag. **Best-effort guard:** `_lock` is an `RLock` only
+    so that `close()` can ask `_lock._is_owned()` (private; `threading.Condition` uses it)
+    as its first statement, outside the `try`: on a thread that holds the lock it raises
+    `RuntimeError` and changes nothing; raised from a handler it unwinds the interrupted
+    `with self._lock:` and the `with` exit then flushes (`TestCloseFromASignalHandler`: the
+    stop is sent once by the `with` exit; inside `_encoded_start_frame`, before the stop is
+    registered, nothing is sent). Only `_lock` is checked; the other locks still hang. No
+    code takes `_lock` twice. `close()` on the sender thread (a `__del__` the GC runs there)
+    keeps its early return in the flush.
   - `WebSocketRpcError(code, details, reason="")` with a `grpc.StatusCode`; `reason` is
     `CallEnd.reason`, and errors the client makes itself have `""`. The final status of a
     call is a 3-tuple `(code, details, reason)` (`_PendingCall.finish`). Not a
@@ -209,10 +245,14 @@ paths:
       (`_start_is_wanted` is False once the frame was handed over). An interrupt before the
       registration means the call was never made, like one a line before `call_unary`. A
       second interrupt inside the recovery leaves the stop registered with its frame but in no
-      queue: the flush at `close()` sends it (below). `TestARegisteredStopHasItsFrame` raises
-      `KeyboardInterrupt` with a line tracer at every statement of `_start_call` for a stop (a
-      caller thread of its own, so pytest never sees it) and accepts only "sent once, id taken
-      until its `end`" or "not registered, nothing sent, the caller not told 'still sent'";
+      queue: the flush at `close()` sends it (below), and so does the finalizer of a dropped
+      client. `TestAStopRegisteredInNoQueue` builds that state exactly with `PutRaisesTwice`
+      (a stand-in queue whose `put` raises twice). `TestARegisteredStopHasItsFrame` raises
+      `KeyboardInterrupt` (`keyboard_interrupts_at`) at every statement of `_start_call` for a
+      stop (a caller thread of its own, so pytest never sees it), requires it to fire except
+      in the branches a stop does not run (named by their conditions), and accepts only
+      "sent once, id taken until its `end`" or "not registered, nothing sent, the caller not
+      told 'still sent'";
       `test_an_interrupt_right_after_the_stop_was_registered_still_sends_it` (codex's probe)
       failed before the change.
     - The id stays taken until the stop's `end` or the end of the connection, also when the
@@ -230,17 +270,28 @@ paths:
       handshake and then `close_socket()` clears the writer's queue. So the flush has two
       halves, under one deadline from the start of `close()`, `STOP_FLUSH_TIMEOUT_SECONDS`
       (5.0, a module constant; spent only while a stop is unwritten; not the 30 s stall
-      timeout, since `close()` is what `with` exit and a Ctrl+C handler run, and a byte every
-      29 s never stalls):
-      1. Hand over. Under `_lock`: `_closing = True` and `_FLUSH_STOPS_AND_END` on the
-         sender's queue (skipped once the connection is over, the writer has stopped, or a
-         flush has begun). Every stop is registered and queued in one hold of that lock, so
+      timeout, since `close()` is what `with` exit runs after a Ctrl+C, and a byte every
+      29 s never stalls). **The flush is shared state, not a call:** `_flush_deadline`,
+      `_flush_marker_queued`, `_flush_reported`, under `_lock`. The first closer fixes the
+      deadline and queues the marker; every closer (a second `close()` in another thread,
+      the reader after an unreadable frame, a retry after an interrupt) waits for the same
+      outcome (`_starts_flushed`, the tickets written) up to that deadline before it begins
+      the closing handshake. Before, a later closer skipped the flush and its handshake cut
+      the first closer's stops off ("not sent"; also the reader's `_fail_pending_calls`
+      under a user's flush). `_closing` is a property, `_flush_deadline is not None`, so
+      the two cannot disagree after an interrupt between assignments. The WARNING is logged
+      once (`_report_unwritten_stops_once`). `TestOverlappingClose` (two closers, an
+      unreadable frame during a user's flush and the reverse order, with the server reading
+      again 3 s later, past the 2 s handshake; the WARNING once).
+      1. Hand over. Under `_lock`: the deadline (if not set) and `_FLUSH_STOPS_AND_END` on
+         the sender's queue (once; skipped once the connection is over or the writer has
+         stopped). Every stop is registered and queued in one hold of that lock, so
          every stop is ahead of the marker; a start that is not a stop is put outside it and
          may land behind, where nobody takes it, and it fails with the rest when the
          connection ends. Then `wake_room_waiters()`: the sender's `wait_for_room` has
-         `stop_waiting=self._is_closing`. In closing mode the sender hands a stop over without
-         a room wait or deadline check (`WriteTicket(expires_at=None)`; `sendall` only
-         queues, so it does not block), and ends any other start unsent with `UNAVAILABLE`
+         `stop_waiting=self._is_closing`. Every hand-over of a stop goes through
+         `_wait_for_room_for_stop` (`WriteTicket(expires_at=None)`), and in closing mode
+         the sender ends any other start unsent with `UNAVAILABLE`
          "The client closed the WebSocket connection before the request was sent. Nothing
          was sent" (`_closed_before_sending`), at once, not after the flush. At the marker,
          `_hand_over_registered_stops` hands over every registered stop that still has its
@@ -257,14 +308,28 @@ paths:
          stops.
       At the deadline with stops unwritten: one WARNING ("N stop(s) were not written to the
       connection within 5.0 s of close(); closing drops them"). Then the handshake as before.
-      An interrupt during the waits shuts the socket down, puts the end markers on both
-      queues and is raised. Called from the sender thread (a finalizer of something else),
+      An interrupt anywhere in `close()` aborts it (above). Called from the sender thread (a
+      finalizer of something else),
       it does not wait. A call made once `_closing` is set is refused `UNAVAILABLE` "The
       client is closing the WebSocket connection" (+ ". This stop was not sent" for a stop).
       A stop cannot overtake a large upload being written: frames go out whole and the
-      writer is FIFO, which is why the second half has a time bound. Flushed stops skip
-      `wait_for_room` and share `UNWAITED_WRITE_BUFFER_BYTES` (1 MiB) with cancels and pongs;
-      an overflow shuts the socket and they end "not sent" (documented, not guarded).
+      writer is FIFO, which is why the second half has a time bound.
+      **Pacing (`_wait_for_room_for_stop`, `_room_limit_for_a_flushed_stop`):** before
+      `close()` a stop waits for room under `SEND_BUFFER_BYTES` with no deadline; once
+      closing (also when closing begins mid-wait) under the writer's cap
+      (`QueuedWriteSocket.max_pending_bytes`, read on every wait) less
+      `UNWAITED_WRITE_BUFFER_BYTES` and its own length, until the flush deadline. Used by
+      `_send_next_queued_start`, `_hand_over_registered_stops` and, without a deadline,
+      `_send_stop_of_a_dropped_client`. `sendall` fails the whole writer past the cap and
+      `_stop_writing` drops every stop handed over before, so a flush must never pass it;
+      the 1 MiB reserve is kept for cancels, pongs and the close frame (none comes before
+      the flush deadline), the only writes between the look and the hand-over. Invariant:
+      a frame is at most `max_message_bytes`, so the limit is at least `SEND_BUFFER_BYTES`
+      and every stop fits once the queue drains. A stop with no room by the deadline is left
+      registered and reported "not sent" when the connection ends (and counted in the
+      WARNING); earlier ones are untouched. `TestFlushNeverFailsTheWriter` (40 stops against
+      a cap cut to about ten, sent once the server reads; left at the deadline and reported;
+      the invariant; a dropped client).
     - **The same flush on an unreadable frame from the server** (`_read_next_frame` through
       `_flush_stops_then_close`, and `_reader_ended(connection_is_over=False)` before it
       fails the calls): the connection is still open, so the stops go out first and are then
@@ -317,7 +382,8 @@ paths:
     reads only after 3 s, a queued call that is not a stop, a stop made during `close()`,
     `close()` after the server closed, no flush time spent without an unwritten stop, a
     dropped client, an unreadable frame, a second interrupt at every statement of the
-    recovery),
+    recovery), `TestAStopRegisteredInNoQueue`, `TestOverlappingClose`,
+    `TestInterruptedClose`, `TestFlushNeverFailsTheWriter`, `TestCloseFromASignalHandler`,
     `TestStopWhoseTimeoutPassesDuringItsHandOver` (a `send` that does not return by the
     timeout: "being sent ... it is still sent", then the start arrives). All but the
     vectors test fail against the client before the change.

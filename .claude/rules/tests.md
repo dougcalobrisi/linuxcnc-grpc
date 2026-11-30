@@ -98,5 +98,14 @@ next test, its teardown, the summary and the JUnit file (the e2e job reads one).
   a SIGINT anywhere else is counted and fails the test at teardown. Without it, an interrupt
   that lands outside `pytest.raises(KeyboardInterrupt)` reaches pytest, which takes it for the
   user's Ctrl+C and ends the whole session.
+- **Interrupt injection** (`keyboard_interrupts_at` in `test_websocket_client.py`) uses
+  `sys.monitoring` (Python 3.12+, a free tool id: not the debugger's, nor coverage.py's),
+  not `sys.settrace`: a trace function that raises is removed for its thread, so a second
+  injection never fires (the earlier sweep of a second interrupt fired only the first).
+  Below 3.12 it falls back to a line tracer for one point, and tests that inject two are
+  skipped (`needs_monitoring`). Every helper that uses it asserts exactly the points
+  expected fired; a sweep names the branches that do not run. A multi-line `if (` is
+  injected at its condition's line, the first with code. Keep every `sys.monitoring`
+  reference inside functions (collection runs on 3.10).
 - Without the plugin (an environment without the `dev` extra) pytest warns about the unknown
   option and mark and no timeout applies; every CI job that runs pytest installs `dev`.
