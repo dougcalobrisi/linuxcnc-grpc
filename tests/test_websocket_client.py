@@ -19,7 +19,6 @@ import contextlib
 import gc
 import hashlib
 import itertools
-import os
 import signal
 import socket
 import subprocess
@@ -3414,7 +3413,8 @@ class TestCloseFlushesTheStops:
             assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
         finally:
             room_given.set()
-        # Handed over without room: the room wait ended at the close.
+        # Handed over at the close: the room wait that held it ended, and the
+        # closing rule (room under the writer's cap) found room at once.
         assert waiting_for_room.waits_in_progress == []
         assert outcome_kind == "raised"
         assert call_error.code is grpc.StatusCode.UNAVAILABLE
@@ -4206,8 +4206,12 @@ def close_on_sigusr1(websocket_client_under_test):
         signal.signal(signal.SIGUSR1, previous_handler)
 
 
-def sigusr1_to_this_process():
-    os.kill(os.getpid(), signal.SIGUSR1)
+def sigusr1_to_this_thread():
+    """
+    SIGUSR1 to the calling thread (the main thread, the only one whose
+    handlers Python runs), so that the handler runs before its next statement.
+    """
+    signal.pthread_kill(threading.get_ident(), signal.SIGUSR1)
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="no SIGUSR1 on this platform")
@@ -4235,7 +4239,7 @@ class TestCloseFromASignalHandler:
                         # Inside `_start_call`'s lock hold, after the stop
                         # was registered: the handler runs before the put.
                         PutThatSignalsOnce.signalled = True
-                        sigusr1_to_this_process()
+                        sigusr1_to_this_thread()
                     real_queue.put(queued_item)
 
                 def __getattr__(self, attribute_name):
@@ -4265,7 +4269,7 @@ class TestCloseFromASignalHandler:
             real_encoded_start_frame = websocket_client_under_test._encoded_start_frame
 
             def encoded_start_frame_that_signals(*call_arguments):
-                sigusr1_to_this_process()
+                sigusr1_to_this_thread()
                 return real_encoded_start_frame(*call_arguments)
 
             websocket_client_under_test._encoded_start_frame = encoded_start_frame_that_signals

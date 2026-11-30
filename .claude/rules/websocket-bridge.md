@@ -245,7 +245,8 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
       number is a whole step below it, so a number that goes up and down around a multiple
       does not warn at every answer. The text names the count, "tens of KiB" each, and the
       causes (a stopped task, a client sending stops faster than LinuxCNC takes them).
-      `test_a_warning_is_logged_every_thousand_stops_in_flight` (step 3).
+      `test_a_warning_is_logged_every_thousand_stops_in_flight` (step 3),
+      `test_the_warning_is_rearmed_only_a_whole_step_below`.
     - **TCP backpressure was rejected** (stop reading a connection with N unanswered
       stops): measured with websockets 17.4 (`ping_interval = ping_timeout = 1`), a sync
       handler that stops calling `recv()` while 100 messages arrive has its connection

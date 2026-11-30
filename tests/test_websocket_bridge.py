@@ -4234,6 +4234,62 @@ class TestCancelAndLeaving:
         ]
         assert len(in_flight_warnings) == 2
 
+    def test_the_warning_is_rearmed_only_a_whole_step_below(self, monkeypatch, caplog):
+        """
+        A number of stops in flight that goes up and down around a multiple
+        does not warn at every answer; once it is a whole step below the
+        last warning, the next multiple warns again. (A bridge that was
+        never started, and stand-ins for the gRPC calls.)
+        """
+        monkeypatch.setattr(websocket_bridge, "STOPS_IN_FLIGHT_WARNING_STEP", 3)
+        bridge = WebSocketBridge("127.0.0.1:1", "127.0.0.1", 0)
+
+        class StopCallStandIn:
+            def add_done_callback(self, callback):
+                self.end = callback
+
+        stops_in_flight = []
+
+        def add_stops(count):
+            for _ in range(count):
+                stop_call = StopCallStandIn()
+                bridge.watch_stop_in_flight(stop_call)
+                stops_in_flight.append(stop_call)
+
+        def answer_stops(count):
+            for _ in range(count):
+                stops_in_flight.pop().end(None)
+
+        def warned_counts():
+            return [
+                int(record.getMessage().split(" ")[0]) for record in caplog.records
+                if "are not answered yet" in record.getMessage()
+            ]
+
+        with caplog.at_level("WARNING", logger=websocket_bridge.__name__):
+            add_stops(3)
+            assert warned_counts() == [3]
+            # Around the multiple: no new warning.
+            answer_stops(1)
+            add_stops(1)
+            answer_stops(2)
+            add_stops(2)
+            assert warned_counts() == [3]
+            add_stops(3)
+            assert warned_counts() == [3, 6]
+            answer_stops(1)
+            add_stops(1)
+            assert warned_counts() == [3, 6]
+            # 6 -> 3, a whole step below 6: 6 warns again.
+            answer_stops(3)
+            add_stops(3)
+            assert warned_counts() == [3, 6, 6]
+            # Down to 0: 3 warns again.
+            answer_stops(6)
+            add_stops(3)
+            assert warned_counts() == [3, 6, 6, 3]
+        assert bridge._stops_in_flight_warned_at == 3
+
     def test_close_waits_for_a_stop_that_waits_for_a_command_thread(
         self, no_threads_left_behind
     ):
