@@ -182,10 +182,26 @@ paths:
       call locally (`end_locally`, DEADLINE_EXCEEDED "The timeout passed while the stop
       waited to be sent; ...") and raises, without `_withdraw_start`.
     - `_give_up_on_start` hands a stop to `_keep_stop_whose_caller_left`: CANCELLED for the
-      caller, messages let go, nothing withdrawn. A start never queued (too large) is
-      withdrawn. One interrupted between the queue's `put` and `start_queued = True` is put
-      again; `_start_is_wanted` is False once the frame was handed over
-      (`encoded_start_frame` None), so it is sent once.
+      caller, messages let go, nothing withdrawn.
+    - **A registered stop has its frame** (the invariant against `KeyboardInterrupt`, which
+      can land at any bytecode boundary, a `with lock:` body included). For a stop,
+      `_start_call` does the closed check, takes the id, encodes the frame and checks its size
+      (`_encoded_start_frame`; `RESOURCE_EXHAUSTED` raised before anything is registered),
+      registers the call and puts it on the sender's queue, all in one hold of `_lock` (a
+      stop's frame is tens of bytes; any other call is still encoded outside the lock).
+      Recovery only ever completes the work: `_keep_stop_whose_caller_left` returns for a stop
+      that is not registered (it never existed: interrupted before the dict store, or too
+      large), and queues one registered but neither handed over nor `start_queued` (put and
+      flag first, in its lock hold, before `finish`). Queued twice, it is sent once
+      (`_start_is_wanted` is False once the frame was handed over). An interrupt before the
+      registration means the call was never made, like one a line before `call_unary`. A
+      second interrupt inside the recovery leaves the stop registered with its frame but in no
+      queue: the flush at `close()` sends it (below). `TestARegisteredStopHasItsFrame` raises
+      `KeyboardInterrupt` with a line tracer at every statement of `_start_call` for a stop (a
+      caller thread of its own, so pytest never sees it) and accepts only "sent once, id taken
+      until its `end`" or "not registered, nothing sent, the caller not told 'still sent'";
+      `test_an_interrupt_right_after_the_stop_was_registered_still_sends_it` (codex's probe)
+      failed before the change.
     - The id stays taken until the stop's `end` or the end of the connection, also when the
       caller left before the start was handed over.
     - A timeout of 0 is still never sent (not a stop for these rules): the bridge refuses 0

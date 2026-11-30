@@ -1254,21 +1254,30 @@ class WebSocketClient:
                 pending_call.is_stop = is_stop
                 pending_call.send_deadline = send_deadline
                 pending_call.local_deadline = local_deadline
-                self._pending_calls_by_id[call_id] = pending_call
-            encoded_frame = websocket_pb2.ClientFrame(
-                call_id=call_id, start=call_start
-            ).SerializeToString()
-            if len(encoded_frame) > self._max_message_bytes:
-                raise WebSocketRpcError(
-                    grpc.StatusCode.RESOURCE_EXHAUSTED,
-                    f"The request makes a WebSocket message of {len(encoded_frame)} bytes; "
-                    f"the limit is {self._max_message_bytes}. Nothing was sent",
+                if is_stop:
+                    # A registered stop has its encoded frame, and is queued
+                    # in the same lock hold: whoever finds a registered stop
+                    # that is not handed over can send it (see
+                    # `_keep_stop_whose_caller_left`). A stop's frame is
+                    # tens of bytes, so it is encoded under the lock. It
+                    # waits for room without a deadline (see
+                    # `_PendingCall.is_stop`); its caller still waits only
+                    # until it.
+                    pending_call.encoded_start_frame = self._encoded_start_frame(
+                        call_id, call_start
+                    )
+                    self._pending_calls_by_id[call_id] = pending_call
+                    self._starts_to_send.put((pending_call, None))
+                    pending_call.start_queued = True
+                else:
+                    self._pending_calls_by_id[call_id] = pending_call
+            if not is_stop:
+                # Outside the lock: an upload can take a while to encode.
+                pending_call.encoded_start_frame = self._encoded_start_frame(
+                    call_id, call_start
                 )
-            pending_call.encoded_start_frame = encoded_frame
-            # A stop waits for room without a deadline (see
-            # `_PendingCall.is_stop`); its caller still waits only until it.
-            self._starts_to_send.put((pending_call, None if is_stop else send_deadline))
-            pending_call.start_queued = True
+                self._starts_to_send.put((pending_call, send_deadline))
+                pending_call.start_queued = True
             self._wait_until_start_sent(pending_call, send_deadline)
             sent_calls.append(pending_call)
         except BaseException:
@@ -1276,6 +1285,25 @@ class WebSocketClient:
                 self._give_up_on_start(pending_call)
             raise
         return pending_call
+
+    def _encoded_start_frame(self, call_id: int, call_start) -> bytes:
+        """
+        The `start` frame of a call, encoded.
+
+        Raises:
+            WebSocketRpcError: RESOURCE_EXHAUSTED if it is larger than
+                `max_message_bytes`; nothing is sent.
+        """
+        encoded_frame = websocket_pb2.ClientFrame(
+            call_id=call_id, start=call_start
+        ).SerializeToString()
+        if len(encoded_frame) > self._max_message_bytes:
+            raise WebSocketRpcError(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                f"The request makes a WebSocket message of {len(encoded_frame)} bytes; "
+                f"the limit is {self._max_message_bytes}. Nothing was sent",
+            )
+        return encoded_frame
 
     def _wait_until_start_sent(self, pending_call: _PendingCall, send_deadline) -> None:
         """
@@ -1398,27 +1426,30 @@ class WebSocketClient:
         passed while it waited to be sent, or an interrupt): the call ends
         for the caller, and the stop stays with the sender, or with the
         connection, and keeps its id until its `end` or the end of the
-        connection. A stop that cannot be sent (too large, the connection
-        over) is not kept.
+        connection.
+
+        This only ever completes the work, never undoes it: a stop that is
+        registered has its encoded frame (`_start_call` registers it with
+        it), so one not handed over and not queued yet is queued here. A
+        stop that was never registered (interrupted before, or too large)
+        does not exist, and nothing is done.
         """
         with self._lock:
             if (
                 pending_call.start_withdrawn
                 or self._pending_calls_by_id.get(pending_call.call_id) is not pending_call
             ):
-                return  # its sending failed, the connection ended, or its `end` came
-            if not pending_call.start_handed_over and pending_call.encoded_start_frame is None:
-                self._withdraw_start(pending_call)  # never queued: too large
-                return
-            # Interrupted between the queue's `put` and the flag: it may
-            # not be in the queue. Queued twice, it is sent once (the
-            # sender skips a start already handed over).
-            queue_it_again = not pending_call.start_handed_over and not pending_call.start_queued
+                return  # never registered, its sending failed, the connection ended, or its `end` came
+            # Interrupted between registering and queuing it: it may not be
+            # in the queue. Queued twice, it is sent once (the sender skips
+            # a start already handed over). In this lock hold, first, so
+            # that the stop is queued before anything else here can be
+            # interrupted.
+            if not pending_call.start_handed_over and not pending_call.start_queued:
+                self._starts_to_send.put((pending_call, None))
+                pending_call.start_queued = True
         pending_call.let_go_of_unread_messages()
         pending_call.finish(grpc.StatusCode.CANCELLED, f"The call was interrupted; {_STOP_STILL_SENT}")
-        if queue_it_again:
-            self._starts_to_send.put((pending_call, None))
-            pending_call.start_queued = True
 
     def _caller_leaves_a_stop(
         self, pending_call: _PendingCall, status_code: grpc.StatusCode, details: str

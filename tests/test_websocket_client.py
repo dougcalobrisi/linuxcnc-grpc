@@ -2969,6 +2969,186 @@ class TestStopIsSentWhateverItsCallerDoes:
             assert frames_read == []
 
 
+def statement_lines_of(function):
+    """The line of every statement of `function` but its docstring, `try` and `pass` lines."""
+    import ast
+    import inspect
+    import textwrap
+
+    source_lines, first_line = inspect.getsourcelines(function)
+    function_node = ast.parse(textwrap.dedent("".join(source_lines))).body[0]
+    body = function_node.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]
+    line_numbers = set()
+    for statement in body:
+        for inner in ast.walk(statement):
+            # A try or pass line runs no code (see test_stop_priority.py).
+            if isinstance(inner, ast.stmt) and not isinstance(
+                inner, (ast.FunctionDef, ast.Try, ast.Pass)
+            ):
+                line_numbers.add(first_line + inner.lineno - 1)
+    return sorted(line_numbers)
+
+
+def first_line_containing(function, text):
+    """The line number of the first line of `function`'s source that contains `text`."""
+    import inspect
+
+    source_lines, first_line = inspect.getsourcelines(function)
+    for offset, source_line in enumerate(source_lines):
+        if text in source_line:
+            return first_line + offset
+    raise AssertionError(f"{text!r} is not in {function.__name__}")
+
+
+START_CALL = websocket_client.WebSocketClient._start_call
+KEEP_STOP = websocket_client.WebSocketClient._keep_stop_whose_caller_left
+# Where `_start_call` registers a stop and where it queues it.
+STOP_REGISTERED_LINE = first_line_containing(
+    START_CALL, "self._pending_calls_by_id[call_id] = pending_call"
+)
+STOP_QUEUED_LINE = first_line_containing(START_CALL, "self._starts_to_send.put((pending_call, None")
+# The statement that runs right after a stop was registered.
+LINE_AFTER_STOP_REGISTERED = min(
+    line_number for line_number in statement_lines_of(START_CALL)
+    if line_number > STOP_REGISTERED_LINE
+)
+
+
+def make_a_stop_interrupted_at(websocket_client_under_test, interrupt_points):
+    """
+    Make a stop (`call_stream`, which returns once the start is with the
+    connection) in a thread of its own whose tracer raises KeyboardInterrupt
+    at each (function, line) of `interrupt_points`, the first time that line
+    runs, in that order. Returns (the points that raised, what the call
+    returned or raised).
+    """
+    points_left = list(interrupt_points)
+    raised_at = []
+
+    def line_tracer(frame, event, _argument):
+        if points_left and event == "line":
+            function, line_number = points_left[0]
+            if frame.f_code is function.__code__ and frame.f_lineno == line_number:
+                points_left.pop(0)
+                raised_at.append((function.__name__, line_number))
+                raise KeyboardInterrupt
+        return line_tracer
+
+    def thread_tracer(frame, event, _argument):
+        if threading.current_thread().name != "test-stop-caller" or not points_left:
+            return None
+        return line_tracer
+
+    outcome = []
+
+    def make_the_stop():
+        try:
+            outcome.append(("returned", start_stop_stream(websocket_client_under_test)))
+        except BaseException as error:
+            outcome.append(("raised", error))
+
+    previous_tracer = threading.gettrace()
+    threading.settrace(thread_tracer)
+    try:
+        caller = threading.Thread(target=make_the_stop, name="test-stop-caller", daemon=True)
+        caller.start()
+    finally:
+        threading.settrace(previous_tracer)
+    caller.join(STEP_TIMEOUT_SECONDS)
+    assert not caller.is_alive()
+    return raised_at, outcome[0]
+
+
+_STOP_STILL_SENT_TEXT = "it is still sent"
+
+
+def record_the_calls_made(monkeypatch):
+    """A list that gets every `_PendingCall` the client makes from now on."""
+    calls_made = []
+
+    class RecordedPendingCall(websocket_client._PendingCall):
+        def __init__(self, *call_arguments, **call_options):
+            super().__init__(*call_arguments, **call_options)
+            calls_made.append(self)
+
+    monkeypatch.setattr(websocket_client, "_PendingCall", RecordedPendingCall)
+    return calls_made
+
+
+def registered_stops_of(websocket_client_under_test):
+    with websocket_client_under_test._lock:
+        return [
+            pending_call
+            for pending_call in websocket_client_under_test._pending_calls_by_id.values()
+            if pending_call.is_stop
+        ]
+
+
+class TestARegisteredStopHasItsFrame:
+    """
+    An interrupt at any statement of `_start_call` of a stop leaves one of
+    two outcomes and nothing else: the stop is sent once, while the
+    connection is open, and its id is taken until its `end`; or it was never
+    registered, and nothing is sent. Never "registered and not sent".
+    """
+
+    @pytest.mark.parametrize("line_number", statement_lines_of(START_CALL))
+    def test_an_interrupt_at_any_statement_of_start_call(
+        self, scripted_server, monkeypatch, line_number
+    ):
+        server = scripted_server(reads_and_never_answers)
+        calls_made = record_the_calls_made(monkeypatch)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            raised_at, (outcome_kind, outcome_value) = make_a_stop_interrupted_at(
+                websocket_client_under_test, [(START_CALL, line_number)]
+            )
+            if line_number in (STOP_REGISTERED_LINE, STOP_QUEUED_LINE):
+                assert raised_at, "the line was expected to run"
+            if raised_at:
+                assert outcome_kind == "raised"
+                assert isinstance(outcome_value, KeyboardInterrupt)
+            del outcome_value  # its traceback holds the caller's frames
+            registered_stops = registered_stops_of(websocket_client_under_test)
+            if not registered_stops:
+                # Its caller was not told it is still sent.
+                for pending_call in calls_made:
+                    assert pending_call.final_status is None or (
+                        _STOP_STILL_SENT_TEXT not in pending_call.final_status[1]
+                    )
+                assert frames_up_to_a_cancelled_marker(server, websocket_client_under_test) == []
+                return
+            [stop_call] = registered_stops
+            assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == ["start"]
+            assert frames_read[0].call_id == stop_call.call_id
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
+
+    def test_an_interrupt_right_after_the_stop_was_registered_still_sends_it(
+        self, scripted_server
+    ):
+        """
+        Codex's probe: the interrupt lands at the statement after the one
+        that registered the stop (the queue's `put`; before the fix, the
+        encoding of the frame, after which the stop was withdrawn unsent).
+        """
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            raised_at, (outcome_kind, _) = make_a_stop_interrupted_at(
+                websocket_client_under_test, [(START_CALL, LINE_AFTER_STOP_REGISTERED)]
+            )
+            assert raised_at == [("_start_call", LINE_AFTER_STOP_REGISTERED)]
+            assert outcome_kind == "raised"
+            [stop_call] = registered_stops_of(websocket_client_under_test)
+            assert stop_call.final_status[0] is grpc.StatusCode.CANCELLED
+            assert "it is still sent" in stop_call.final_status[1]
+            assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+            assert stop_starts_received(server)[0].call_id == stop_call.call_id
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
+
+
 class TestStopThatCannotBeSent:
     """Only the end of the connection keeps a stop from going out, and the caller is told."""
 
