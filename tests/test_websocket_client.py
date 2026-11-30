@@ -3016,26 +3016,62 @@ class TestStopIsSentWhateverItsCallerDoes:
             assert frames_up_to_a_cancelled_marker(server, websocket_client_under_test) == []
 
 
-def statement_lines_of(function):
-    """The line of every statement of `function` but its docstring, `try` and `pass` lines."""
+def _function_node(function):
+    """`function`'s AST node and the line its source starts at."""
     import ast
     import inspect
     import textwrap
 
     source_lines, first_line = inspect.getsourcelines(function)
-    function_node = ast.parse(textwrap.dedent("".join(source_lines))).body[0]
-    body = function_node.body
-    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
-        body = body[1:]
+    return ast.parse(textwrap.dedent("".join(source_lines))).body[0], first_line
+
+
+def _lines_of_statements(statements, first_line):
+    """The line of every statement in `statements` and below, but `try` and `pass` lines."""
+    import ast
+
     line_numbers = set()
-    for statement in body:
+    for statement in statements:
         for inner in ast.walk(statement):
             # A try or pass line runs no code (see test_stop_priority.py).
             if isinstance(inner, ast.stmt) and not isinstance(
                 inner, (ast.FunctionDef, ast.Try, ast.Pass)
             ):
-                line_numbers.add(first_line + inner.lineno - 1)
-    return sorted(line_numbers)
+                # An `if (` whose condition starts on the next line runs no
+                # code on its own line either: its first line event is the
+                # condition's.
+                first_code_line = (
+                    inner.test.lineno if isinstance(inner, (ast.If, ast.While)) else inner.lineno
+                )
+                line_numbers.add(first_line + first_code_line - 1)
+    return line_numbers
+
+
+def statement_lines_of(function):
+    """The line of every statement of `function` but its docstring, `try` and `pass` lines."""
+    import ast
+
+    function_node, first_line = _function_node(function)
+    body = function_node.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]
+    return sorted(_lines_of_statements(body, first_line))
+
+
+def statement_lines_under(function, branch_of):
+    """
+    The statement lines of `function` in the branches `branch_of(node)` names
+    for each of its AST nodes (a list of statements, or None).
+    """
+    import ast
+
+    function_node, first_line = _function_node(function)
+    line_numbers = set()
+    for node in ast.walk(function_node):
+        statements = branch_of(node)
+        if statements:
+            line_numbers |= _lines_of_statements(statements, first_line)
+    return line_numbers
 
 
 def first_line_containing(function, text):
@@ -3047,6 +3083,81 @@ def first_line_containing(function, text):
         if text in source_line:
             return first_line + offset
     raise AssertionError(f"{text!r} is not in {function.__name__}")
+
+
+# Injecting more than one interrupt needs `sys.monitoring` (Python 3.12+): a
+# `sys.settrace` tracer that raises is removed for its thread, so a second
+# injection through it never fires.
+MONITORING_AVAILABLE = sys.version_info >= (3, 12)
+needs_monitoring = pytest.mark.skipif(
+    not MONITORING_AVAILABLE,
+    reason="injecting a second interrupt needs sys.monitoring (Python 3.12+)",
+)
+
+
+@contextlib.contextmanager
+def keyboard_interrupts_at(interrupt_points, thread_name):
+    """
+    While the block runs, raise KeyboardInterrupt in the thread named
+    `thread_name` at each (function, line) of `interrupt_points`, the first
+    time that line runs, in that order. Yields the list of the points that
+    raised, as (function name, line).
+
+    Uses `sys.monitoring` on a free tool id where it exists (not the
+    debugger's, nor the one coverage.py uses); below Python 3.12 a line
+    tracer, which can inject one interrupt only.
+    """
+    points_left = list(interrupt_points)
+    raised_at = []
+
+    def raise_at_the_next_point(code, line_number):
+        if not points_left or threading.current_thread().name != thread_name:
+            return
+        function, point_line = points_left[0]
+        if code is function.__code__ and line_number == point_line:
+            points_left.pop(0)
+            raised_at.append((function.__name__, line_number))
+            raise KeyboardInterrupt(f"injected at {function.__name__}:{line_number}")
+
+    if not MONITORING_AVAILABLE:
+        assert len(interrupt_points) <= 1, "a line tracer can inject one interrupt only"
+
+        def line_tracer(frame, event, _argument):
+            if event == "line":
+                raise_at_the_next_point(frame.f_code, frame.f_lineno)
+            return line_tracer
+
+        def thread_tracer(frame, event, _argument):
+            if threading.current_thread().name != thread_name or not points_left:
+                return None
+            return line_tracer
+
+        previous_tracer = threading.gettrace()
+        threading.settrace(thread_tracer)
+        try:
+            yield raised_at
+        finally:
+            threading.settrace(previous_tracer)
+        return
+
+    monitoring = sys.monitoring
+    tool_id = next(
+        candidate_id
+        for candidate_id in (monitoring.PROFILER_ID, monitoring.OPTIMIZER_ID, 3, 4)
+        if monitoring.get_tool(candidate_id) is None
+    )
+    monitored_code = {function.__code__ for function, _ in interrupt_points}
+    monitoring.use_tool_id(tool_id, "test interrupt injection")
+    try:
+        monitoring.register_callback(tool_id, monitoring.events.LINE, raise_at_the_next_point)
+        for code in monitored_code:
+            monitoring.set_local_events(tool_id, code, monitoring.events.LINE)
+        yield raised_at
+    finally:
+        for code in monitored_code:
+            monitoring.set_local_events(tool_id, code, monitoring.events.NO_EVENTS)
+        monitoring.register_callback(tool_id, monitoring.events.LINE, None)
+        monitoring.free_tool_id(tool_id)
 
 
 START_CALL = websocket_client.WebSocketClient._start_call
@@ -3063,31 +3174,47 @@ LINE_AFTER_STOP_REGISTERED = min(
 )
 
 
-def make_a_stop_interrupted_at(websocket_client_under_test, interrupt_points):
+def _branch_a_stop_without_timeout_skips(node):
+    """The branches of `_start_call` a stop made with no timeout on an open client never runs."""
+    import ast
+
+    if isinstance(node, ast.ExceptHandler):
+        return node.body  # nothing failed
+    if isinstance(node, ast.If):
+        condition = ast.unparse(node.test)
+        if condition in (
+            "self._connection_closed or self._closing",  # the refusal
+            "timeout_milliseconds is not None",
+            "not is_stop",
+        ):
+            return node.body
+        if condition == "is_stop":
+            return node.orelse
+    return None
+
+
+# The statements of `_start_call` that do not run for the stops the sweep makes.
+START_CALL_LINES_A_STOP_SKIPS = statement_lines_under(
+    START_CALL, _branch_a_stop_without_timeout_skips
+)
+# The early return of `_keep_stop_whose_caller_left`, for a stop that is not
+# registered: the recovery of a registered stop never runs it.
+KEEP_STOP_RETURN_LINE = first_line_containing(KEEP_STOP, "return  # never registered")
+
+
+def make_a_stop_interrupted_at(websocket_client_under_test, interrupt_points,
+                               points_expected_to_fire=None):
     """
     Make a stop (`call_stream`, which returns once the start is with the
-    connection) in a thread of its own whose tracer raises KeyboardInterrupt
-    at each (function, line) of `interrupt_points`, the first time that line
-    runs, in that order. Returns (the points that raised, what the call
-    returned or raised).
+    connection) in a thread of its own that gets KeyboardInterrupt at each
+    (function, line) of `interrupt_points`, the first time that line runs, in
+    that order. Fails unless exactly `points_expected_to_fire` raised (by
+    default every point), so that no test passes with an injection that did
+    not fire. Returns (the points that raised, what the call returned or
+    raised).
     """
-    points_left = list(interrupt_points)
-    raised_at = []
-
-    def line_tracer(frame, event, _argument):
-        if points_left and event == "line":
-            function, line_number = points_left[0]
-            if frame.f_code is function.__code__ and frame.f_lineno == line_number:
-                points_left.pop(0)
-                raised_at.append((function.__name__, line_number))
-                raise KeyboardInterrupt
-        return line_tracer
-
-    def thread_tracer(frame, event, _argument):
-        if threading.current_thread().name != "test-stop-caller" or not points_left:
-            return None
-        return line_tracer
-
+    if points_expected_to_fire is None:
+        points_expected_to_fire = interrupt_points
     outcome = []
 
     def make_the_stop():
@@ -3096,15 +3223,14 @@ def make_a_stop_interrupted_at(websocket_client_under_test, interrupt_points):
         except BaseException as error:
             outcome.append(("raised", error))
 
-    previous_tracer = threading.gettrace()
-    threading.settrace(thread_tracer)
-    try:
+    with keyboard_interrupts_at(interrupt_points, "test-stop-caller") as raised_at:
         caller = threading.Thread(target=make_the_stop, name="test-stop-caller", daemon=True)
         caller.start()
-    finally:
-        threading.settrace(previous_tracer)
-    caller.join(STEP_TIMEOUT_SECONDS)
+        caller.join(STEP_TIMEOUT_SECONDS)
     assert not caller.is_alive()
+    assert raised_at == [
+        (function.__name__, line_number) for function, line_number in points_expected_to_fire
+    ]
     return raised_at, outcome[0]
 
 
@@ -3148,11 +3274,14 @@ class TestARegisteredStopHasItsFrame:
         server = scripted_server(reads_and_never_answers)
         calls_made = record_the_calls_made(monkeypatch)
         with WebSocketClient(server.url) as websocket_client_under_test:
+            interrupt_points = [(START_CALL, line_number)]
             raised_at, (outcome_kind, outcome_value) = make_a_stop_interrupted_at(
-                websocket_client_under_test, [(START_CALL, line_number)]
+                websocket_client_under_test,
+                interrupt_points,
+                points_expected_to_fire=(
+                    [] if line_number in START_CALL_LINES_A_STOP_SKIPS else interrupt_points
+                ),
             )
-            if line_number in (STOP_REGISTERED_LINE, STOP_QUEUED_LINE):
-                assert raised_at, "the line was expected to run"
             if raised_at:
                 assert outcome_kind == "raised"
                 assert isinstance(outcome_value, KeyboardInterrupt)
@@ -3463,7 +3592,11 @@ class TestCloseFlushesTheStops:
             room_given.set()
         assert wait_until(lambda: len(stop_starts_received(server)) == 1)
 
-    @pytest.mark.parametrize("line_number", statement_lines_of(KEEP_STOP))
+    @needs_monitoring
+    @pytest.mark.parametrize(
+        "line_number",
+        [line for line in statement_lines_of(KEEP_STOP) if line != KEEP_STOP_RETURN_LINE],
+    )
     def test_a_second_interrupt_in_the_recovery_leaves_the_stop_to_the_flush(
         self, scripted_server, line_number
     ):
@@ -3477,8 +3610,10 @@ class TestCloseFlushesTheStops:
                 websocket_client_under_test,
                 [(START_CALL, LINE_AFTER_STOP_REGISTERED), (KEEP_STOP, line_number)],
             )
-            assert raised_at[0] == ("_start_call", LINE_AFTER_STOP_REGISTERED)
             assert outcome_kind == "raised"
+            # The second interrupt left the recovery of the first.
+            assert str(outcome_value) == f"injected at _keep_stop_whose_caller_left:{line_number}"
+            assert isinstance(outcome_value.__context__, KeyboardInterrupt)
             del outcome_value
             registered_stops = registered_stops_of(websocket_client_under_test)
         assert len(registered_stops) == 1
@@ -3580,6 +3715,281 @@ class TestAStopRegisteredInNoQueue:
         assert connection_closed_for_the_server.wait(STEP_TIMEOUT_SECONDS)
         assert [frame.call_id for frame in stop_starts_received(server)] == [stop_call.call_id]
         assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS)
+
+
+def stop_handed_over_behind_a_backlog(websocket_client_under_test):
+    """
+    On a server that reads nothing until told (`reads_nothing_until_told`,
+    max_queue=1): a stop stream whose start is in the writer's queue behind
+    the filler requests. Returns (filler streams, stop stream), both to be
+    kept (a dropped stream is cancelled).
+    """
+    filler_streams = stall_the_writer(websocket_client_under_test)
+    stop_stream = start_stop_stream(websocket_client_under_test)
+    assert start_is_in_the_writer_queue(stop_stream._pending_call)
+    return filler_streams, stop_stream
+
+
+# Longer than the closing handshake (2 s), shorter than the flush (5 s).
+SECONDS_PAST_THE_HANDSHAKE = 3.0
+
+
+class TestOverlappingClose:
+    """
+    The flush is shared: every closer, the reader included, waits for the
+    same flush up to the deadline the first one fixed before it begins the
+    closing handshake, which would otherwise cut the stops off.
+    """
+
+    def test_second_close_waits_for_the_first_ones_flush(self, scripted_server, monkeypatch):
+        server = scripted_server(reads_and_never_answers)
+        room_given = threading.Event()
+        websocket_client_under_test = WebSocketClient(server.url)
+        try:
+            waiting_for_room = hold_the_room_until(
+                websocket_client_under_test, monkeypatch, room_given
+            )
+            stop_call_in_the_background = BackgroundCall(
+                lambda: send_stop_through(websocket_client_under_test)
+            )
+            assert waiting_for_room.wait(STEP_TIMEOUT_SECONDS)
+            first_close = BackgroundCall(websocket_client_under_test.close)
+            assert wait_until(lambda: websocket_client_under_test._closing)
+            second_close = BackgroundCall(websocket_client_under_test.close)
+            close_bound = (
+                websocket_client.STOP_FLUSH_TIMEOUT_SECONDS
+                + websocket_client.CLOSE_TIMEOUT_SECONDS + PROMPT_SECONDS
+            )
+            assert second_close.result_within(close_bound)[0] == "returned"
+            assert first_close.result_within(close_bound)[0] == "returned"
+            outcome_kind, call_error = stop_call_in_the_background.result_within(
+                STEP_TIMEOUT_SECONDS
+            )
+        finally:
+            room_given.set()
+        assert outcome_kind == "raised"
+        assert "This stop was not sent" not in call_error.details
+        assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+        time.sleep(0.2)
+        assert len(stop_starts_received(server)) == 1
+
+    def test_unreadable_frame_during_a_user_close_does_not_cut_its_flush(
+        self, scripted_server
+    ):
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        websocket_client_under_test = WebSocketClient(server.url)
+        filler_streams, stop_stream = stop_handed_over_behind_a_backlog(
+            websocket_client_under_test
+        )
+        stop_call = stop_stream._pending_call
+        closing = BackgroundCall(websocket_client_under_test.close)
+        assert wait_until(lambda: websocket_client_under_test._closing)
+        server.connection.send("a text frame")
+        time.sleep(SECONDS_PAST_THE_HANDSHAKE)
+        server.may_read.set()
+        assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
+        assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+        assert stop_starts_received(server)[0].call_id == stop_call.call_id
+        assert "This stop was not sent" not in stop_call.final_status[1]
+        del filler_streams, stop_stream
+
+    def test_user_close_during_the_readers_flush_waits_for_it(self, scripted_server):
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        websocket_client_under_test = WebSocketClient(server.url)
+        filler_streams, stop_stream = stop_handed_over_behind_a_backlog(
+            websocket_client_under_test
+        )
+        stop_call = stop_stream._pending_call
+        server.connection.send("a text frame")
+        # The reader began the flush.
+        assert wait_until(lambda: websocket_client_under_test._closing)
+        closing = BackgroundCall(websocket_client_under_test.close)
+        time.sleep(SECONDS_PAST_THE_HANDSHAKE)
+        server.may_read.set()
+        assert closing.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
+        assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+        assert stop_starts_received(server)[0].call_id == stop_call.call_id
+        assert "This stop was not sent" not in stop_call.final_status[1]
+        del filler_streams, stop_stream
+
+    def test_flush_warning_is_logged_once_with_two_closers(
+        self, scripted_server, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(websocket_client, "STOP_FLUSH_TIMEOUT_SECONDS", 0.5)
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        websocket_client_under_test = WebSocketClient(server.url)
+        filler_streams, stop_stream = stop_handed_over_behind_a_backlog(
+            websocket_client_under_test
+        )
+        with caplog.at_level("WARNING", logger=websocket_client.__name__):
+            closes = [BackgroundCall(websocket_client_under_test.close) for _ in range(2)]
+            for close_call in closes:
+                assert close_call.result_within(STEP_TIMEOUT_SECONDS)[0] == "returned"
+        flush_warnings = [
+            record.getMessage() for record in caplog.records
+            if "stop(s) were not written" in record.getMessage()
+        ]
+        assert flush_warnings == [
+            "1 stop(s) were not written to the connection within 0.5 s of close(); "
+            "closing drops them"
+        ]
+        assert "This stop was not sent" in stop_stream._pending_call.final_status[1]
+        server.may_read.set()
+        del filler_streams, stop_stream
+
+
+CLOSE = websocket_client.WebSocketClient.close
+FLUSH = websocket_client.WebSocketClient._flush_queued_stops
+ABORT_CLOSE = websocket_client.WebSocketClient._abort_close
+# close()'s call of the flush: the first statement of its `try`.
+CLOSE_FLUSH_CALL_LINE = first_line_containing(CLOSE, "self._flush_queued_stops()")
+
+
+def _close_branches_that_do_not_run(node):
+    """
+    The branches of close() and the flush that a close with a stop unwritten
+    and a closing handshake slower than CLOSE_TIMEOUT_SECONDS does not run.
+    """
+    import ast
+
+    if isinstance(node, ast.ExceptHandler):
+        return node.body  # nothing was interrupted
+    if isinstance(node, ast.If) and ast.unparse(node.test) in (
+        "self._connection_closed or self._writer.is_stopped",
+        "threading.current_thread() is self._sender_thread",
+    ):
+        return node.body
+    return None
+
+
+def _except_handler_body(node):
+    import ast
+
+    return node.body if isinstance(node, ast.ExceptHandler) else None
+
+
+def _close_try_body(node):
+    import ast
+
+    return node.body if isinstance(node, ast.Try) else None
+
+
+# One interrupt: at every statement of close() and of the flush.
+SINGLE_CLOSE_INTERRUPTS = [
+    [(function, line)]
+    for function in (CLOSE, FLUSH)
+    for line in statement_lines_of(function)
+]
+CLOSE_LINES_NOT_RUN = (
+    statement_lines_under(CLOSE, _close_branches_that_do_not_run)
+    | statement_lines_under(FLUSH, _close_branches_that_do_not_run)
+)
+# Where an interrupt is followed by close()'s abort: anywhere in its `try`,
+# the flush included.
+LINES_FOLLOWED_BY_THE_ABORT = statement_lines_under(CLOSE, _close_try_body) | set(
+    statement_lines_of(FLUSH)
+)
+# Two interrupts: one in the flush, then one at every statement of close()'s
+# handler and of the abort (the only way those run).
+DOUBLE_CLOSE_INTERRUPTS = [
+    [(CLOSE, CLOSE_FLUSH_CALL_LINE), (function, line)]
+    for function, lines in (
+        (CLOSE, sorted(statement_lines_under(CLOSE, _except_handler_body))),
+        (ABORT_CLOSE, statement_lines_of(ABORT_CLOSE)),
+    )
+    for line in lines
+]
+
+
+def interrupt_ids(interrupt_points):
+    return "+".join(f"{function.__name__}:{line}" for function, line in interrupt_points)
+
+
+class TestInterruptedClose:
+    """
+    An interrupt anywhere in close() is the caller's way out: the socket is
+    shut down, the client's threads end, a stop left unwritten is reported
+    as not sent (never dropped silently), a second close() returns at once,
+    and the finalizer stays armed until a close() has finished.
+    """
+
+    def _close_interrupted_at(self, scripted_server, monkeypatch, interrupt_points,
+                              points_expected_to_fire):
+        monkeypatch.setattr(websocket_client, "STOP_FLUSH_TIMEOUT_SECONDS", 0.3)
+        # Shorter than the closing handshake (2 s, which waits behind the
+        # backlog), so that close() also runs its shutdown fallback.
+        monkeypatch.setattr(websocket_client, "CLOSE_TIMEOUT_SECONDS", 0.5)
+        server = scripted_server(reads_nothing_until_told, max_queue=1)
+        websocket_client_under_test = WebSocketClient(server.url)
+        filler_streams, stop_stream = stop_handed_over_behind_a_backlog(
+            websocket_client_under_test
+        )
+        stop_call = stop_stream._pending_call
+        close_when_dropped = websocket_client_under_test._close_when_dropped
+        outcome = []
+
+        def close_the_client():
+            try:
+                websocket_client_under_test.close()
+                outcome.append("returned")
+            except KeyboardInterrupt:
+                outcome.append("interrupted")
+
+        with keyboard_interrupts_at(interrupt_points, "test-closer") as raised_at:
+            closer = threading.Thread(target=close_the_client, name="test-closer", daemon=True)
+            closer.start()
+            closer.join(STEP_TIMEOUT_SECONDS)
+        assert not closer.is_alive()
+        assert raised_at == [
+            (function.__name__, line) for function, line in points_expected_to_fire
+        ]
+        close_was_interrupted = bool(raised_at)
+        assert outcome == ["interrupted" if close_was_interrupted else "returned"]
+        # The finalizer stays armed until a close() has finished.
+        assert close_when_dropped.alive is close_was_interrupted
+        if not close_was_interrupted or (
+            len(raised_at) == 1 and raised_at[0][1] in LINES_FOLLOWED_BY_THE_ABORT
+        ):
+            # Nothing is left running, without a second close().
+            assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS + 1.0)
+        assert outcome_within(PROMPT_SECONDS, websocket_client_under_test.close)[0] == "returned"
+        assert not close_when_dropped.alive
+        assert wait_until(client_worker_threads_are_gone, timeout=PROMPT_SECONDS + 1.0)
+        server.may_read.set()
+        # Nothing silent: the stop was received, or its caller was told.
+        assert wait_until(
+            lambda: stop_starts_received(server)
+            or "This stop was not sent" in stop_call.final_status[1]
+        )
+        del filler_streams, stop_stream
+
+    @pytest.mark.parametrize("interrupt_points", SINGLE_CLOSE_INTERRUPTS, ids=interrupt_ids)
+    def test_an_interrupt_at_any_statement_of_close(
+        self, scripted_server, monkeypatch, interrupt_points
+    ):
+        [(_, line)] = interrupt_points
+        self._close_interrupted_at(
+            scripted_server, monkeypatch, interrupt_points,
+            [] if line in CLOSE_LINES_NOT_RUN else interrupt_points,
+        )
+
+    @needs_monitoring
+    @pytest.mark.parametrize("interrupt_points", DOUBLE_CLOSE_INTERRUPTS, ids=interrupt_ids)
+    def test_a_second_interrupt_in_the_abort(
+        self, scripted_server, monkeypatch, interrupt_points
+    ):
+        self._close_interrupted_at(
+            scripted_server, monkeypatch, interrupt_points, interrupt_points
+        )
+
+    def test_interrupt_between_closing_and_the_marker_does_not_strand_the_client(
+        self, scripted_server, monkeypatch
+    ):
+        """At the writer wake: `_closing` is set and the marker queued, nothing waited for yet."""
+        wake_line = first_line_containing(FLUSH, "self._writer.wake_room_waiters()")
+        self._close_interrupted_at(
+            scripted_server, monkeypatch, [(FLUSH, wake_line)], [(FLUSH, wake_line)]
+        )
 
 
 def leave_a_stop_by(how, websocket_client_under_test, server, monkeypatch):

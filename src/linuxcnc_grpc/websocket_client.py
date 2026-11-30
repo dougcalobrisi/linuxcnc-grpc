@@ -984,11 +984,15 @@ class WebSocketClient:
         self._call_ids_with_cancel_on_its_way = collections.Counter()
         self._call_id_counter = itertools.count(1)
         self._connection_closed = False
-        # True once close() (or an unreadable frame) began to close the
-        # connection: no call is made any more, the sender hands every stop
-        # over without waiting for room and ends every other start unsent.
-        # Written under `_lock`.
-        self._closing = False
+        # The flush of the stops before the connection is closed (see
+        # `_flush_queued_stops`), shared by every closer: when it ends, set
+        # once by the first closer (close(), the reader after an unreadable
+        # frame), whether its marker is on the sender's queue, and whether
+        # the stops it left unwritten were logged. Written under `_lock`.
+        # `_closing` is derived from the deadline, so the two never disagree.
+        self._flush_deadline = None
+        self._flush_marker_queued = False
+        self._flush_reported = False
         # Set by the sender thread when it ends, whyever it ends.
         self._starts_flushed = threading.Event()
         # Why calls fail once the connection has closed.
@@ -1090,91 +1094,142 @@ class WebSocketClient:
         """
         Close the connection. Calls still running end with UNAVAILABLE.
 
-        First the stops still queued are handed to the connection, without
-        waiting for room, and close() waits up to
-        `STOP_FLUSH_TIMEOUT_SECONDS` for them to be written to the socket; a
-        stop not written by then is dropped (logged at WARNING, and its
-        caller, if still waiting, gets "This stop was not sent"). Requests
-        that are not stops and were not sent yet are not sent: they fail
-        with UNAVAILABLE at once. A call made once close() has begun fails
-        with UNAVAILABLE and is not sent.
+        First the stops still queued are handed to the connection and
+        close() waits up to `STOP_FLUSH_TIMEOUT_SECONDS` for them to be
+        written to the socket; a stop not written by then is dropped (logged
+        at WARNING, and its caller, if still waiting, gets "This stop was not
+        sent"). Requests that are not stops and were not sent yet are not
+        sent: they fail with UNAVAILABLE at once. A call made once close()
+        has begun fails with UNAVAILABLE and is not sent.
 
         Returns within about `CLOSE_TIMEOUT_SECONDS` whatever the server
         does, plus up to `STOP_FLUSH_TIMEOUT_SECONDS` while a stop is
         unwritten: if the closing handshake does not finish by then, the
-        socket is shut down. An interrupt during the flush shuts the socket
-        down at once (dropping what is unwritten) and is raised.
+        socket is shut down. Calling close() from several threads is safe:
+        each waits for the same flush, up to the deadline the first one
+        fixed, before the closing handshake.
+
+        An interrupt anywhere in close() (a second Ctrl+C, say) shuts the
+        socket down at once, dropping what is unwritten (each stop dropped
+        is reported as not sent), ends the client's threads and is raised.
+        A later close() then has nothing left to write and returns quickly.
+
+        Do not call close() from a signal handler, a `__del__` or a weakref
+        finalizer, or from anything else that can run in the middle of the
+        client's own code on the same thread: the threads close() waits for
+        may need a lock the interrupted code holds. Raise from the handler
+        instead (Python's default SIGINT handler raises KeyboardInterrupt)
+        and let the `with` block or a `finally` close the client, or set a
+        flag and act on it in the main loop.
         """
-        # Closed here; nothing is left for the finalizer to do.
+        try:
+            self._flush_queued_stops()
+            closing_thread = threading.Thread(
+                target=self._close_websocket, name="websocket-client-closer", daemon=True
+            )
+            closing_thread.start()
+            closing_thread.join(CLOSE_TIMEOUT_SECONDS)
+            if closing_thread.is_alive():
+                with contextlib.suppress(OSError):
+                    self._websocket.socket.shutdown(socket.SHUT_RDWR)
+                closing_thread.join()
+            self._calls_to_cancel.put(None)
+            self._starts_to_send.put(None)
+            for client_thread in (
+                self._reader_thread, self._canceller_thread, self._sender_thread
+            ):
+                if threading.current_thread() is not client_thread:
+                    client_thread.join()
+        except BaseException:
+            # The caller's way out, wherever it came: nothing is left
+            # running.
+            self._abort_close()
+            raise
+        # Only once the teardown is done: until then a client dropped after
+        # an interrupted close() still closes itself.
         self._close_when_dropped.detach()
-        self._flush_queued_stops()
-        closing_thread = threading.Thread(
-            target=self._close_websocket, name="websocket-client-closer", daemon=True
-        )
-        closing_thread.start()
-        closing_thread.join(CLOSE_TIMEOUT_SECONDS)
-        if closing_thread.is_alive():
-            try:
-                self._websocket.socket.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            closing_thread.join()
+
+    def _abort_close(self) -> None:
+        """
+        close() is leaving with an exception: shut the socket down, which
+        ends the reader (it then fails every call, each unwritten stop as
+        not sent) and the writer, and tell the sender and the canceller to
+        end. Takes no client lock and may run more than once.
+        """
+        with contextlib.suppress(OSError):
+            self._websocket.socket.shutdown(socket.SHUT_RDWR)
         self._calls_to_cancel.put(None)
         self._starts_to_send.put(None)
-        for client_thread in (self._reader_thread, self._canceller_thread, self._sender_thread):
-            if threading.current_thread() is not client_thread:
-                client_thread.join()
+
+    @property
+    def _closing(self) -> bool:
+        """
+        True once close() (or the reader, after an unreadable frame) began
+        the flush: no call is made any more, the sender ends every start that
+        is not a stop unsent and hands the stops over until the flush
+        deadline.
+        """
+        return self._flush_deadline is not None
 
     def _flush_queued_stops(self) -> None:
         """
         Before the connection is closed: have the sender hand over every stop
-        still queued or registered, without waiting for room, and wait until
-        the writer has written them, all within `STOP_FLUSH_TIMEOUT_SECONDS`.
-        Starts that are not stops are ended unsent by the sender. Does
-        nothing once the connection is over, the writer has stopped, or a
-        flush has begun already.
+        still queued or registered and wait until the writer has written
+        them, until the flush deadline. Starts that are not stops are ended
+        unsent by the sender.
+
+        The flush is shared, not owned by a call: the first caller fixes the
+        deadline (`STOP_FLUSH_TIMEOUT_SECONDS` from then) and queues the
+        marker, and every caller, the first, a second close() in another
+        thread and the reader alike, waits for the same outcome up to that
+        deadline before it goes on to the closing handshake. Done once the
+        connection is over or the writer has stopped (nothing can be
+        written). Setting up again after an interrupt is harmless: the
+        deadline is kept and the marker is queued once.
         """
-        flush_deadline = time.monotonic() + STOP_FLUSH_TIMEOUT_SECONDS
         with self._lock:
-            if self._closing:
-                return
-            self._closing = True
+            if self._flush_deadline is None:
+                self._flush_deadline = time.monotonic() + STOP_FLUSH_TIMEOUT_SECONDS
+            flush_deadline = self._flush_deadline
             if self._connection_closed or self._writer.is_stopped:
                 return  # nothing can be written, and the sender may be gone
-            # Under the lock that registers and queues a stop (see
-            # `_start_call`), so every registered stop is ahead of it.
-            self._starts_to_send.put(_FLUSH_STOPS_AND_END)
-        # The sender's room wait looks at `_closing` again (set before this).
+            if not self._flush_marker_queued:
+                # Under the lock that registers and queues a stop (see
+                # `_start_call`), so every registered stop is ahead of it.
+                self._starts_to_send.put(_FLUSH_STOPS_AND_END)
+                self._flush_marker_queued = True
+        # The sender's room wait looks at `_closing` again (true from the
+        # lock hold above).
         self._writer.wake_room_waiters()
         if threading.current_thread() is self._sender_thread:
             return  # a finalizer run by the sender: it cannot wait for itself
-        try:
-            self._starts_flushed.wait(max(0.0, flush_deadline - time.monotonic()))
-            unwritten_tickets = [
-                pending_call.write_ticket
-                for pending_call in self._unwritten_stops()
-                if pending_call.write_ticket is not None
-            ]
-            if unwritten_tickets:
-                self._writer.wait_until_written(
-                    unwritten_tickets, max(0.0, flush_deadline - time.monotonic())
-                )
-        except BaseException:
-            # A second Ctrl+C, say: the caller's way out. Nothing is left
-            # running: the socket is shut down and the threads end.
-            with contextlib.suppress(OSError):
-                self._websocket.socket.shutdown(socket.SHUT_RDWR)
-            self._calls_to_cancel.put(None)
-            self._starts_to_send.put(None)
-            raise
-        unwritten_stop_count = len(self._unwritten_stops())
-        if unwritten_stop_count:
-            logger.warning(
-                "%d stop(s) were not written to the connection within %s s of close(); "
-                "closing drops them",
-                unwritten_stop_count,
-                STOP_FLUSH_TIMEOUT_SECONDS,
+        self._starts_flushed.wait(max(0.0, flush_deadline - time.monotonic()))
+        unwritten_tickets = [
+            pending_call.write_ticket
+            for pending_call in self._unwritten_stops()
+            if pending_call.write_ticket is not None
+        ]
+        if unwritten_tickets:
+            self._writer.wait_until_written(
+                unwritten_tickets, max(0.0, flush_deadline - time.monotonic())
             )
+        self._report_unwritten_stops_once()
+
+    def _report_unwritten_stops_once(self) -> None:
+        """One WARNING for the stops the flush left unwritten, whoever closes first."""
+        unwritten_stop_count = len(self._unwritten_stops())
+        if not unwritten_stop_count:
+            return
+        with self._lock:
+            if self._flush_reported:
+                return
+            self._flush_reported = True
+        logger.warning(
+            "%d stop(s) were not written to the connection within %s s of close(); "
+            "closing drops them",
+            unwritten_stop_count,
+            STOP_FLUSH_TIMEOUT_SECONDS,
+        )
 
     def _unwritten_stops(self) -> list:
         """The registered stops whose `start` the writer has not written whole."""
