@@ -10,6 +10,7 @@ paths:
   - "**/Cargo.toml"
   - "**/package.json"
   - "Makefile"
+  - "README.md"
 ---
 
 ## Scripts

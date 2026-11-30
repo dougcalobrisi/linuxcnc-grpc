@@ -11,6 +11,7 @@ paths:
   - "tests/test_server_options.py"
   - "tests/test_command_helper.py"
   - "scripts/wait-for-linuxcnc.py"
+  - "docs/content/server.md"
 ---
 
 **Starting without LinuxCNC** (all measured on the 2.9 sim; do not "simplify" or extend any

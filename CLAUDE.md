@@ -150,7 +150,7 @@ A reference like `see "Command helper process"` names a section title listed her
 | `examples.md` | Examples list, motion example rules, `websocket_status` | `examples/` |
 | `server-concurrency.md` | Thread Safety, Streaming waits | all server modules |
 | `health-service.md` | Health service | `health_service.py`, `server.py` |
-| `commands.md` | Command Dispatch, Spindle commands, No mode or teleop switching, Deprecated `AutoCommand`, Command Response Semantics, Command Identification (`linuxcnc_serial`), A command LinuxCNC did not take, Latest Dispatch Tracking | `linuxcnc_service.py`, `linuxcnc.proto` |
+| `commands.md` | Command Dispatch, Spindle commands, No mode or teleop switching, Deprecated `AutoCommand`, Command Response Semantics, Command Identification (`linuxcnc_serial`), A command LinuxCNC did not take, Latest Dispatch Tracking, LinuxCNC version | `linuxcnc_service.py`, `linuxcnc.proto` |
 | `command-helper.md` | Command helper process (protocol, lifecycle, helper lost, serial baseline, `acknowledged`, `not_sent`, rule 0, reason metadata) | `command_helper*.py`, `linuxcnc_service.py` |
 | `stops-first.md` | Stops first: the measured facts, the turn scheduler, the hold after a stop, stop answers, `stops_not_taken`, the command pool and the worker budget (`call_budget.py`), the stops-first e2e tests | `command_scheduler.py`, `call_budget.py`, `linuxcnc_service.py`, `server.py` |
 | `status-stall.md` | A task stopped while it holds a buffer (the semaphore mechanism, the private NML copy and its read timeouts, `--status-read-timeout`, `status-unreadable`, replacing the status and error channels) | `nml_file.py`, `linuxcnc_service.py`, `server.py` |
@@ -163,7 +163,7 @@ A reference like `see "Command helper process"` names a section title listed her
 | `hal-service.md` | HAL service | `hal_service.py`, `hal_mapper.py` |
 | `websocket-bridge.md` | WebSocket bridge: proxy design, envelope, handshake, close codes, admission and limits (stops never refused), `CallEnd.reason`, threads, sending, `QueuedWriteSocket`, `close()`, sizes, origins, server wiring, optional extra, `uv.lock` | `websocket_bridge.py`, `server.py`, `websocket.proto` |
 | `websocket-clients.md` | Python client, Browser client, Browser codegen, Mock server, e2e | `websocket_client.py`, `packages/node/src/browser/` |
-| `tests.md` | Tests and servicer threads, Tests for a stopped task holding a buffer, Tests and helper processes | `tests/` |
+| `tests.md` | Tests and servicer threads, Tests for a stopped task holding a buffer, Mock server ports, Tests and helper processes | `tests/` |
 | `proto-generation.md` | Node.js browser files (second ts-proto run), Node.js 64-bit integers, Generated Code Locations | `proto/`, `generate-protos.sh`, `packages/` |
 | `release-and-ci.md` | Scripts, Building/Publishing Packages, Version Management, CI/CD (job structure, caching), Dependency updates, Releasing | `scripts/`, `.github/`, lock files |
 
