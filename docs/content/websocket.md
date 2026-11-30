@@ -71,7 +71,7 @@ Port 8080 and the origin are examples. The bridge has no default port.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--websocket-port` | unset (no bridge) | Port for the WebSocket bridge, 1 to 65535. The bridge runs only when this is given. `0` picks a free port, which the server logs |
+| `--websocket-port` | unset (no bridge) | Port for the WebSocket bridge, 0 to 65535. The bridge runs only when this is given. `0` picks a free port, which the server logs |
 | `--websocket-host` | the value of `--host` (`0.0.0.0` unless changed) | Address the bridge binds to. Only allowed together with `--websocket-port` |
 | `--websocket-origin` | unset (every origin accepted) | One origin a browser page may connect from, such as `http://localhost:5173`. Repeat the option to allow several. Only allowed together with `--websocket-port`. See [Security](#security) |
 
