@@ -213,6 +213,12 @@ PEER_END_UNARY_GRACE_SECONDS = 5.0
 # for a thread of the command pool.
 STOP_ANSWER_WAIT_SECONDS = 12.0
 
+# The stops handed on and not yet answered are not bounded: no stop is ever
+# refused, delayed or dropped for their number. Each holds tens of KiB in the
+# bridge (and about as much in the server) until the server answers it. A
+# WARNING is logged each time their number reaches another multiple of this.
+STOPS_IN_FLIGHT_WARNING_STEP = 1000
+
 # Pause after a failed accept(), so a failure that persists (no file
 # descriptors left) does not turn the accepting thread into a busy loop.
 ACCEPT_RETRY_PAUSE_SECONDS = 0.5
@@ -2050,6 +2056,9 @@ class WebSocketBridge:
         # or not their connection is still there. close() waits for them
         # before it closes the channel. The condition shares `_lock`.
         self._stops_in_flight = set()
+        # The multiple of `STOPS_IN_FLIGHT_WARNING_STEP` last warned about;
+        # lowered once the number falls a whole step below it.
+        self._stops_in_flight_warned_at = 0
         self._stop_answered = threading.Condition(self._lock)
         self._stop_answer_wait_seconds = STOP_ANSWER_WAIT_SECONDS
         # Wakes the dispatcher thread; shares `_lock`.
@@ -2276,6 +2285,23 @@ class WebSocketBridge:
         """
         with self._lock:
             self._stops_in_flight.add(stop_grpc_call)
+            stops_in_flight = len(self._stops_in_flight)
+            warn_now = (
+                stops_in_flight >= self._stops_in_flight_warned_at + STOPS_IN_FLIGHT_WARNING_STEP
+            )
+            if warn_now:
+                self._stops_in_flight_warned_at = (
+                    stops_in_flight // STOPS_IN_FLIGHT_WARNING_STEP * STOPS_IN_FLIGHT_WARNING_STEP
+                )
+        if warn_now:
+            # Logged outside the lock.
+            logger.warning(
+                "%d stops handed to the gRPC server are not answered yet. Each holds tens "
+                "of KiB in this bridge (and about as much in the server) until it is. The "
+                "server is not answering stops: LinuxCNC's task has stopped, or a client "
+                "sends stops faster than LinuxCNC takes them",
+                stops_in_flight,
+            )
         # Runs at once, in this thread, if the call is over already.
         stop_grpc_call.add_done_callback(
             functools.partial(self._forget_stop_in_flight, stop_grpc_call)
@@ -2285,6 +2311,14 @@ class WebSocketBridge:
         """Called by gRPC when a stop has ended, in a thread all calls share."""
         with self._lock:
             self._stops_in_flight.discard(stop_grpc_call)
+            stops_in_flight = len(self._stops_in_flight)
+            if stops_in_flight <= self._stops_in_flight_warned_at - STOPS_IN_FLIGHT_WARNING_STEP:
+                # A whole step below: the next multiple reached warns again.
+                # Not at once below it, or a number that goes up and down
+                # around a multiple would warn at every answer.
+                self._stops_in_flight_warned_at = (
+                    stops_in_flight // STOPS_IN_FLIGHT_WARNING_STEP * STOPS_IN_FLIGHT_WARNING_STEP
+                )
             self._stop_answered.notify_all()
 
     def _wait_for_stops_in_flight(self, wait_deadline: float) -> None:

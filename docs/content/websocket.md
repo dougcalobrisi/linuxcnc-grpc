@@ -533,12 +533,16 @@ with.
   something. (The HAL service's `SendCommand` is an ordinary short call.)
 - **Stops in flight are not bounded.** A connection can have any number of
   stops waiting for the server's answer, and none is cancelled when the
-  connection ends. Each holds a little memory in the bridge and a call on the
-  server until it is answered, which while LinuxCNC's task does not answer is
-  about 5 seconds per message written ahead of it. They count towards the
-  256: with 256 unanswered stops, that connection's other commands are
-  refused until one is answered, and further stops still go. A gRPC client
-  can do the same on the gRPC port.
+  connection ends. Each holds tens of KiB in the bridge, about as much again
+  in the server, and a call on the server until it is answered, which while
+  LinuxCNC's task does not answer is about 5 seconds per message written
+  ahead of it. A client that sends stops faster than LinuxCNC takes them, or
+  a LinuxCNC task that has stopped, therefore makes the memory of both grow;
+  the bridge logs a WARNING every 1,000 unanswered stops. Do not send stops
+  in a loop: send one and read its answer. They count towards the 256: with
+  256 unanswered stops, that connection's other commands are refused until
+  one is answered, and further stops still go. A gRPC client can do the same
+  on the gRPC port.
 - **Each stream and each `WaitComplete` holds one of the gRPC server's
   general worker threads (32 by default) for as long as it runs**, because
   the bridge forwards it as a gRPC call. The server allows 26 of them at

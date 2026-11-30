@@ -1131,6 +1131,10 @@ it is on:
   on. A very slow reader can be cut too (see
   [A client that reads slowly](websocket.md#a-client-that-reads-slowly)).
   Do not rely on one connection as the only way to stop the machine.
+- A client that sends stops faster than LinuxCNC takes them, or a LinuxCNC
+  task that has stopped, makes the bridge hold every unanswered stop: tens of
+  KiB each, and about as much again in the server. The bridge logs a WARNING
+  every 1,000. Do not send stops in a loop; send one and read its answer.
 
 Set `--websocket-origin` to the origin of your UI whenever the bridge is on.
 See [WebSocket Bridge](websocket.md#security).

@@ -4202,6 +4202,38 @@ class TestCancelAndLeaving:
             assert QUEUED_STOP_SERIAL not in servicer.held_commands_cancelled
             assert QUEUED_COMMAND_SERIAL not in servicer.received_command_serials
 
+    def test_a_warning_is_logged_every_thousand_stops_in_flight(
+        self, no_threads_left_behind, monkeypatch, caplog
+    ):
+        """
+        Stops in flight are not bounded; each time their number reaches
+        another multiple of `STOPS_IN_FLIGHT_WARNING_STEP` (3 here), one
+        WARNING. Their answers warn about nothing.
+        """
+        monkeypatch.setattr(websocket_bridge, "STOPS_IN_FLIGHT_WARNING_STEP", 3)
+        with caplog.at_level("WARNING", logger=websocket_bridge.__name__):
+            with stop_queued_behind_busy_command_threads() as (
+                servicer, bridge, raw_connection
+            ):
+                for call_id in range(3, 9):
+                    send_start(
+                        raw_connection, call_id, SEND_COMMAND_METHOD,
+                        estop_command(serial=QUEUED_STOP_SERIAL + call_id),
+                    )
+                assert wait_until(lambda: stops_in_flight_of(bridge) == 7)
+                in_flight_warnings = [
+                    record.getMessage() for record in caplog.records
+                    if "are not answered yet" in record.getMessage()
+                ]
+                assert [warning.split(" ")[0] for warning in in_flight_warnings] == ["3", "6"]
+                servicer.release_blocked_waits.set()
+                assert wait_until(lambda: stops_in_flight_of(bridge) == 0)
+        in_flight_warnings = [
+            record.getMessage() for record in caplog.records
+            if "are not answered yet" in record.getMessage()
+        ]
+        assert len(in_flight_warnings) == 2
+
     def test_close_waits_for_a_stop_that_waits_for_a_command_thread(
         self, no_threads_left_behind
     ):

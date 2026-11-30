@@ -225,7 +225,45 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     flood of them costs is main's limit ("Stops first", "What it does not bound"). Because
     every SendCommand is counted, `MAX_COMMANDS_PER_CONNECTION` unanswered stops refuse
     that connection's commands that are not stops until one is answered; further stops
-    still go. From the code, not measured.
+    still go.
+    - **Measured cost** (RSS, macOS, Python 3.14.6, grpcio 1.76.0, websockets 17.4; the mock
+      backend built like the real server with 8 workers and its 4 command threads held,
+      E-stop frames, bridge and backend in separate processes; not measured on Linux or
+      controller hardware): about 29 KiB per unanswered stop in the bridge (29,049 B at 2,000
+      stops, 28,774 B at 10,000) and about 22 KiB in the server (22,217 / 22,194 B), which a
+      native gRPC client's stop costs the server too. 10,000 stops were accepted within a
+      few seconds. A stop's `ClientFrame` is 49 to 65 B (55 to 71 B on the wire, masked).
+      What piles up: a frozen task answers one stop per message LinuxCNC waits on (about
+      5 s each), so 10 stops a second make about 36,000 an hour, about 1 GiB/h in the bridge
+      and 0.8 GiB/h in the server; a healthy machine with an E-stop loop at 10 Hz should
+      grow by 4-5 a second (an E-stop is echoed in 150-200 ms, one write at a time; derived,
+      not measured); a flood with no authentication, gigabytes within minutes, in whichever
+      process has less memory.
+    - **`STOPS_IN_FLIGHT_WARNING_STEP` (1000):** `watch_stop_in_flight` logs one WARNING
+      (outside `_lock`) each time `len(_stops_in_flight)` reaches the next multiple above
+      `_stops_in_flight_warned_at`; `_forget_stop_in_flight` lowers that only once the
+      number is a whole step below it, so a number that goes up and down around a multiple
+      does not warn at every answer. The text names the count, "tens of KiB" each, and the
+      causes (a stopped task, a client sending stops faster than LinuxCNC takes them).
+      `test_a_warning_is_logged_every_thousand_stops_in_flight` (step 3).
+    - **TCP backpressure was rejected** (stop reading a connection with N unanswered
+      stops): measured with websockets 17.4 (`ping_interval = ping_timeout = 1`), a sync
+      handler that stops calling `recv()` while 100 messages arrive has its connection
+      closed with 1011 "keepalive ping timeout" (reading pauses once `max_queue`, 16, is
+      queued, so the pong is missed), and then reads only 19 of the 100. A client counts
+      the rest as written and fails them `UNAVAILABLE` without "This stop was not sent":
+      lost without a report, in exactly the frozen-task case. Both sides default to
+      20 s / 20 s, so it would come 20-40 s into a pause. It would also park a later E-stop
+      behind that connection's jog stops and hold up its cancels. A global bound with the
+      same backpressure loses stops the same way.
+    - **If a bound is ever required: deferred forwarding.** Keep reading every frame;
+      beyond N unanswered stops keep a newly read stop as (call id, request bytes, arrival
+      time, rank) in a bridge-level parking queue, two FIFOs with E-stop/machine off first
+      (as `stop_rank`), surviving the connection like stops in flight; each answered stop's
+      done-callback forwards the next. It cuts the cost per stop to well under 1 KiB and
+      bounds what reaches the server, but is still unbounded by count, adds a new owner of
+      accepted-but-unforwarded stops (the shape of the server's removed stop sender thread,
+      `stops-first.md`, "Tried and removed") and reorders across the server's passing limit.
   - Tests: `test_stop_followed_at_once_by_a_bad_frame_is_carried_out`,
   `test_start_before_a_bad_frame_runs_and_start_after_it_does_not`,
   `test_bad_frame_ends_the_streams_and_lets_unary_calls_finish`,
