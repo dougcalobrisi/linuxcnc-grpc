@@ -286,8 +286,30 @@ paths:
   client makes itself). A call stays in `activeCalls`, and so keeps its id, until the
   server's `end` or the connection closes, whatever the caller did (abort, cancel, leaving
   the loop, buffer overflow, a message it could not decode); only a start still in the
-  outgoing queue is dropped and frees its id at once. After a cancel the call's listener is
-  replaced by `IGNORING_LISTENER` (the caller reports the outcome itself).
+  outgoing queue is dropped and frees its id at once, except a stop's. After a cancel the
+  call's listener is replaced by `IGNORING_LISTENER` (the caller reports the outcome itself).
+  - **A stop is sent whatever its caller does.** Nothing after the call decides whether a
+    stop (`callOnlyStopsThings`) is sent: deadline, abort, `ServerStream.cancel()`, leaving
+    a `for await` loop, overflow, a decode error. They only decide whether the caller
+    hears the answer. The rule sits in the handle `startCall` returns (`CallHandle.isStop`),
+    which every one of those paths calls: for a stop its `cancel` clears the deadline timer,
+    sets `IGNORING_LISTENER` and returns, with no `withdrawQueuedStart` and no
+    `queueCancelFrame`, so the id stays taken until the server's `end`, also for a start
+    still queued. It is enforced where frames leave the queue too: `OutgoingFrame.isStop`,
+    and `withdrawQueuedStart` returns false for a stop's start, so only `sendQueuedFrames`,
+    `close()` and `shutDown` take one out. The caller gets `CANCELLED`
+    (`stopCancelledError`: "... a stop is not taken back: it is still sent (or was sent),
+    and its answer will not be reported"). A stop made with an already aborted signal is
+    still sent (`runUnary` and `ServerStream` start it, then cancel it; `ServerStream`
+    learns `callIsAStop` from `callStream`/`streamMethod`); any other call is not started.
+    Not sent only when it cannot be: `timeoutMs` 0, or the connection is over or ends
+    first (`shutDown` notes the stop starts still queued and fails them with
+    `stopNotSentError`, details ending "This stop was not sent"; a stop made after the end
+    gets the same). `close()` on an open socket first hands every queued stop start to
+    `send()` whatever `bufferedAmount` says (`sendQueuedStopStarts`; the WebSocket sends
+    its buffer before the close frame, and the bridge does not cancel a stop because its
+    connection ended); before the open they fail as not sent. Tests:
+    `describe('a stop is sent whatever its caller does')` in `websocket-client.test.ts`.
   - **Outgoing queue** (#41: a stop must not wait behind a large upload in the browser's
     buffer). Every frame goes through `priorityOutgoingFrames` (cancels, starts of stops) or
     `otherOutgoingFrames`, each FIFO, and `sendQueuedFrames` hands them to `socket.send` while

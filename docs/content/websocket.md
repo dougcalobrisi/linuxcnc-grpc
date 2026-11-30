@@ -989,15 +989,34 @@ not exported.
     anything, for example) is given up by the client: it fails with
     `DEADLINE_EXCEEDED` and a `cancel` is sent. It may have been carried out
     all the same.
-  - **A stop is never withdrawn or cancelled over its deadline** (a
-    `client.linuxcnc.sendCommand` that only stops something, see below):
-    sending a stop late is safe, dropping it is not. Its `start` always
+  - **A stop is never withdrawn or cancelled over its deadline** (see
+    "A stop is sent whatever its caller does" below). Its `start` always
     carries the whole `timeoutMs`. If it is still waiting in the client at
     its deadline, the call fails with `DEADLINE_EXCEEDED` then and the stop
     is still sent once the connection lets it through; if it was sent, the
     call is given up as above but no `cancel` is sent. A `timeoutMs` of 0 is
     the exception: the bridge refuses such a call unsent, so a stop with 0 is
     not sent at all.
+- **A stop is sent whatever its caller does.** A stop is a call that only
+  stops something: a `client.linuxcnc.sendCommand` (or `callUnary` /
+  `callStream` of `SendCommand`) with an E-stop, machine off, jog stop,
+  spindle off, or program abort or pause. Sending a stop late is safe,
+  dropping it is not, so nothing the caller does after making the call
+  decides whether it is sent: not its deadline, an abort of its `signal`,
+  `stream.cancel()`, leaving a `for await` loop, a reader that falls behind
+  or a message that does not decode. Those only decide whether the caller
+  hears the answer. An abort or cancel rejects the call with `CANCELLED` at
+  once ("... a stop is not taken back: it is still sent (or was sent), and
+  its answer will not be reported"); no `cancel` is ever sent for a stop,
+  its `start` is never taken out of the outgoing queue, and its `call_id`
+  stays taken until the server's `end` (also while its `start` still
+  waits). A stop made with a `signal` that has already fired is sent too,
+  and rejects with the same `CANCELLED` (a component that aborts its
+  controller on unmount and then sends its jog stop with the same signal
+  still stops the axis). A stop is not sent only when it cannot be: with a
+  `timeoutMs` of 0 (above), or when the connection is over or ends before
+  its `start` went out; the call then fails with `UNAVAILABLE` whose
+  details end with "This stop was not sent", so a page can raise an alarm.
 - A unary method returns a `Promise`. A call that ends with a status other
   than OK rejects with a `WebSocketRpcError`, whose `code` is a number (see
   `GrpcStatusCode`) and whose `details` is the status message. Its `reason`
@@ -1006,13 +1025,15 @@ not exported.
   [above](#why-a-call-failed-callendreason)). Its `message` is
   `"<status name>: <details>"`.
 - Aborting a call rejects it with `CANCELLED` at once and sends a `cancel`
-  (nothing, if its `start` was still waiting in the client).
+  (nothing, if its `start` was still waiting in the client). A stop is the
+  exception: it is still sent and no `cancel` is sent (see above).
   A call that was already sent may have been carried out all the same. The
   client keeps the call's `call_id` until the server's `end` arrives, so it
   never starts a call with an id that is in use.
 - A stream method returns a `ServerStream`, an `AsyncIterable`. The call
   starts when the method is called. Leaving a `for await` loop early
-  cancels the call, and so do `stream.cancel()` and the `signal`. After
+  cancels the call, and so do `stream.cancel()` and the `signal` (except
+  for a stop made with `callStream`, which is still sent, see above). After
   `cancel()` or the signal, the iteration throws `CANCELLED`. `stream.accepted` is a `Promise`
   that resolves when the `headers` frame or the first message arrives (for
   `StreamErrors`: the subscription is in place), and rejects if the call
@@ -1034,9 +1055,15 @@ not exported.
 - `client.opened()` resolves when the connection is open and rejects with
   `UNAVAILABLE` if it closes first. Calls made before that are sent once it
   is open (in the order the outgoing queue below gives), and a call
-  cancelled before then is never sent. `client.close()`
+  cancelled before then is never sent, unless it is a stop. `client.close()`
   closes the connection with code 1000, and `client.isClosed` tells whether
-  it is closed.
+  it is closed. On an open connection `close()` first hands every stop still
+  waiting in the outgoing queue to the WebSocket, whatever its
+  `bufferedAmount` (the WebSocket sends what it has buffered before its
+  close frame, and the bridge carries out a stop it has received when the
+  connection ends); the other waiting calls are not sent. Before the
+  connection is open nothing can be sent, and a stop waiting then fails with
+  "... This stop was not sent".
 - The client does not reconnect. When the connection closes, every running
   call fails with `UNAVAILABLE` ("The WebSocket connection closed (code
   N: reason)"), and so does every later call. Create a new client to connect
@@ -1066,9 +1093,11 @@ not exported.
     No other call is taken out.
   - A call cancelled while its `start` waits is never sent, also when it
     is cancelled from inside the WebSocket's `send()` (a custom adapter, or
-    a listener it calls) while the queue is being sent.
+    a listener it calls) while the queue is being sent. A stop is never
+    taken out this way.
   - When the connection closes, nothing still waiting is sent, and its calls
-    fail with `UNAVAILABLE` like the others.
+    fail with `UNAVAILABLE` like the others; for a stop whose `start` was
+    still waiting the details end with "This stop was not sent".
   - A WebSocket adapter without `bufferedAmount` gets every frame at once.
   - **The bound:** a frame already handed to the WebSocket cannot be
     overtaken. An `uploadFile` of a large file is one frame of up to

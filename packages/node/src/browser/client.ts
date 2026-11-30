@@ -308,12 +308,39 @@ interface CallListener {
 
 /** The client's side of a call that has been started. */
 interface CallHandle {
-  /** Sends a cancel frame, at most once, and only while the call has not ended. */
+  /**
+   * Gives up on the call, at most once, and only while it has not ended:
+   * sends a cancel frame, or takes a start that still waits out of the
+   * queue. For a stop it only stops listening (see startCall).
+   */
   cancel(): void;
+  /** A stop the client has taken to send: cancel() never takes it back. */
+  readonly isStop: boolean;
 }
+
+/** The handle of a call that was never started (it has failed, or will fail, on its own). */
+const NOT_STARTED_HANDLE: CallHandle = { cancel: () => {}, isStop: false };
 
 function cancelledError(): WebSocketRpcError {
   return new WebSocketRpcError(GrpcStatusCode.CANCELLED, 'The call was cancelled by the client');
+}
+
+/** What the caller of a stop hears when it aborts or cancels: the stop is still sent. */
+function stopCancelledError(): WebSocketRpcError {
+  return new WebSocketRpcError(
+    GrpcStatusCode.CANCELLED,
+    'The call was cancelled; a stop is not taken back: it is still sent (or was sent), ' +
+      'and its answer will not be reported'
+  );
+}
+
+/** The error of a stop that cannot be sent: the connection is over. */
+function stopNotSentError(connectionError: WebSocketRpcError): WebSocketRpcError {
+  return new WebSocketRpcError(
+    connectionError.code,
+    `${connectionError.details}. This stop was not sent`,
+    connectionError.reason
+  );
 }
 
 function overtakenByAStopError(): WebSocketRpcError {
@@ -336,6 +363,11 @@ interface OutgoingFrame {
   frameBytes: Uint8Array;
   /** A start frame; a cancel frame otherwise. */
   isStart: boolean;
+  /**
+   * The start of a stop. Nothing withdraws it: only sendQueuedFrames (and
+   * close()) send it, and only shutDown drops it, when nothing can be sent.
+   */
+  isStop: boolean;
   /**
    * The start of a LinuxCNCService.SendCommand that is not a stop: a stop
    * that goes ahead of it takes it out of the queue (see startCall).
@@ -573,7 +605,8 @@ export class ServerStream<T> implements AsyncIterable<T> {
     startCall: (listener: CallListener) => CallHandle,
     private readonly decodeMessage: (messageBytes: Uint8Array) => T,
     options: CallOptions,
-    defaultMaxBufferedMessages: number = DEFAULT_MAX_BUFFERED_STREAM_MESSAGES
+    defaultMaxBufferedMessages: number = DEFAULT_MAX_BUFFERED_STREAM_MESSAGES,
+    callIsAStop = false
   ) {
     this.accepted = new Promise<void>((resolve, reject) => {
       this.resolveAccepted = resolve;
@@ -590,7 +623,8 @@ export class ServerStream<T> implements AsyncIterable<T> {
       this.finish(optionError);
       return;
     }
-    if (options.signal?.aborted) {
+    const alreadyAborted = options.signal?.aborted === true;
+    if (alreadyAborted && !callIsAStop) {
       this.finish(cancelledError());
       return;
     }
@@ -600,16 +634,23 @@ export class ServerStream<T> implements AsyncIterable<T> {
       onMessage: (messageBytes) => this.receiveMessage(messageBytes),
       onEnd: (error) => this.finish(error),
     });
+    if (alreadyAborted && this.callHandle.isStop) {
+      // A stop is sent whatever its caller does; the caller hears CANCELLED.
+      this.cancel();
+    }
   }
 
-  /** Cancels the call. A reader waiting for the next message gets CANCELLED. */
+  /**
+   * Cancels the call. A reader waiting for the next message gets CANCELLED.
+   * A stop is not taken back: it is still sent, only its answer is not reported.
+   */
   cancel(): void {
     if (this.finished) {
       return;
     }
     this.callHandle?.cancel();
     this.bufferedMessages.length = 0;
-    this.finish(cancelledError());
+    this.finish(this.callHandle?.isStop ? stopCancelledError() : cancelledError());
   }
 
   [Symbol.asyncIterator](): AsyncIterator<T> {
@@ -922,8 +963,16 @@ export class LinuxCNCWebSocketClient {
    * at once. On the server, a linuxcnc.sendCommand already sent has been
    * handed on and is normally still carried out, and other unary calls already sent are carried out if the
    * server gets to them within a few seconds.
+   *
+   * Stops still waiting in the outgoing queue are handed to the socket
+   * first, whatever its bufferedAmount, when it is open: the WebSocket sends
+   * what it has buffered before its close frame. Before the open nothing can
+   * be sent, and those stops fail with "This stop was not sent".
    */
   close(): void {
+    if (this.connectionError === undefined && this.socket.readyState === SOCKET_OPEN) {
+      this.sendQueuedStopStarts();
+    }
     this.shutDown(
       NORMAL_CLOSE_CODE,
       '',
@@ -946,7 +995,8 @@ export class LinuxCNCWebSocketClient {
       (listener) => this.startCall(method, requestBytes, options.timeoutMs, listener),
       (responseBytes) => responseBytes,
       options,
-      this.defaultMaxBufferedStreamMessages
+      this.defaultMaxBufferedStreamMessages,
+      callOnlyStopsThings(method, requestBytes)
     );
   }
 
@@ -980,7 +1030,7 @@ export class LinuxCNCWebSocketClient {
         return new ServerStream<Response>(
           (listener) => {
             queueMicrotask(() => listener.onEnd(failure));
-            return { cancel: () => {} };
+            return NOT_STARTED_HANDLE;
           },
           (responseBytes) => responseCodec.decode(responseBytes),
           options,
@@ -991,7 +1041,8 @@ export class LinuxCNCWebSocketClient {
         (listener) => this.startCall(method, requestBytes, options.timeoutMs, listener),
         (responseBytes) => responseCodec.decode(responseBytes),
         options,
-        this.defaultMaxBufferedStreamMessages
+        this.defaultMaxBufferedStreamMessages,
+        callOnlyStopsThings(method, requestBytes)
       );
     };
   }
@@ -1006,7 +1057,11 @@ export class LinuxCNCWebSocketClient {
     if (timeoutError !== undefined) {
       return Promise.reject(timeoutError);
     }
-    if (options.signal?.aborted) {
+    // A stop made with a signal that is already aborted is still sent (a
+    // component's cleanup may send its jog stop with the signal it has just
+    // aborted); the caller hears CANCELLED. Any other call is not started.
+    const alreadyAborted = options.signal?.aborted === true;
+    if (alreadyAborted && !callOnlyStopsThings(method, requestBytes)) {
       return Promise.reject(cancelledError());
     }
 
@@ -1063,12 +1118,20 @@ export class LinuxCNCWebSocketClient {
         // The call ended inside startCall (its send threw): nothing to abort.
         return;
       }
-      stopListeningForAbort = listenForAbort(options.signal, () =>
+      const abortCall = () =>
         settle(() => {
           callHandle.cancel();
-          reject(cancelledError());
-        })
-      );
+          reject(callHandle.isStop ? stopCancelledError() : cancelledError());
+        });
+      if (alreadyAborted) {
+        // A stop (see above). One the client could not take (the connection
+        // is over, timeoutMs 0) fails on its own with the reason it was not sent.
+        if (callHandle.isStop) {
+          abortCall();
+        }
+        return;
+      }
+      stopListeningForAbort = listenForAbort(options.signal, abortCall);
     });
   }
 
@@ -1099,6 +1162,14 @@ export class LinuxCNCWebSocketClient {
    * waits in the queue it sends nothing: the start is taken out and the call
    * id is free again, so the server never hears of the call. Either way the
    * listener is not called; the caller reports the cancellation itself.
+   *
+   * A stop is the exception: nothing its caller does after the call decides
+   * whether it is sent. Its handle's cancel only stops listening (and clears
+   * the deadline timer): no cancel frame is ever sent for it, its start is
+   * never taken out of the queue, and its id stays taken until the server's
+   * end or the end of the connection. It is not sent only when the
+   * connection ends first (its call then fails with "This stop was not
+   * sent") or with a timeoutMs of 0.
    */
   private startCall(
     method: string,
@@ -1107,15 +1178,17 @@ export class LinuxCNCWebSocketClient {
     listener: CallListener
   ): CallHandle {
     const calledAt = now();
+    const isStop = callOnlyStopsThings(method, requestBytes);
     const existingConnectionError = this.connectionError;
     if (existingConnectionError !== undefined) {
+      const callError = isStop ? stopNotSentError(existingConnectionError) : existingConnectionError;
       // Asynchronously, as for every other outcome of a call.
-      queueMicrotask(() => listener.onEnd(existingConnectionError));
-      return { cancel: () => {} };
+      queueMicrotask(() => listener.onEnd(callError));
+      return NOT_STARTED_HANDLE;
     }
     if (timeoutMs === 0) {
       queueMicrotask(() => listener.onEnd(deadlinePassedBeforeSendingError(0)));
-      return { cancel: () => {} };
+      return NOT_STARTED_HANDLE;
     }
 
     const callId = this.allocateCallId();
@@ -1132,11 +1205,10 @@ export class LinuxCNCWebSocketClient {
           `the limit is ${this.maxMessageBytes}. Nothing was sent`
       );
       queueMicrotask(() => listener.onEnd(tooLargeError));
-      return { cancel: () => {} };
+      return NOT_STARTED_HANDLE;
     }
 
     this.activeCalls.set(callId, listener);
-    const isStop = callOnlyStopsThings(method, requestBytes);
     if (isStop) {
       this.withdrawCommandsOvertakenByAStop();
     }
@@ -1144,6 +1216,7 @@ export class LinuxCNCWebSocketClient {
       callId,
       frameBytes: startFrameBytes,
       isStart: true,
+      isStop,
       isCommandAStopWouldOvertake: method === SEND_COMMAND_METHOD && !isStop,
       // A stop is sent with the whole timeoutMs, never with what is left of
       // it, and never withdrawn at its deadline: sending a stop late is safe,
@@ -1167,17 +1240,25 @@ export class LinuxCNCWebSocketClient {
       // failed with the rest before control returns to the caller, so a
       // cancel right after cannot replace its outcome. Both callers
       // (runUnary, ServerStream) cope with onEnd during startCall.
-      return { cancel: () => {} };
+      return NOT_STARTED_HANDLE;
     }
 
     let cancelHandled = false;
     return {
+      isStop,
       cancel: () => {
         if (cancelHandled || this.activeCalls.get(callId) !== listener) {
           return;
         }
         cancelHandled = true;
         this.stopWatchingCallDeadline(callId);
+        if (isStop) {
+          // Sent (or still to be sent) whatever the caller does: no cancel
+          // frame, no withdrawal, the id taken until the server's end. The
+          // caller reports CANCELLED itself.
+          this.activeCalls.set(callId, IGNORING_LISTENER);
+          return;
+        }
         if (this.withdrawQueuedStart(callId)) {
           // Never sent: nothing for the server to cancel, and no frame for this id can come.
           this.activeCalls.delete(callId);
@@ -1197,6 +1278,7 @@ export class LinuxCNCWebSocketClient {
       callId,
       frameBytes: ClientFrame.encode({ callId, cancel: {} }).finish(),
       isStart: false,
+      isStop: false,
       isCommandAStopWouldOvertake: false,
     });
     this.sendQueuedFrames();
@@ -1307,10 +1389,13 @@ export class LinuxCNCWebSocketClient {
     return undefined;
   }
 
-  /** Takes a call's start frame out of the outgoing queue; false if it is not there (it was sent). */
+  /**
+   * Takes a call's start frame out of the outgoing queue; false if it is not
+   * there (it was sent), and false for a stop's start, which is never withdrawn.
+   */
   private withdrawQueuedStart(callId: number): boolean {
     const queuedStart = this.queuedStartIndex(callId);
-    if (queuedStart === undefined) {
+    if (queuedStart === undefined || queuedStart.lane[queuedStart.frameIndex].isStop) {
       return false;
     }
     queuedStart.lane.splice(queuedStart.frameIndex, 1);
@@ -1404,6 +1489,35 @@ export class LinuxCNCWebSocketClient {
       }
     } finally {
       this.sendingQueuedFrames = false;
+    }
+  }
+
+  /**
+   * Hands every stop start still in the queue to the open socket, whatever
+   * its bufferedAmount (close() calls it before it closes). A call back in
+   * from a send() only queues, as in sendQueuedFrames.
+   */
+  private sendQueuedStopStarts(): void {
+    const wasSendingQueuedFrames = this.sendingQueuedFrames;
+    this.sendingQueuedFrames = true;
+    try {
+      for (;;) {
+        if (this.connectionError !== undefined) {
+          return;
+        }
+        const frameIndex = this.priorityOutgoingFrames.findIndex((queuedFrame) => queuedFrame.isStop);
+        if (frameIndex < 0) {
+          return;
+        }
+        const [stopStart] = this.priorityOutgoingFrames.splice(frameIndex, 1);
+        const sendFailure = this.sendFrame(stopStart.frameBytes);
+        if (sendFailure !== undefined) {
+          this.failSend(sendFailure);
+          return;
+        }
+      }
+    } finally {
+      this.sendingQueuedFrames = wasSendingQueuedFrames;
     }
   }
 
@@ -1544,7 +1658,11 @@ export class LinuxCNCWebSocketClient {
       return;
     }
     this.connectionError = error;
-    // What still waits is never sent; its calls fail below with the rest.
+    // What still waits is never sent; its calls fail below with the rest, a
+    // stop's with "This stop was not sent".
+    const unsentStopCallIds = new Set(
+      this.priorityOutgoingFrames.filter((queuedFrame) => queuedFrame.isStop).map((queuedFrame) => queuedFrame.callId)
+    );
     this.priorityOutgoingFrames.length = 0;
     this.otherOutgoingFrames.length = 0;
     this.stopOutgoingQueuePoll();
@@ -1560,10 +1678,11 @@ export class LinuxCNCWebSocketClient {
       }
     }
     this.rejectOpened(error);
-    const callsToFail = [...this.activeCalls.values()];
+    const callsToFail = [...this.activeCalls.entries()];
     this.activeCalls.clear();
-    for (const listener of callsToFail) {
-      listener.onEnd(error);
+    const stopError = stopNotSentError(error);
+    for (const [callId, listener] of callsToFail) {
+      listener.onEnd(unsentStopCallIds.has(callId) ? stopError : error);
     }
   }
 }
