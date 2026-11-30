@@ -16,6 +16,13 @@
       "require": "./dist/browser/index.js"
     }
   },
+  "typesVersions": {
+    "*": {
+      "browser": [
+        "dist/browser/index.d.ts"
+      ]
+    }
+  },
   "files": [
     "dist",
     "src"
