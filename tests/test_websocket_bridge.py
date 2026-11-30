@@ -1590,14 +1590,30 @@ class TestConcurrentCalls:
         def no_thread_to_be_had(*submit_arguments, **submit_options):
             raise RuntimeError("can't start new thread")
 
+        started_grpc_calls = []
+        real_start_grpc_call = bridge.start_grpc_call
+
+        def recording_start_grpc_call(*call_arguments, **call_options):
+            grpc_call = real_start_grpc_call(*call_arguments, **call_options)
+            started_grpc_calls.append(grpc_call)
+            return grpc_call
+
         with open_raw_connection(bridge) as raw_connection:
             with monkeypatch.context() as patched:
+                patched.setattr(bridge, "start_grpc_call", recording_start_grpc_call)
                 patched.setattr(bridge.stream_threads, "submit", no_thread_to_be_had)
                 send_start(raw_connection, 1, STREAM_ERRORS_METHOD)
                 only_frame = receive_frame(raw_connection)
             assert only_frame.call_id == 1
             assert only_frame.end.status_code == status_code_number(grpc.StatusCode.INTERNAL)
             assert "can't start new thread" in only_frame.end.status_message
+            # The call the bridge had already opened on the server does not
+            # run on. Its own gRPC call, not the servicer's handler: the
+            # cancel can come before the server ever calls the handler.
+            # (Here, in the connection: its end would cancel the call anyway.)
+            [grpc_call_without_a_thread] = started_grpc_calls
+            assert wait_until(grpc_call_without_a_thread.done, PROMPT_SECONDS)
+            assert grpc_call_without_a_thread.code() is grpc.StatusCode.CANCELLED
 
             # Neither the id nor a place among the streams is still taken.
             for call_id in range(1, MAX_LONG_RUNNING_CALLS_PER_CONNECTION + 1):
