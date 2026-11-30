@@ -217,14 +217,14 @@ paths:
       failed before the change.
     - The id stays taken until the stop's `end` or the end of the connection, also when the
       caller left before the start was handed over.
-    - **A timeout of 0 is sent for a stop** (owner's decision, round 3 of #38): the bridge
+    - **A timeout of 0 is sent for a stop** (by decision): the bridge
       applies no deadline to a stop, so 0 decides nothing there, and its realistic source is a
       computed budget (`max(0, deadline - now)`) in a cleanup path that sends a jog stop. The
       frame carries `timeout_ms: 0`; the caller is treated like any caller whose deadline has
       passed: `DEADLINE_EXCEEDED` "still sent" at once if the start is not yet handed over,
       else the real answer within the 1 s margin, else `DEADLINE_EXCEEDED` at the margin
       (`test_stop_with_a_timeout_of_0_is_still_sent`).
-    - **`close()` flushes the stops** (`_flush_queued_stops`, round 3 of #38). Before, it
+    - **`close()` flushes the stops** (`_flush_queued_stops`). Before, it
       dropped a stop still waiting for room, and also one already handed over but not yet
       written: `websockets`' `close()` queues the close frame behind it, waits the 2 s
       handshake and then `close_socket()` clears the writer's queue. So the flush has two
@@ -280,7 +280,7 @@ paths:
       warning is logged, since nobody else hears. A process that exits without `close()` (the
       client threads are daemons) loses what is queued; the docs say to end the program
       through `close()` or the `with` block.
-    - **The answer of a stop whose caller left is logged when it is bad** (round 3 of #38).
+    - **The answer of a stop whose caller left is logged when it is bad**.
       In `_route_frame`: `_PendingCall.finish` returns whether it set the final status (as
       `end_locally` does), and an `end` it did not set (the call had ended locally: a
       timeout, an interrupt, `cancel()`) or one for a stop whose reader is gone (a dropped

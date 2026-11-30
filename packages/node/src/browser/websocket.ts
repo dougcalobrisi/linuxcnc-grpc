@@ -24,7 +24,9 @@ export interface CallStart {
   /**
    * Deadline for the call in milliseconds from when the server receives this
    * frame. Unset means no deadline. A call that passes its deadline ends with
-   * DEADLINE_EXCEEDED.
+   * DEADLINE_EXCEEDED. Not applied to a LinuxCNCService.SendCommand that only
+   * stops something: such a call is forwarded whatever its timeout_ms (0
+   * included), with no deadline, and its `end` is the server's answer.
    */
   timeoutMs?: number | undefined;
 }

@@ -162,7 +162,7 @@ the header of `proto/websocket.proto`; keep it, the docs and the code saying the
     the bridge forgets it, and only gRPC's done-callback keeps the connection object until
     the call ends (`_finish_call` then finds the sending thread gone and queues nothing).
     What still ends a stop early: only `channel.close()` in `close()` after the wait below.
-  - **A stop's `timeout_ms` is not applied** (by decision, round 3 of #38). `_start_call`
+  - **A stop's `timeout_ms` is not applied** (by decision). `_start_call`
     sets `call.deadline = None` for a stop, so `_hand_call_to_grpc_locked` hands it on with no
     gRPC deadline and never refuses it as past its deadline, and the `timeout_ms` 0 refusal
     and the grace cutoff (`_unary_grace_is_over_locked`, hardening only: no path reaches it
