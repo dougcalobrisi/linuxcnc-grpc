@@ -304,8 +304,8 @@ class _PendingCall:
     def __init__(self, call_id: int, max_buffered_messages: int, is_unary: bool = False):
         self.call_id = call_id
         # True for a SendCommand that only stops something (an E-stop, a
-        # jog stop, ...; `encoded_request_only_stops_things`) and has a
-        # timeout other than 0. Judged once, in `_start_call`. Nothing its
+        # jog stop, ...; `encoded_request_only_stops_things`), whatever its
+        # timeout (0 included). Judged once, in `_start_call`. Nothing its
         # caller does once the call is made decides whether it is sent: a
         # timeout, an interrupt, `cancel()` or a dropped stream only decide
         # whether the caller hears the answer. Its `start` is never
@@ -1093,7 +1093,7 @@ class WebSocketClient:
                 bounds the wait to send the request: one that the connection
                 has not begun to write within it (the server is behind with
                 reading) fails with DEADLINE_EXCEEDED and is never sent; a
-                timeout of 0 always does. A request that is partly written
+                timeout of 0 always does (but a stop's, see below). A request that is partly written
                 at that moment is completed, since a frame goes out whole.
                 If no answer has come `LOCAL_DEADLINE_MARGIN_SECONDS` after
                 the timeout, the call fails here with DEADLINE_EXCEEDED and
@@ -1103,8 +1103,8 @@ class WebSocketClient:
         may have gone out is cancelled.
 
         A SendCommand that only stops something (E-stop, machine off, abort,
-        pause, jog stop, spindle off) with a timeout other than 0 is the
-        exception to all of this: its timeout and an interrupt only end the
+        pause, jog stop, spindle off) is the exception to all of this,
+        whatever its timeout (0 included): its timeout and an interrupt only end the
         call for the caller (DEADLINE_EXCEEDED or CANCELLED, "... it is still
         sent ..."). It is never withdrawn, taken back or cancelled, and is
         sent once there is room, while the connection stays open; if the
@@ -1222,11 +1222,11 @@ class WebSocketClient:
         request_bytes = request.SerializeToString()
         call_start = websocket_pb2.CallStart(method=method, request=request_bytes)
         timeout_milliseconds = timeout_to_milliseconds(timeout)
-        # Judged once, as the bridge does. A timeout of 0 is never sent, a
-        # stop's included: the bridge would refuse it unsent anyway.
+        # Judged once, as the bridge does. A stop is sent whatever its
+        # timeout, 0 included (the bridge applies no deadline to a stop): its
+        # caller is then treated like any caller whose deadline has passed.
         is_stop = (
             method == SEND_COMMAND_METHOD
-            and timeout_milliseconds != 0
             and encoded_request_only_stops_things(request_bytes)
         )
         call_started_at = time.monotonic()

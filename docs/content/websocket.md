@@ -837,7 +837,8 @@ module raises `ModuleNotFoundError` with the command to install it
   written), then in the connection's queue. One that has not begun to go out
   when its timeout passes fails with `DEADLINE_EXCEEDED`, the details end
   with "Nothing was sent", it is never sent, and its `call_id` is free again.
-  `timeout=0` always fails this way, without sending anything. `call_unary`
+  `timeout=0` always fails this way, without sending anything (a stop's is
+  still sent, see below). `call_unary`
   raises it. `call_stream` raises it before it returns a stream if the
   request was still waiting for room; if it was already in the connection's
   queue, iterating the stream or `wait_for_headers` raises it. A request that
@@ -860,7 +861,8 @@ module raises `ModuleNotFoundError` with the command to install it
     reported";
   - it is never withdrawn or taken back from the connection's queue, and no
     `cancel` frame is ever sent for it. It waits for room without a deadline
-    and carries its whole timeout to the bridge;
+    and carries its whole timeout to the bridge, which does not apply it to
+    a stop;
   - its `call_id` stays taken until the server's `end` or the end of the
     connection.
 
@@ -869,8 +871,11 @@ module raises `ModuleNotFoundError` with the command to install it
   with "This stop was not sent"; if its caller had already stopped waiting,
   the client logs a warning instead. So `close()`, or leaving the client's
   `with` block, drops a stop still waiting to be sent: keep the client open
-  until the stop's call has returned. `timeout=0` is never sent, a stop's
-  included (the bridge would refuse it unsent).
+  until the stop's call has returned. A stop with `timeout=0` is sent too
+  (the bridge applies no deadline to a stop); its caller is treated like any
+  caller whose deadline has passed: `DEADLINE_EXCEEDED` "... it is still
+  sent ..." at once if the request is not yet with the connection, otherwise
+  the server's answer if it comes within the one-second margin.
 
   **Stops do not go ahead of other requests.** Requests are sent in the
   order they were made, each once the connection has room for it, so a

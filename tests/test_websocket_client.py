@@ -2681,10 +2681,18 @@ class TestStopIsJudgedLikeTheBridge:
                 is case["only_stops_things"]
             ), case["name"]
 
-    def test_only_a_send_command_stop_with_a_timeout_other_than_0_counts(self, scripted_server):
+    def test_only_a_send_command_stop_counts_whatever_its_timeout(self, scripted_server):
         server = scripted_server(reads_and_never_answers)
         with WebSocketClient(server.url) as websocket_client_under_test:
             stop_stream = start_stop_stream(websocket_client_under_test)
+            try:
+                # Raises DEADLINE_EXCEEDED unless its start was handed over at once.
+                zero_timeout_stop_stream = start_stop_stream(websocket_client_under_test, timeout=0)
+            except WebSocketRpcError as call_error:
+                assert "it is still sent" in call_error.details
+                zero_timeout_stop_stream = None
+            assert newest_pending_call(websocket_client_under_test).is_stop
+            del zero_timeout_stop_stream
             command_stream = websocket_client_under_test.call_stream(
                 SEND_COMMAND_METHOD,
                 linuxcnc_pb2.LinuxCNCCommand(
@@ -2957,16 +2965,46 @@ class TestStopIsSentWhateverItsCallerDoes:
             assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == ["start"]
             assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
 
-    def test_stop_with_a_timeout_of_0_is_not_sent(self, scripted_server):
+    def test_stop_with_a_timeout_of_0_is_still_sent(self, scripted_server, monkeypatch):
+        """
+        A computed budget that reached 0 must not drop the stop: it goes out
+        with `timeout_ms` 0 (the bridge applies no deadline to a stop), and
+        its caller is treated like any caller whose deadline has passed.
+        """
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 0.2)
         server = scripted_server(reads_and_never_answers)
         with WebSocketClient(server.url) as websocket_client_under_test:
             with pytest.raises(WebSocketRpcError) as call_error:
                 send_stop_through(websocket_client_under_test, timeout=0)
             assert call_error.value.code is grpc.StatusCode.DEADLINE_EXCEEDED
+            assert "it is still sent" in call_error.value.details
+            assert "Nothing was sent" not in call_error.value.details
+            stop_call = newest_pending_call(websocket_client_under_test)
+            assert stop_call.is_stop
+            assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+            [stop_start] = stop_starts_received(server)
+            assert stop_start.start.HasField("timeout_ms")
+            assert stop_start.start.timeout_ms == 0
+            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
+            assert [client_frame.WhichOneof("kind") for client_frame in frames_read] == ["start"]
+            assert_id_taken_until_its_end(server, websocket_client_under_test, stop_call)
+
+    def test_command_that_is_not_a_stop_with_a_timeout_of_0_is_not_sent(self, scripted_server):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            with pytest.raises(WebSocketRpcError) as call_error:
+                websocket_client_under_test.call_unary(
+                    SEND_COMMAND_METHOD,
+                    linuxcnc_pb2.LinuxCNCCommand(
+                        state=linuxcnc_pb2.StateCommand(state=linuxcnc_pb2.STATE_ON)
+                    ),
+                    linuxcnc_pb2.CommandResponse,
+                    timeout=0,
+                )
+            assert call_error.value.code is grpc.StatusCode.DEADLINE_EXCEEDED
             assert "Nothing was sent" in call_error.value.details
             assert websocket_client_under_test._pending_calls_by_id == {}
-            frames_read = frames_up_to_a_cancelled_marker(server, websocket_client_under_test)
-            assert frames_read == []
+            assert frames_up_to_a_cancelled_marker(server, websocket_client_under_test) == []
 
 
 def statement_lines_of(function):

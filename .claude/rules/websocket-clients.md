@@ -141,7 +141,9 @@ paths:
     timeout sent). A start not handed over by then is withdrawn (`_withdraw_start`: its id is
     freed, the encoded frame dropped, the sender skips it) and the call raises
     `DEADLINE_EXCEEDED` "... Nothing was sent" from `call_unary` or `call_stream`.
-    `timeout=0` always ends there (`test_zero_timeout_fails_with_nothing_sent`). A start
+    `timeout=0` always ends there for a call that is not a stop
+    (`test_zero_timeout_fails_with_nothing_sent`,
+    `test_command_that_is_not_a_stop_with_a_timeout_of_0_is_not_sent`). A start
     handed over but still in the writer's queue when the timeout passes is taken back too:
     its `WriteTicket` expires at the send deadline, so the writer drops it, and
     `_deadline_reached` withdraws it (`_take_back_unsent_start`); the call ends
@@ -168,7 +170,8 @@ paths:
     decide whether the caller hears the answer. `_start_call` judges the request once, with
     the bridge's function (`stop_commands.encoded_request_only_stops_things`, which imports
     only `linuxcnc_pb2` and protobuf): `_PendingCall.is_stop` for a `SEND_COMMAND_METHOD`
-    whose request only stops something and whose timeout is not 0. Where it is enforced:
+    whose request only stops something, whatever its timeout (0 included). Where it is
+    enforced:
     - `_send_cancel` returns at once for a stop (every cancel goes through it: the canceller,
       `cancel_after_start`, the interrupted hand-over), and `_take_back_unsent_start` returns
       False for one. `WebSocketStream.cancel()`, `_give_up_locally` and `_abandon_call` do
@@ -204,8 +207,13 @@ paths:
       failed before the change.
     - The id stays taken until the stop's `end` or the end of the connection, also when the
       caller left before the start was handed over.
-    - A timeout of 0 is still never sent (not a stop for these rules): the bridge refuses 0
-      unsent for every client.
+    - **A timeout of 0 is sent for a stop** (owner's decision, round 3 of #38): the bridge
+      applies no deadline to a stop, so 0 decides nothing there, and its realistic source is a
+      computed budget (`max(0, deadline - now)`) in a cleanup path that sends a jog stop. The
+      frame carries `timeout_ms: 0`; the caller is treated like any caller whose deadline has
+      passed: `DEADLINE_EXCEEDED` "still sent" at once if the start is not yet handed over,
+      else the real answer within the 1 s margin, else `DEADLINE_EXCEEDED` at the margin
+      (`test_stop_with_a_timeout_of_0_is_still_sent`).
     - **When a stop is not sent**: only when the connection is over or was closed. The
       details then end with "This stop was not sent" (`_with_stop_not_sent`: a closed
       connection at the call, `_fail_pending_calls` for a stop not handed over (decided
@@ -225,13 +233,13 @@ paths:
     count), `TestStopIsSentWhateverItsCallerDoes` (timeout while waiting for room, timeout
     while in the writer's queue, the local deadline, an interrupt while waiting for room,
     between `put` and the flag, while waiting for the answer and at `_start_call`'s return,
-    a stop stream cancelled, left by `with` and dropped, timeout 0 unsent; each shows no
+    a stop stream cancelled, left by `with` and dropped, timeout 0 sent; each shows no
     cancel frame by a marker stream cancelled afterwards, `frames_up_to_a_cancelled_marker`,
     and the id taken until `end`, `assert_id_taken_until_its_end`), `TestStopThatCannotBeSent`
     (a closed client, `close()` while the stop waits for room, the warning),
     `TestStopWhoseTimeoutPassesDuringItsHandOver` (a `send` that does not return by the
     timeout: "being sent ... it is still sent", then the start arrives). All but the
-    vectors test and the timeout-0 test fail against the client before the change.
+    vectors test fail against the client before the change.
   - A request whose `ClientFrame` exceeds `max_message_bytes` fails locally with
     `RESOURCE_EXHAUSTED` and nothing is sent (the bridge would close the connection, 1009).
   - Streams buffer at most `DEFAULT_MAX_BUFFERED_STREAM_MESSAGES` (1024; client
