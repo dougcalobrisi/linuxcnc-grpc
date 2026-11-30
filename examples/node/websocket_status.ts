@@ -16,6 +16,7 @@
 
 import { program } from "commander";
 import {
+  GrpcStatusCode,
   LinuxCNCWebSocketClient,
   WebSocketRpcError,
   taskModeToJSON,
@@ -31,13 +32,9 @@ const MAX_INTERVAL_MS = 60000;
 // Time the stream gets beyond one interval per update: the first update comes
 // at once, so this is room for a slow start.
 const STREAM_DEADLINE_MARGIN_MS = 5000;
-// The client has no timer of its own: the server enforces timeoutMs. This
-// one gives up locally a little later, in case no answer comes at all.
-const LOCAL_DEADLINE_MARGIN_MS = 1000;
-// The longest delay setTimeout takes; a longer one fires at once.
-const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
-const MAX_STREAM_DURATION_MS =
-  MAX_TIMER_DELAY_MS - STREAM_DEADLINE_MARGIN_MS - LOCAL_DEADLINE_MARGIN_MS;
+// The largest timeoutMs a call takes (a uint32 on the wire).
+const MAX_TIMEOUT_MS = 2 ** 32 - 1;
+const MAX_STREAM_DURATION_MS = MAX_TIMEOUT_MS - STREAM_DEADLINE_MARGIN_MS;
 
 program
   .requiredOption("--url <url>", "WebSocket bridge URL, for example ws://localhost:8080")
@@ -61,7 +58,7 @@ if (!Number.isInteger(intervalMs) || intervalMs < MIN_INTERVAL_MS || intervalMs 
 if (updateCount * intervalMs > MAX_STREAM_DURATION_MS) {
   console.error(
     `Error: --updates times --interval must be at most ${MAX_STREAM_DURATION_MS} ms ` +
-      `(about 24 days), the longest deadline this example can keep`
+      `(about 49 days), the longest deadline a call takes`
   );
   process.exit(1);
 }
@@ -76,20 +73,17 @@ const client = new LinuxCNCWebSocketClient(opts.url);
 const interrupted = new AbortController();
 process.on("SIGINT", () => interrupted.abort());
 const streamDeadlineMs = updateCount * intervalMs + STREAM_DEADLINE_MARGIN_MS;
-// Set when a call has had no answer LOCAL_DEADLINE_MARGIN_MS after its own
-// deadline; aborting it cancels that call.
-let deadlinePassed = new AbortController();
-let localDeadline: ReturnType<typeof setTimeout> | undefined;
+// What the running call waits for, for the message if its deadline passes.
 let waitingFor = "";
 
-/** Options for a call with this deadline, given up locally a little after it. */
+/**
+ * Options for a call with this deadline. The deadline counts from the call,
+ * also while the connection is still opening, and the client gives the call
+ * up by itself if no answer comes at all, so no timer is needed here.
+ */
 function withDeadline(timeoutMs: number, description: string) {
-  clearTimeout(localDeadline);
-  deadlinePassed = new AbortController();
-  const passed = deadlinePassed;
   waitingFor = description;
-  localDeadline = setTimeout(() => passed.abort(), timeoutMs + LOCAL_DEADLINE_MARGIN_MS);
-  return { timeoutMs, signal: AbortSignal.any([interrupted.signal, passed.signal]) };
+  return { timeoutMs, signal: interrupted.signal };
 }
 
 try {
@@ -97,7 +91,7 @@ try {
   // out take their default values.
   const status = await client.linuxcnc.getStatus(
     {},
-    withDeadline(RPC_TIMEOUT_MS, `an answer to GetStatus within ${RPC_TIMEOUT_MS} ms`)
+    withDeadline(RPC_TIMEOUT_MS, `answer to GetStatus within ${RPC_TIMEOUT_MS} ms`)
   );
   console.log(`Connected to ${opts.url}`);
   if (status.task) {
@@ -132,7 +126,7 @@ try {
 } catch (error) {
   // Ctrl+C cancels the call, which is not a failure.
   if (!interrupted.signal.aborted) {
-    if (deadlinePassed.signal.aborted) {
+    if (error instanceof WebSocketRpcError && error.code === GrpcStatusCode.DEADLINE_EXCEEDED) {
       console.error(`Error: no ${waitingFor}`);
     } else if (error instanceof WebSocketRpcError) {
       // The message is "<status name>: <details>". A connection that could
@@ -144,6 +138,5 @@ try {
     process.exitCode = 1;
   }
 } finally {
-  clearTimeout(localDeadline);
   client.close();
 }
