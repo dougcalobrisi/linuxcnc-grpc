@@ -3486,6 +3486,154 @@ class TestCloseFlushesTheStops:
         assert stop_starts_received(server)[0].call_id == registered_stops[0].call_id
 
 
+def leave_a_stop_by(how, websocket_client_under_test, server, monkeypatch):
+    """
+    Make a stop and stop waiting for it in the way `how` names, once its
+    start has reached the server. Returns the call and what keeps it (a
+    stream, which is not dropped here).
+    """
+    if how == "timeout":
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 0.1)
+        with pytest.raises(WebSocketRpcError) as call_error:
+            send_stop_through(websocket_client_under_test, timeout=0.1)
+        assert call_error.value.code is grpc.StatusCode.DEADLINE_EXCEEDED
+        return newest_pending_call(websocket_client_under_test), None
+    if how == "interrupt":
+        real_next_frame = websocket_client._PendingCall.next_frame
+
+        def interrupted_once_the_stop_arrived(pending_call, local_deadline=None):
+            if pending_call.is_stop:
+                assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+                raise KeyboardInterrupt
+            return real_next_frame(pending_call, local_deadline)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                websocket_client._PendingCall, "next_frame", interrupted_once_the_stop_arrived
+            )
+            with pytest.raises(KeyboardInterrupt):
+                send_stop_through(websocket_client_under_test)
+        return newest_pending_call(websocket_client_under_test), None
+    stop_stream = start_stop_stream(websocket_client_under_test)
+    stop_stream.cancel()
+    return stop_stream._pending_call, stop_stream
+
+
+def answer_the_call(server, call_id, answer):
+    if answer == "unavailable":
+        send_server_frame(
+            server.connection,
+            call_id=call_id,
+            end=websocket_pb2.CallEnd(
+                status_code=grpc.StatusCode.UNAVAILABLE.value[0],
+                status_message="LinuxCNC is not connected",
+                reason="not-connected",
+            ),
+        )
+        return
+    send_server_frame(
+        server.connection,
+        call_id=call_id,
+        message=linuxcnc_pb2.CommandResponse(
+            serial=STOP_SERIAL,
+            status=linuxcnc_pb2.RCS_ERROR if answer == "rcs_error" else linuxcnc_pb2.RCS_DONE,
+            error_message="Command was not accepted" if answer == "rcs_error" else "",
+            not_sent=answer == "rcs_error",
+        ).SerializeToString(),
+    )
+    send_server_frame(server.connection, call_id=call_id, end=end_of_call())
+
+
+def get_status_answered_after(server, websocket_client_under_test):
+    """Start a stream, end it from the server and wait until the client has its end."""
+    marker_stream = start_status_stream(websocket_client_under_test)
+    send_server_frame(
+        server.connection, call_id=marker_stream._pending_call.call_id, end=end_of_call()
+    )
+    return wait_until(lambda: marker_stream._pending_call.is_over)
+
+
+class TestAnswerOfAStopWhoseCallerLeft:
+    """
+    A stop whose caller stopped waiting is still sent, and nobody hears its
+    answer: one that says it may not have been carried out is logged at
+    WARNING, an RCS_DONE is not (nor is `acknowledged`, which the server
+    reads only opportunistically for a stop).
+    """
+
+    @pytest.mark.parametrize("how", ["timeout", "interrupt", "cancel"])
+    @pytest.mark.parametrize(
+        "answer, expected_warning",
+        [
+            ("unavailable", "ended with UNAVAILABLE: LinuxCNC is not connected (reason 'not-connected')"),
+            ("rcs_error", "was answered RCS_ERROR (not_sent True): Command was not accepted"),
+            ("rcs_done", None),
+        ],
+    )
+    def test_its_answer_is_logged_unless_it_is_done(
+        self, scripted_server, monkeypatch, caplog, how, answer, expected_warning
+    ):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stop_call, kept_stream = leave_a_stop_by(
+                how, websocket_client_under_test, server, monkeypatch
+            )
+            assert stop_call.is_over
+            assert wait_until(lambda: len(stop_starts_received(server)) == 1)
+            with caplog.at_level("DEBUG", logger=websocket_client.__name__):
+                answer_the_call(server, stop_call.call_id, answer)
+                # The reader logs right after it has ended the call.
+                assert wait_until(lambda: any(
+                    f"A stop (call {stop_call.call_id})" in record.getMessage()
+                    for record in caplog.records
+                ))
+                warnings = [
+                    record.getMessage() for record in caplog.records
+                    if record.levelname == "WARNING"
+                ]
+            if expected_warning is None:
+                assert warnings == []
+                assert any("was answered with status 1" in record.getMessage()
+                           for record in caplog.records)
+            else:
+                assert len(warnings) == 1
+                assert warnings[0].startswith(
+                    f"A stop (call {stop_call.call_id}) whose caller had stopped waiting"
+                )
+                assert expected_warning in warnings[0]
+            del kept_stream
+
+    def test_a_dropped_stop_stream_is_reported_too(self, scripted_server, caplog):
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            stop_stream = start_stop_stream(websocket_client_under_test)
+            stop_call = stop_stream._pending_call
+            del stop_stream
+            gc.collect()
+            assert stop_call.reader_gone
+            with caplog.at_level("WARNING", logger=websocket_client.__name__):
+                answer_the_call(server, stop_call.call_id, "rcs_error")
+                assert wait_until(lambda: any(
+                    "was answered RCS_ERROR" in record.getMessage() for record in caplog.records
+                ))
+
+    def test_a_call_that_is_not_a_stop_left_the_same_way_logs_nothing(
+        self, scripted_server, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(websocket_client, "LOCAL_DEADLINE_MARGIN_SECONDS", 0.1)
+        server = scripted_server(reads_and_never_answers)
+        with WebSocketClient(server.url) as websocket_client_under_test:
+            with pytest.raises(WebSocketRpcError):
+                get_status_through(websocket_client_under_test, timeout=0.1)
+            status_call = newest_pending_call(websocket_client_under_test)
+            with caplog.at_level("DEBUG", logger=websocket_client.__name__):
+                answer_the_call(server, status_call.call_id, "unavailable")
+                # Its end is routed, and logged if it were, before the
+                # end of a later call on the same connection.
+                assert get_status_answered_after(server, websocket_client_under_test)
+            assert [record for record in caplog.records if "stop" in record.getMessage()] == []
+
+
 MALFORMED_URLS = ["ws://[::1", "ws://host:abc/"]
 
 

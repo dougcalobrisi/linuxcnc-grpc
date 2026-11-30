@@ -333,6 +333,10 @@ class _PendingCall:
         self.is_stop = False
         # True once `_start_call` has put the `start` in the sender's queue.
         self.start_queued = False
+        # A stop's first response message that arrived once its caller had
+        # stopped waiting, kept so that its `end` can report it (see
+        # `_report_unheard_stop_answer`). Under `_state`.
+        self.unheard_answer = None
         self._max_buffered_messages = max_buffered_messages
         # A unary call keeps its first response message and counts every
         # one (`response_message_count`), so that the caller can tell one
@@ -422,6 +426,9 @@ class _PendingCall:
         """
         with self._state:
             if self.abandoned or self._final_status is not None:
+                if self.is_stop and self.unheard_answer is None:
+                    # Nobody reads it, but the stop's `end` reports it.
+                    self.unheard_answer = payload
                 return True
             if self._is_unary:
                 self.response_message_count += 1
@@ -481,12 +488,17 @@ class _PendingCall:
             self._state.notify_all()
             return True
 
-    def finish(self, status_code: grpc.StatusCode, status_message: str, reason: str = "") -> None:
-        """Set the final status, unless the call already has one."""
+    def finish(self, status_code: grpc.StatusCode, status_message: str, reason: str = "") -> bool:
+        """
+        Set the final status, unless the call already has one. Returns
+        whether it set it (False: the call had ended for its caller before).
+        """
         with self._state:
-            if self._final_status is None:
+            status_was_set = self._final_status is None
+            if status_was_set:
                 self._final_status = (status_code, status_message, reason)
             self._state.notify_all()
+            return status_was_set
 
     def set_start_outcome(self, start_outcome) -> None:
         """Called by the sender thread, with the client's `_lock` held."""
@@ -1228,8 +1240,8 @@ class WebSocketClient:
         queued to the connection and wait up to `STOP_FLUSH_TIMEOUT_SECONDS`
         for them to be written. If the connection ends before a stop was
         written, the details end with "This stop was not sent". A stop whose
-        caller had stopped waiting and that is not sent is logged at
-        WARNING.
+        caller had stopped waiting and that is not sent, or is answered with
+        a status other than OK or with RCS_ERROR, is logged at WARNING.
 
         Raises:
             WebSocketRpcError: The call ended with a status other than OK.
@@ -1994,9 +2006,16 @@ class WebSocketClient:
             status_code = _STATUS_CODE_BY_NUMBER.get(
                 server_frame.end.status_code, grpc.StatusCode.UNKNOWN
             )
-            pending_call.finish(
+            caller_hears_it = pending_call.finish(
                 status_code, server_frame.end.status_message, server_frame.end.reason
             )
+            if pending_call.is_stop and (not caller_hears_it or pending_call.reader_gone):
+                # The caller left (a timeout, an interrupt, a cancel, a
+                # dropped stream): nobody else hears how the stop went.
+                _report_unheard_stop_answer(
+                    pending_call, status_code, server_frame.end.status_message,
+                    server_frame.end.reason,
+                )
 
     def _fail_pending_calls(self, closed_details: str | None) -> None:
         with self._lock:
@@ -2255,6 +2274,50 @@ def _report_stop_not_sent(pending_call: _PendingCall, details: str) -> None:
             pending_call.call_id,
             details,
         )
+
+
+def _report_unheard_stop_answer(
+    pending_call: _PendingCall, status_code: grpc.StatusCode, status_message: str, reason: str
+) -> None:
+    """
+    Reader thread: the `end` of a stop whose caller had stopped waiting for
+    it. An answer that says the stop may not have been carried out (a
+    status other than OK, an `RCS_ERROR`, no answer that decodes) is logged
+    at WARNING, since nobody else hears it; `RCS_DONE` at DEBUG.
+    `acknowledged` is not looked at: for a stop the server reads it only
+    opportunistically, so false or unset says nothing on a healthy machine.
+    """
+    caller_left = (
+        f"A stop (call {pending_call.call_id}) whose caller had stopped waiting for its answer"
+    )
+    if status_code is not grpc.StatusCode.OK:
+        logger.warning(
+            "%s ended with %s: %s (reason %r); it may not have been carried out",
+            caller_left, status_code.name, status_message, reason,
+        )
+        return
+    answer_bytes = pending_call.unheard_answer
+    if answer_bytes is None:
+        logger.warning(
+            "%s ended with OK: no answer came; it may not have been carried out", caller_left
+        )
+        return
+    try:
+        command_response = linuxcnc_pb2.CommandResponse.FromString(answer_bytes)
+    except DecodeError as decode_error:
+        logger.warning(
+            "%s ended with OK: its answer could not be decoded (%s); it may not have been "
+            "carried out",
+            caller_left, decode_error,
+        )
+        return
+    if command_response.status == linuxcnc_pb2.RCS_ERROR:
+        logger.warning(
+            "%s was answered RCS_ERROR (not_sent %s): %s",
+            caller_left, command_response.not_sent, command_response.error_message,
+        )
+        return
+    logger.debug("%s was answered with status %d", caller_left, command_response.status)
 
 
 def _stop_not_sent_failure(pending_call: _PendingCall, failure: BaseException) -> BaseException:

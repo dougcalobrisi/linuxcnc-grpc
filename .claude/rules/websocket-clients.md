@@ -279,6 +279,21 @@ paths:
       warning is logged, since nobody else hears. A process that exits without `close()` (the
       client threads are daemons) loses what is queued; the docs say to end the program
       through `close()` or the `with` block.
+    - **The answer of a stop whose caller left is logged when it is bad** (round 3 of #38).
+      In `_route_frame`: `_PendingCall.finish` returns whether it set the final status (as
+      `end_locally` does), and an `end` it did not set (the call had ended locally: a
+      timeout, an interrupt, `cancel()`) or one for a stop whose reader is gone (a dropped
+      stream) goes to `_report_unheard_stop_answer`, in the reader thread. Its first
+      `message`, which `deliver_message` would drop, is kept on the call
+      (`unheard_answer`, under `_state`). WARNING on the module's logger, one line: a
+      status other than OK ("... ended with UNAVAILABLE: ... (reason 'not-connected'); it
+      may not have been carried out"), an `RCS_ERROR` ("... was answered RCS_ERROR (not_sent
+      True): <error_message>"), OK with no message or one that does not decode; `RCS_DONE`
+      at DEBUG. Not for `acknowledged` false or unset: for a stop the server reads it only
+      opportunistically ("Stops first"), so it would be noise on a healthy machine. No
+      callback or "late answer" API. A call that is not a stop logs nothing.
+      `TestAnswerOfAStopWhoseCallerLeft` (timeout, interrupt and `cancel()` x UNAVAILABLE,
+      RCS_ERROR, RCS_DONE; a dropped stream; a call that is not a stop).
     - **Known bound, not resolved: no priority lane.** The one sender thread sends the starts
       in order, each after `wait_for_room`, so a stop waits behind every earlier start, each
       for up to its own timeout and without limit behind one that has none. Delay, not loss.

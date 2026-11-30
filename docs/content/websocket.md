@@ -893,7 +893,12 @@ module raises `ModuleNotFoundError` with the command to install it
   (the server closed it or stopped taking data, or `close()` gave up on it).
   The call then fails with `UNAVAILABLE` and details that end with "This
   stop was not sent"; if its caller had already stopped waiting, the client
-  logs a warning instead. A stop made once `close()` has begun is not sent
+  logs a warning instead. The answer of a stop whose caller had stopped
+  waiting is not reported to anyone, but one that says the stop may not have
+  been carried out (a status other than OK, or `RCS_ERROR`) is logged as a
+  warning on the `linuxcnc_grpc.websocket_client` logger; a caller that needs
+  the answer gives the stop no timeout and does not cancel it. A stop made
+  once `close()` has begun is not sent
   either ("The client is closing the WebSocket connection. This stop was not
   sent"). A `KeyboardInterrupt` that lands before the client has registered
   the stop means the call was never made, as one a line before the call
