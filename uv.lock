@@ -651,8 +651,8 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=4.0" },
     { name = "twine", marker = "extra == 'build'", specifier = ">=5.0.0" },
-    { name = "websockets", marker = "extra == 'dev'", specifier = ">=15.0" },
-    { name = "websockets", marker = "extra == 'websocket'", specifier = ">=15.0" },
+    { name = "websockets", marker = "extra == 'dev'", specifier = ">=15.0,<18" },
+    { name = "websockets", marker = "extra == 'websocket'", specifier = ">=15.0,<18" },
 ]
 provides-extras = ["websocket", "dev", "build"]
 

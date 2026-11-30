@@ -29,8 +29,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-websocket = ["websockets>=15.0"]
-dev = ["grpcio-tools>=1.76.0", "pytest>=7.0", "pytest-cov>=4.0", "websockets>=15.0"]
+websocket = ["websockets>=15.0,<18"]
+dev = ["grpcio-tools>=1.76.0", "pytest>=7.0", "pytest-cov>=4.0", "websockets>=15.0,<18"]
 build = ["build>=1.0.0", "twine>=5.0.0"]
 
 [project.scripts]
