@@ -75,3 +75,21 @@ the continuous jog) and against a stub gRPC server in Node and Rust.
 Measured on the 2.9 simulator: a continuous jog at velocity 1 moved 0.53 units in 0.5 s, so
 **jog velocity is in machine units per second** (the examples once used 100 and 50, labelled
 units per minute). The examples use 1.
+
+Python and Node also have `websocket_status`: one GetStatus and a few StreamStatus updates
+through the WebSocket bridge, read-only. The stream has a deadline (`--updates` x
+`--interval` + 5 s), and the example exits 1 if the stream ends or times out before all the
+updates arrived, so CI's smoke run cannot pass on a missing stream. The Node one keeps no
+timers of its own: the browser client gives a call up locally `LOCAL_DEADLINE_MARGIN_MS`
+(1 s) after its `timeoutMs`, so the example only passes `timeoutMs` (and a `signal` for
+Ctrl+C). It refuses `--updates` x `--interval` above `MAX_TIMEOUT_MS` (2^32 - 1, the
+largest `timeout_ms`) less the 5 s margin.
+Ctrl+C exits 0 at any point, also while connecting or closing (Python catches
+`KeyboardInterrupt` in `main`). It takes `--url`, which is required because the bridge has no
+default port. The Node one uses `linuxcnc-grpc/browser` and needs Node 22 for the global `WebSocket`.
+`examples/node` depends on `file:../../packages/node`, and no released version of the package
+has the `./browser` export, so `packages/node` must be built (`npm run build`) before the
+examples install, run or type-check (`npx tsc --noEmit` in `examples/node`). Run against the mock:
+`tests/mock_server.py --websocket-port 0` (any `--port`, 0 included), then
+`--url ws://127.0.0.1:<port>` from the `WEBSOCKET_READY:<port>` line. CI runs both in
+`examples-python` and `examples-node`, against `tests/mock_server.py --websocket-port 50052`.

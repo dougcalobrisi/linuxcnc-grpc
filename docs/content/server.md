@@ -17,6 +17,11 @@ The linuxcnc-grpc server runs on your LinuxCNC machine and exposes both LinuxCNC
 >
 > The examples below use `--host 0.0.0.0` for brevity, and it is the default.
 > See [Security Considerations](#security-considerations).
+>
+> The optional WebSocket bridge (`--websocket-port`) is open to more than
+> that: by default any web page in a browser that can reach its port can
+> command the machine, also with `127.0.0.1`. See
+> [The WebSocket bridge](#the-websocket-bridge).
 
 ## Requirements
 
@@ -75,6 +80,9 @@ python -m linuxcnc_grpc.server --host 0.0.0.0 --port 50051
 | `--require-linuxcnc` | off | Exit with an error if LinuxCNC is not running at startup, as versions up to 1.0 did. See [Starting before LinuxCNC](#starting-before-linuxcnc) |
 | `--status-read-timeout SECONDS\|off` | 0.1 | How long a read of LinuxCNC's status or error buffer waits for the buffer's lock: 0.01 to 3600 seconds, or `off`, which uses LinuxCNC's own NML file unchanged, as 1.0 did. See [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status) |
 | `--in-process-commands` | off | Send commands to LinuxCNC from the server's own process, as versions up to 1.0 did, instead of from its command helper process. See [A LinuxCNC task that does not respond](#a-linuxcnc-task-that-does-not-respond) |
+| `--websocket-port` | unset (no bridge) | Start the WebSocket bridge on this port, for web pages and other clients that cannot use gRPC. `0` picks a free port, which is logged. Must differ from `--port` (both `0` is allowed). Needs the `websocket` extra. See [WebSocket Bridge](websocket.md) |
+| `--websocket-host` | the value of `--host` | Address the WebSocket bridge binds to. Only with `--websocket-port` |
+| `--websocket-origin` | unset (every origin accepted) | An origin a browser page may open the WebSocket bridge from, as `scheme://host[:port]`. Repeatable. Only with `--websocket-port`. See [The WebSocket bridge](#the-websocket-bridge) |
 | `--debug` | off | Enable debug logging |
 
 ## Auto-Start with LinuxCNC
@@ -1081,6 +1089,10 @@ ssh -N -L 50051:127.0.0.1:50051 user@cnc-machine
 SSH supplies the authentication and encryption the server lacks, and no
 firewall port needs opening.
 
+Binding to `127.0.0.1` protects the gRPC port, which a web page cannot
+reach. It does not protect the WebSocket bridge from a browser on the same
+machine (see [The WebSocket bridge](#the-websocket-bridge)).
+
 ### Trusted LAN only
 
 Binding to `0.0.0.0` or a LAN address is acceptable only on a network where
@@ -1090,6 +1102,63 @@ insecure connection is suitable for:
 - Local development
 - Trusted private networks
 - Testing and evaluation
+
+### The WebSocket bridge
+
+The bridge is off unless the server is started with `--websocket-port`. When
+it is on:
+
+- It has no authentication, like the gRPC port.
+- By default it accepts every origin. A browser lets any web page open a
+  WebSocket to any host the browser can reach, so any page open in a browser
+  on a machine that can reach the port can command the machine.
+- Binding it to `127.0.0.1` does not stop a page in a browser on the
+  LinuxCNC machine itself.
+- `--websocket-origin` (repeatable) limits browsers to the listed origins.
+  Clients that send no `Origin` header, which are programs outside a
+  browser, are still accepted.
+- Closing the page or losing the connection cancels that connection's
+  streams and `WaitComplete` calls. A command the page had already sent can
+  still be carried out, also one still waiting for its turn on the server,
+  for up to 5 seconds after the page closed. Nothing stops a jog or a running
+  program. A UI must send its own stop and must not rely on disconnecting.
+- At most 64 WebSocket connections are open at once. This is the one bridge
+  limit that can keep a stop out: a page that is not connected yet cannot
+  send one while 64 others are open. Keep a stop that does not depend on the
+  bridge, such as the machine's own E-stop.
+- A client that takes no data for 30 seconds, or leaves more than about
+  13 MiB unread, is disconnected; a stop it sends meanwhile is still acted
+  on. A very slow reader can be cut too (see
+  [A client that reads slowly](websocket.md#a-client-that-reads-slowly)).
+  Do not rely on one connection as the only way to stop the machine.
+- A client that sends stops faster than LinuxCNC takes them, or a LinuxCNC
+  task that has stopped, makes the bridge hold every unanswered stop: tens of
+  KiB each, and about as much again in the server. The bridge logs a WARNING
+  when their number reaches 1,000, 2,000 and so on (a number warned about
+  warns again only after the count has fallen 1,000 below it: 1,000 once
+  every stop has been answered). Do not send stops in a loop; send one and
+  read its answer.
+
+Set `--websocket-origin` to the origin of your UI whenever the bridge is on.
+See [WebSocket Bridge](websocket.md#security).
+
+**Stopping a server with the bridge on.** On `SIGTERM` (or Ctrl+C) the
+server closes the bridge first, and until the bridge has closed the rest of
+the server runs as before: health still says `SERVING`, and gRPC clients can
+still make calls, commands that start motion included. Without the bridge,
+health turns `NOT_SERVING` and commands that are not stops are refused
+within a fraction of a second. How long the bridge takes to close:
+
+| What the bridge's connections have in flight | Time |
+|----|----|
+| Nothing, or only streams and `WaitComplete` calls (cancelled at once) | milliseconds |
+| A WebSocket client that does not answer the closing handshake | up to 3 s |
+| A short unary call, or a command that is not a stop, without an answer yet | up to 5 s |
+| A stop sent through the bridge without an answer yet | up to 12 s |
+
+While a stop waits, no command of a gRPC client is written to LinuxCNC
+before it (stops go first). See
+[Start the bridge](websocket.md#start-the-bridge).
 
 ### Production Security
 
@@ -1653,7 +1722,9 @@ for `""` (the server as a whole), `linuxcnc.LinuxCNCService` and
 - If the server finds that the LinuxCNC it is attached to is gone, all three
   turn `NOT_SERVING` (HAL belongs to that LinuxCNC too) and the server stops.
 - When the server stops, every service turns `NOT_SERVING` before the gRPC
-  shutdown begins, and stays so. Each open `Watch` then sends `NOT_SERVING`
+  shutdown begins, and stays so. With the WebSocket bridge on, that happens
+  only once the bridge has closed, up to 12 seconds after the signal (see
+  [The WebSocket bridge](#the-websocket-bridge)). Each open `Watch` then sends `NOT_SERVING`
   and ends with status `OK`, so watchers do not hold up the stop.
 - A service name the server does not know gets `NOT_FOUND` from `Check`.
 
@@ -1751,6 +1822,22 @@ LinuxCNC task is not answering (see
 [A LinuxCNC task that does not respond](#a-linuxcnc-task-that-does-not-respond));
 a waiting command whose client has gone gives its thread back within about a
 tenth of a second, unless it only stops something.
+
+Streams opened through the WebSocket bridge count too: the bridge's calls
+are calls on the gRPC port like any other client's. The bridge forwards at
+most half of the streams and `WaitComplete` calls the server allows, over
+all its connections (13 of 26 with the default 32 workers), so that gRPC
+clients keep a share, and has at most 3 other calls in flight at once (more
+wait their turn). It
+never holds back a `SendCommand`, which runs in the command pool under the
+limits above. A stream or `WaitComplete` through the bridge is refused by
+the bridge over its own limit, and by the server, like any client's, when
+the server's total is in use.
+
+A short call through the bridge that was cancelled or passed its deadline is
+no longer counted by the bridge, although its handler runs on to its end, so
+handlers stuck on storage can take general pool threads beyond the bridge's
+3. See [WebSocket Bridge limits](websocket.md#limits).
 
 ## Troubleshooting
 

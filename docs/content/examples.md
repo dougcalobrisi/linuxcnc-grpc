@@ -17,6 +17,7 @@ Examples are provided in four languages, each implementing the same functionalit
 | `mdi_command` | Execute G-code via MDI |
 | `hal_query` | Query HAL pins, signals, parameters |
 | `upload_file` | Upload, list, and delete G-code files |
+| `websocket_status` | Read status through the WebSocket bridge (Python and Node.js only) |
 
 ## Directory Structure
 
@@ -28,7 +29,8 @@ examples/
 │   ├── jog_axis.py
 │   ├── mdi_command.py
 │   ├── hal_query.py
-│   └── upload_file.py
+│   ├── upload_file.py
+│   └── websocket_status.py
 ├── go/
 │   └── cmd/
 │       ├── get_status/
@@ -43,7 +45,8 @@ examples/
 │   ├── jog_axis.ts
 │   ├── mdi_command.ts
 │   ├── hal_query.ts
-│   └── upload_file.ts
+│   ├── upload_file.ts
+│   └── websocket_status.ts
 ├── rust/
 │   ├── Cargo.toml
 │   └── src/bin/
@@ -939,6 +942,108 @@ Listing files...
 
 ---
 
+## websocket_status
+
+Read the machine status through the server's
+[WebSocket bridge](websocket.md) instead of the gRPC port. Only Python and
+Node.js have it, since the bridge has clients for those two. It sends no
+commands.
+
+### What it demonstrates
+
+- Connecting to the bridge with a `ws://` URL
+- One `GetStatus` with a deadline
+- A `StreamStatus` with a deadline, cancelled after a few updates
+- In Node.js, the browser client from `linuxcnc-grpc/browser`, the same code a
+  web page would use
+
+The server must be started with `--websocket-port`. The Python example needs
+the `websocket` extra (`pip install "linuxcnc-grpc[websocket]"`); without it,
+it prints that command and exits 1. The Node.js example needs Node.js 22 or later, for the global `WebSocket`.
+
+### Key code
+
+{{%  tabs "websocket-status"  %}}
+{{%  tab "Python"  %}}
+```python
+from linuxcnc_grpc.websocket_client import LinuxCNCWebSocketStub, WebSocketClient
+
+with WebSocketClient(url) as client:
+    stub = LinuxCNCWebSocketStub(client)
+    status = stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=5.0)
+
+    request = linuxcnc_pb2.StreamStatusRequest(interval_ms=500)
+    received = 0
+    # Leaving the `with` block cancels the stream.
+    with stub.StreamStatus(request, timeout=update_count * 0.5 + 5.0) as updates:
+        for update in updates:
+            received += 1
+            print(update.position.actual_position.x)
+            if received == update_count:
+                break
+    if received < update_count:
+        ...  # the stream ended early
+```
+{{%  /tab  %}}
+{{%  tab "Node.js / TypeScript"  %}}
+```typescript
+import { LinuxCNCWebSocketClient } from "linuxcnc-grpc/browser";
+
+const client = new LinuxCNCWebSocketClient(url);
+try {
+  const status = await client.linuxcnc.getStatus({}, { timeoutMs: 5000 });
+
+  let received = 0;
+  const timeoutMs = updateCount * 500 + 5000;
+  // Leaving the loop cancels the stream.
+  for await (const update of client.linuxcnc.streamStatus({ intervalMs: 500 }, { timeoutMs })) {
+    console.log(update.position?.actualPosition?.x);
+    if (++received === updateCount) {
+      break;
+    }
+  }
+  if (received < updateCount) {
+    // the stream ended early
+  }
+} finally {
+  client.close();
+}
+```
+{{%  /tab  %}}
+{{%  /tabs  %}}
+
+### Usage
+
+```bash
+# Python: the status, then 5 updates at 500 ms
+python websocket_status.py --url ws://localhost:8080
+
+# Node.js: 20 updates at 100 ms
+npx tsx websocket_status.ts --url ws://localhost:8080 --updates 20 --interval 100
+```
+
+`--url` is required: the bridge has no default port.
+
+Both exit 1 when the connection cannot be opened or a call fails, and 0 on
+Ctrl+C, whenever it comes (also while connecting or closing). They also exit
+1 when the stream ends before it delivered the requested number of updates,
+and when the updates have not all arrived within the stream's deadline: one
+interval per update plus 5 seconds. The browser client keeps each call's
+deadline itself (it gives a call up one second after its deadline when no
+answer has come), so the Node.js example sets only `timeoutMs`. It refuses an
+`--updates` and `--interval` whose product, plus those 5 seconds, is beyond
+the longest deadline a call can carry (2^32 - 1 ms, about 49 days). The
+Node.js example imports `linuxcnc-grpc/browser`, which no
+released version of the package has yet. It uses the `linuxcnc-grpc`
+package of this checkout (`file:../../packages/node`), so build that first:
+
+```bash
+cd packages/node && npm install && npm run build
+cd ../../examples/node && npm install
+```
+
+---
+
 ## Testing with Mock Server
 
 For development without a real LinuxCNC installation, use the mock server:
@@ -951,6 +1056,16 @@ python tests/mock_server.py --port 50051
 python examples/python/get_status.py --port 50051
 python examples/python/stream_status.py --port 50051
 python examples/python/hal_query.py --port 50051 status
+```
+
+To try `websocket_status`, start the mock server with a WebSocket port as
+well. It prints `READY:<port>` when the gRPC port is up and
+`WEBSOCKET_READY:<port>` when the bridge is. With `--port 0` or
+`--websocket-port 0` it picks a free port and prints the one it bound.
+
+```bash
+python tests/mock_server.py --port 50051 --websocket-port 8080
+python examples/python/websocket_status.py --url ws://localhost:8080
 ```
 
 The mock server simulates:

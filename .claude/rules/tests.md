@@ -54,3 +54,61 @@ can see that the helper and the probe use the private NML file); `block` waits o
 `make_channel`/`make_service` in `test_command_helper.py` close what they start. Requests are
 JSON, so the `service_module` fixture there gives every `linuxcnc` constant a handler passes
 on a real int (the shared mock module has MagicMocks for most of them).
+
+**Stop-list vectors** (`tests/fixtures/stop_command_vectors.json`): encoded `LinuxCNCCommand`
+requests (hex) with the answer of `only_stops_things` on `LinuxCNCCommand.FromString` of them
+(bytes that do not decode: not a stop). A case with `command` (its proto3 JSON) is a typed
+request, and its `hex` is linuxcnc_pb2's encoding; a case without it is hand-built bytes (two
+oneof members, merged occurrences, unknown fields, bad bytes). Both lists run them:
+`tests/test_stop_command_vectors.py` (also checks the JSON against linuxcnc_pb2, and the field
+numbers and wire types `stop-commands.ts` hard-codes against the descriptors) and
+`packages/node/src/__tests__/websocket-send-and-decode.test.ts` (`encodedCommandOnlyStopsThings`
+on every case, and `LinuxCNCCommand.fromJSON(command)` encoding to the same hex). A new case
+goes into the JSON only, with the answer `only_stops_things` gives; the Python test fails if
+the recorded answer or hex is wrong. The answers were recorded with protobuf's upb
+implementation. `only_stops_things` is always the server's answer. Where the browser client
+is documented to answer otherwise, the case also has `browser_client_answers` and
+`divergence` (why); the TypeScript test expects `browser_client_answers ?? only_stops_things`.
+Both suites assert the safety direction: a divergence may only be server false / browser true,
+and no case is a stop for the server and not for the browser client, so a change that makes
+the browser miss a stop cannot be recorded as a known divergence.
+
+**Per-test timeout** (pytest-timeout, `dev` extra; `timeout = 120` and
+`timeout_method = "signal"` in `pyproject.toml`). A test that hangs fails with "Timeout
+(>120.0s) from pytest-timeout" and the stacks of all threads, and the session goes on to the
+next test, its teardown, the summary and the JUnit file (the e2e job reads one).
+- **`signal`, never `thread`.** Measured on macOS with a main thread blocked in
+  `Event.wait()`, `SimpleQueue.get()` and `Thread.join()` without timeouts: `signal` failed each
+  test and ran the rest; `thread` prints the stacks and ends the process with `os._exit` at the
+  first hang: no summary, no later tests, no teardown, no JUnit file. `signal` uses `SIGALRM`
+  (`setitimer`); nothing in `tests/` may use `SIGALRM`, `signal.alarm` or `setitimer`. It cannot
+  interrupt a C call that never returns to the interpreter; CI's job limit covers that
+  (`release-and-ci.md`). It is off under a debugger (`--pdb`).
+- 120 s is well above the slowest healthy test on a loaded runner (several 10 s
+  `STEP_TIMEOUT_SECONDS` waits in a row) and well below "the job hangs". **A test that may
+  legitimately take longer carries its own `@pytest.mark.timeout(...)`** with a comment saying
+  why: the health storm (`STORM_HARD_TIMEOUT + 30`; its child's own hard timeout stays the
+  mechanism that names the failure), `tests/test_e2e.py` (`pytestmark` 300 s for the module, 600
+  s for the two tests that freeze the task once (the status-buffer hunt and the frozen-task
+  test), 900 s for `FROZEN_STOP_ROUNDS` frozen rounds). Do not switch it
+  off (`timeout(0)`): an e2e hang costs the job's 30 minutes.
+- Do not give a helper such as `get_status_through` a default timeout instead: a timeout changes
+  what the client does. A call meant to return goes through `outcome_within(STEP_TIMEOUT_SECONDS,
+  ...)`; a call the test interrupts stays on the main thread without one.
+- **A test that sends itself SIGINT** (`interrupt_the_main_thread` in
+  `test_websocket_client.py`) takes the `main_thread_interrupts` fixture and makes the call
+  inside `main_thread_interrupts.expected()`. Its handler raises `KeyboardInterrupt` only there;
+  a SIGINT anywhere else is counted and fails the test at teardown. Without it, an interrupt
+  that lands outside `pytest.raises(KeyboardInterrupt)` reaches pytest, which takes it for the
+  user's Ctrl+C and ends the whole session.
+- **Interrupt injection** (`keyboard_interrupts_at` in `test_websocket_client.py`) uses
+  `sys.monitoring` (Python 3.12+, a free tool id: not the debugger's, nor coverage.py's),
+  not `sys.settrace`: a trace function that raises is removed for its thread, so a second
+  injection never fires (the earlier sweep of a second interrupt fired only the first).
+  Below 3.12 it falls back to a line tracer for one point, and tests that inject two are
+  skipped (`needs_monitoring`). Every helper that uses it asserts exactly the points
+  expected fired; a sweep names the branches that do not run. A multi-line `if (` is
+  injected at its condition's line, the first with code. Keep every `sys.monitoring`
+  reference inside functions (collection runs on 3.10).
+- Without the plugin (an environment without the `dev` extra) pytest warns about the unknown
+  option and mark and no timeout applies; every CI job that runs pytest installs `dev`.

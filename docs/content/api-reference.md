@@ -5,6 +5,10 @@ weight: 40
 
 Complete API documentation for LinuxCNC gRPC services.
 
+Everything here also applies through the [WebSocket bridge](websocket.md),
+which carries the same RPCs and messages to web pages and other clients that
+cannot use gRPC. Its frame protocol, limits and clients are described there.
+
 ## Table of Contents
 
 - [LinuxCNCService](#linuxcncservice)
@@ -99,6 +103,11 @@ except grpc.RpcError as error:
     elif error.code() == grpc.StatusCode.UNAVAILABLE and reason == "status-unreadable":
         ...  # LinuxCNC's task is stopped; ask again shortly
 ```
+
+Through the [WebSocket bridge](websocket.md) the same value arrives in
+`CallEnd.reason`, and both WebSocket clients expose it as `reason` on
+`WebSocketRpcError` (empty when there is none), see
+[Why a call failed](websocket.md#why-a-call-failed-callendreason).
 
 ### GetStatus
 
@@ -309,7 +318,9 @@ are in [Stops go first](server.md#stops-go-first).
 The streams (`StreamStatus`, `StreamErrors`, the HAL streams) and
 `WaitComplete` have a share of the general worker threads (26 at once with
 the default 32): one more is refused with `RESOURCE_EXHAUSTED` before it
-starts. Stops are never counted or refused for this. A client that floods
+starts. Through the [WebSocket bridge](websocket.md#limits) at most half of
+them run at once (13 by default), and one more is refused by the bridge,
+also with `RESOURCE_EXHAUSTED`. Stops are never counted or refused for this. A client that floods
 `SendCommand` faster than the server refuses the calls can still delay a stop
 (see [Thread Pool](server.md#thread-pool)).
 

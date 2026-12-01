@@ -79,10 +79,13 @@ hold its thread for the whole interval; ten such calls blocked every RPC.
   `MAX_STREAM_STATUS_INTERVAL_MS` (60000) in `linuxcnc_service.py`,
   `MAX_STREAM_INTERVAL_SECONDS` (60.0) in `hal_service.py` (`stream_interval_seconds`). Keep the
   two equal. `tests/mock_server.py` mirrors both the clamp and the wait.
-- Measured before the worker budget, with 10 workers: 10 concurrent streams of any kind
-  (StreamStatus, StreamErrors, the HAL streams, or health watchers under
-  grpcio-health-checking's blocking variant) occupied all 10 worker threads, and every other
-  RPC then waited until one ended: with 10 StreamStatus streams open, Check and GetServerInfo
-  answered `DEADLINE_EXCEEDED` at a 2 s deadline. Streams and WaitComplete are now capped by
-  `LongLivedCallBudget` (`RESOURCE_EXHAUSTED`) and health `Watch` by its own limit, so
-  `SHORT_CALL_WORKERS_LEFT` (2) threads stay free (see "Stops first", the worker budget).
+- Measured with the single pool of 10 workers the server had before the worker budget: 10
+  concurrent streams of any kind (StreamStatus, StreamErrors, the HAL streams, or health
+  watchers under grpcio-health-checking's blocking variant) occupied all 10 worker threads,
+  and every other RPC then waited until one ended: with 10 StreamStatus streams open, Check
+  and GetServerInfo answered `DEADLINE_EXCEEDED` at a 2 s deadline. Since then the streams
+  and WaitComplete are capped by `LongLivedCallBudget` (26 at the default 32 workers) and
+  health `Watch` by the health servicer (4), which leaves two general threads for short
+  calls, and SendCommand has its own pool (see "Stops first", the worker budget, and "Health
+  service"). The WebSocket bridge forwards at most half of the server's streams and
+  WaitComplete calls (`websocket_call_limits`, see "WebSocket bridge").

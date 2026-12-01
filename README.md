@@ -37,8 +37,33 @@ linuxcnc-grpc --host 0.0.0.0 --port 50051
 > connect through an SSH tunnel (`ssh -N -L 50051:127.0.0.1:50051 user@cnc-machine`),
 > or use `--host 0.0.0.0` only on a trusted LAN. See
 > [Security Considerations](https://doug.sh/docs/linuxcnc-grpc/server/#security-considerations).
+> The optional WebSocket bridge can be used by any web page unless
+> `--websocket-origin` is set, even when bound to `127.0.0.1`. See
+> [WebSocket bridge security](https://doug.sh/docs/linuxcnc-grpc/websocket/#security).
 
 The server can start before LinuxCNC: it waits, reports `NOT_SERVING` on the gRPC health service and answers `UNAVAILABLE` on the RPCs that need LinuxCNC until it is up (`GetServerInfo`, `UploadFile`, `ListFiles`, `ReadFile`, `DeleteFile` and the HAL service work meanwhile). Pass `--require-linuxcnc` to make it exit instead.
+
+### Web pages: the WebSocket bridge
+
+Browsers cannot make gRPC calls. For a web UI, the server can also carry the
+same API over a WebSocket. The bridge is off unless you give it a port:
+
+```bash
+pip install "linuxcnc-grpc[websocket]"
+linuxcnc-grpc --host 127.0.0.1 --websocket-host 0.0.0.0 --websocket-port 8080 \
+  --websocket-origin http://cnc-ui.example.lan
+```
+
+This keeps the gRPC port on `127.0.0.1` and opens the bridge to the LAN, for
+pages served from `http://cnc-ui.example.lan` (a browser on another machine
+has to reach the port). Without `--websocket-host` the bridge binds to the
+same address as `--host`, so with `--host 127.0.0.1` only a browser on the
+CNC machine itself could use it.
+
+The npm package has a browser client (`import { LinuxCNCWebSocketClient } from 'linuxcnc-grpc/browser'`),
+and the Python package has `linuxcnc_grpc.websocket_client`. See
+[WebSocket Bridge](https://doug.sh/docs/linuxcnc-grpc/websocket/), and read
+its security section before turning it on.
 
 ### Auto-start with LinuxCNC
 
@@ -160,6 +185,7 @@ Complete examples for all supported languages:
 | `mdi_command` | Execute G-code via MDI | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/python/mdi_command.py) | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/go/cmd/mdi_command/main.go) | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/node/mdi_command.ts) | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/rust/src/bin/mdi_command.rs) |
 | `hal_query` | Query HAL pins/signals | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/python/hal_query.py) | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/go/cmd/hal_query/main.go) | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/node/hal_query.ts) | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/rust/src/bin/hal_query.rs) |
 | `upload_file` | Upload, list, delete G-code files | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/python/upload_file.py) | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/go/cmd/upload_file/main.go) | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/node/upload_file.ts) | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/rust/src/bin/upload_file.rs) |
+| `websocket_status` | Status through the WebSocket bridge | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/python/websocket_status.py) | n/a | [view](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/node/websocket_status.ts) | n/a |
 
 See [examples/README.md](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/README.md) for setup instructions.
 
@@ -188,6 +214,19 @@ machine. Ensure proper safety measures:
   `ssh -N -L 50051:127.0.0.1:50051 user@cnc-machine`
 - Otherwise use `--host 0.0.0.0` only on a trusted, isolated LAN, never on a
   shared network or the internet
+- The WebSocket bridge (off unless `--websocket-port` is given) has no
+  authentication either, and by default accepts every origin. A browser lets
+  any web page open a WebSocket to any host it can reach, so any page open in
+  a browser on a machine that can reach the port can command the machine.
+  Binding to `127.0.0.1` does not stop a page in a browser on that same
+  machine. `--websocket-origin` (repeatable) limits browsers to the listed
+  origins. Clients that send no `Origin` header (programs outside a browser)
+  are still accepted. See
+  [WebSocket bridge security](https://doug.sh/docs/linuxcnc-grpc/websocket/#security)
+- Closing a web page or losing its connection cancels its streams, but a
+  command it had already sent can still be carried out, and nothing stops a jog
+  or a running program. A UI must send its own stop and must not rely on
+  disconnecting
 - Never leave machines unattended during remote operation
 - Verify E-stop and safety systems are functional
 

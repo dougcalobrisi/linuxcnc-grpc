@@ -24,6 +24,10 @@ Each language directory contains equivalent implementations of these examples:
 | `hal_query` | Query HAL pins, signals, parameters, and components |
 | `upload_file` | Upload, list, and delete G-code files |
 
+Python and Node.js also have `websocket_status`, which reads the status
+through the server's WebSocket bridge (see the
+[WebSocket Bridge](https://doug.sh/docs/linuxcnc-grpc/websocket/) page).
+
 ## What the motion examples do and do not do
 
 `jog_axis` and `mdi_command` move the machine, so they check before they act:

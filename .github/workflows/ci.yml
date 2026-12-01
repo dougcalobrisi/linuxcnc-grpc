@@ -161,10 +161,15 @@ jobs:
   test-python:
     runs-on: ubuntu-latest
     needs: [lint]
+    # pytest-timeout fails a hanging test (120 s); this bounds a hang it
+    # cannot interrupt (a C call that never returns to the interpreter).
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        # 3.10 is the floor (requires-python; LinuxCNC 2.9 on Ubuntu 22.04
+        # ships it), 3.14 the newest.
+        python-version: ["3.10", "3.12", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -183,6 +188,37 @@ jobs:
 
       - name: Run tests
         run: uv run python -m pytest tests/ -v --tb=short --ignore=tests/test_e2e.py
+
+  # The WebSocket tests with the oldest websockets pyproject.toml allows
+  # (websockets>=15.0,<18), on the oldest Python. uv.lock pins a newer one,
+  # so it is installed over the synced environment and the tests run without
+  # syncing again.
+  test-python-websockets-minimum:
+    name: test-python (3.10, websockets 15.0)
+    runs-on: ubuntu-latest
+    needs: [lint]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          version: "0.13.10"
+
+      - name: Set up Python 3.10
+        run: uv python install 3.10
+
+      - name: Install dependencies
+        run: |
+          uv sync --extra dev --python 3.10
+          uv pip install websockets==15.0
+
+      - name: Run WebSocket tests
+        run: |
+          uv run --no-sync python -c "import websockets; assert websockets.__version__ == '15.0', websockets.__version__"
+          uv run --no-sync python -m pytest tests/test_websocket_bridge.py tests/test_websocket_client.py tests/test_server_options.py -v --tb=short
 
   # Node.js tests
   test-node:
@@ -336,7 +372,7 @@ jobs:
 
       - name: Start mock server
         run: |
-          uv run python tests/mock_server.py &
+          uv run python tests/mock_server.py --websocket-port 50052 &
           MOCK_PID=$!
           READY=false
           for i in {1..30}; do
@@ -344,7 +380,7 @@ jobs:
               echo "ERROR: Mock server process died"
               exit 1
             fi
-            if nc -z localhost 50051 2>/dev/null; then
+            if nc -z localhost 50051 2>/dev/null && nc -z localhost 50052 2>/dev/null; then
               echo "Mock server is ready"
               READY=true
               break
@@ -369,6 +405,10 @@ jobs:
             exit 1
           fi
           uv run python examples/python/hal_query.py --port 50051 status
+          # Exits 0 only once all 3 updates arrived; a stream that ends early or
+          # runs past its own deadline (3 x 100 ms + 5 s) exits 1. The outer
+          # timeout only bounds a hang elsewhere (connecting, closing).
+          timeout 60 uv run python examples/python/websocket_status.py --url ws://127.0.0.1:50052 --updates 3 --interval 100
 
   # Integration tests - Go examples against mock server
   examples-go:
@@ -470,7 +510,7 @@ jobs:
 
       - name: Start mock server
         run: |
-          uv run python tests/mock_server.py &
+          uv run python tests/mock_server.py --websocket-port 50052 &
           MOCK_PID=$!
           READY=false
           for i in {1..30}; do
@@ -478,7 +518,7 @@ jobs:
               echo "ERROR: Mock server process died"
               exit 1
             fi
-            if nc -z localhost 50051 2>/dev/null; then
+            if nc -z localhost 50051 2>/dev/null && nc -z localhost 50052 2>/dev/null; then
               echo "Mock server is ready"
               READY=true
               break
@@ -504,6 +544,10 @@ jobs:
             exit 1
           fi
           npx tsx hal_query.ts --port 50051 status
+          # Exits 0 only once all 3 updates arrived; a stream that ends early or
+          # runs past its own deadline (3 x 100 ms + 5 s) exits 1. The outer
+          # timeout only bounds a hang elsewhere (connecting, closing).
+          timeout 60 npx tsx websocket_status.ts --url ws://127.0.0.1:50052 --updates 3 --interval 100
 
   # Integration tests - Rust examples against mock server
   examples-rust:

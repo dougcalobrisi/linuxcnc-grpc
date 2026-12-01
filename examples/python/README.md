@@ -28,6 +28,7 @@ Example Python clients demonstrating how to connect to and use the LinuxCNC gRPC
 | `mdi_command.py` | Execute MDI commands (G-code) |
 | `hal_query.py` | Query HAL pins, signals, and parameters |
 | `upload_file.py` | Upload, list, and delete G-code files |
+| `websocket_status.py` | Read status through the WebSocket bridge (needs `--websocket-port` on the server and `pip install "linuxcnc-grpc[websocket]"`) |
 
 ## What the motion examples do and do not do
 
@@ -107,6 +108,9 @@ python hal_query.py watch spindle.0.speed-out axis.x.pos-cmd
 
 # Upload a sample G-code file, list files, then delete the upload
 python upload_file.py --cleanup
+
+# Status through the WebSocket bridge (server started with --websocket-port 8080)
+python websocket_status.py --url ws://localhost:8080
 ```
 
 ## Connection Options
@@ -115,6 +119,12 @@ All examples support `--host` and `--port` options:
 
 ```bash
 python get_status.py --host 192.168.1.100 --port 50051
+```
+
+`websocket_status` takes the bridge's address instead:
+
+```bash
+python websocket_status.py --url ws://192.168.1.100:8080
 ```
 
 ## Safety Warning

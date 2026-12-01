@@ -15,6 +15,7 @@ API documentation and guides for the LinuxCNC gRPC interface.
 | [Client Quickstart](getting-started.md) | Install a client library and make your first API calls |
 | [Tutorial](tutorial.md) | Step-by-step guide to connect from a remote machine |
 | [Server Configuration](server.md) | Advanced server options, auto-start, TLS, and tuning |
+| [WebSocket Bridge](websocket.md) | The API over a WebSocket for web pages, with a browser client |
 | [API Reference](api-reference.md) | Complete API documentation for both services |
 | [Examples Guide](examples.md) | Walkthrough of example code in all languages |
 
@@ -26,6 +27,7 @@ LinuxCNC gRPC provides a network interface to LinuxCNC, enabling:
 - **Multi-language support** - Python, Go, Node.js/TypeScript, Rust clients
 - **Real-time streaming** - Subscribe to status updates instead of polling
 - **HAL introspection** - Query HAL pins, signals, and parameters
+- **Web pages** - An optional WebSocket bridge carries the same API to a browser
 
 ## Architecture
 
@@ -83,4 +85,5 @@ HAL (Hardware Abstraction Layer) introspection:
 - [Modes and teleop: what to send first](api-reference.md#modes-and-teleop-what-to-send-first)
 - [Error messages and the GUI](server.md#error-messages-and-the-gui)
 - [Starting before LinuxCNC](server.md#starting-before-linuxcnc)
+- [WebSocket bridge security](websocket.md#security)
 - [Using with Claude (MCP)](using-with-claude.md)

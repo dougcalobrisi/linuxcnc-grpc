@@ -1,6 +1,7 @@
 ---
 paths:
   - "src/linuxcnc_grpc/linuxcnc_service.py"
+  - "src/linuxcnc_grpc/stop_commands.py"
   - "src/linuxcnc_grpc/command_scheduler.py"
   - "src/linuxcnc_grpc/call_budget.py"
   - "src/linuxcnc_grpc/server.py"

@@ -18,6 +18,13 @@ env:
   # cache) is checked against it on every run, so a moved tag fails the job.
   # Change both together.
   LINUXCNC_COMMIT: "f24ea9b19ea794ceb8ff614f3f184f5af0d25144"
+  # The server's gRPC port and WebSocket bridge (--websocket-port). The tests
+  # read the addresses from E2E_GRPC_TARGET and E2E_WEBSOCKET_URL (both or
+  # neither; they check that the two reach the same server); keep them in
+  # step with the ports.
+  E2E_GRPC_TARGET: "localhost:50051"
+  E2E_WEBSOCKET_PORT: "8080"
+  E2E_WEBSOCKET_URL: "ws://localhost:8080"
 
 jobs:
   e2e-linuxcnc:
@@ -95,7 +102,9 @@ jobs:
       - name: Install project dependencies
         run: |
           uv venv --system-site-packages
-          uv sync --extra dev
+          # The websocket extra (also part of dev) is what --websocket-port needs.
+          uv sync --extra dev --extra websocket
+          uv run python -c "import websockets, websockets.sync.server; print('websockets', websockets.__version__)"
 
       - name: Create NC files directory
         run: mkdir -p /tmp/e2e-nc-files
@@ -157,24 +166,49 @@ jobs:
             exit 1
           }
 
+      # The test that freezes LinuxCNC's task with SIGSTOP signals only the
+      # process named here, the task of the simulator this job started, and
+      # only if it still has this start time (field 22 of /proc/<pid>/stat),
+      # so a process that reused the id is not signalled. Without the two
+      # the test skips, and the check after the run fails the job.
+      - name: Record the simulator's task process
+        run: |
+          TASK_PIDS=$(pgrep -x milltask || true)
+          if [ "$(echo "$TASK_PIDS" | wc -w)" -ne 1 ]; then
+            echo "::error::Expected one milltask process, found: ${TASK_PIDS:-none}"
+            exit 1
+          fi
+          # The fields after the name's closing parenthesis start at field 3.
+          TASK_START_TIME=$(sed 's/.*) //' "/proc/$TASK_PIDS/stat" | awk '{print $20}')
+          if [ -z "$TASK_START_TIME" ]; then
+            echo "::error::Could not read the start time of milltask (pid $TASK_PIDS)"
+            exit 1
+          fi
+          echo "E2E_LINUXCNC_TASK_PID=$TASK_PIDS" >> "$GITHUB_ENV"
+          echo "E2E_LINUXCNC_TASK_START_TIME=$TASK_START_TIME" >> "$GITHUB_ENV"
+          echo "LinuxCNC's task is pid $TASK_PIDS, started at $TASK_START_TIME"
+
       - name: Start gRPC server
         run: |
           source ~/linuxcnc/scripts/rip-environment
           uv run python -m linuxcnc_grpc.server \
-            --nc-files /tmp/e2e-nc-files &
+            --nc-files /tmp/e2e-nc-files \
+            --websocket-port "$E2E_WEBSOCKET_PORT" &
           echo "GRPC_PID=$!" >> "$GITHUB_ENV"
 
+          # The server binds the gRPC port first and the WebSocket bridge
+          # after it, so both are waited for.
           READY=false
           for i in $(seq 1 60); do
-            if nc -z localhost 50051 2>/dev/null; then
-              echo "gRPC server is ready"
+            if nc -z localhost 50051 2>/dev/null && nc -z localhost "$E2E_WEBSOCKET_PORT" 2>/dev/null; then
+              echo "gRPC server and WebSocket bridge are ready"
               READY=true
               break
             fi
             sleep 1
           done
           if [ "$READY" != "true" ]; then
-            echo "::error::gRPC server failed to start within 60 seconds"
+            echo "::error::gRPC server or its WebSocket bridge (port $E2E_WEBSOCKET_PORT) failed to start within 60 seconds"
             exit 1
           fi
 

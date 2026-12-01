@@ -28,6 +28,7 @@ import linuxcnc
 import linuxcnc_grpc
 from linuxcnc_pb import linuxcnc_pb2, linuxcnc_pb2_grpc
 from .linuxcnc_mapper import LinuxCNCMapper, real_entry_count
+from .stop_commands import only_stops_things as _only_stops_things
 from .machine_config import build_machine_config, ini_keys_for
 from .error_broker import (
     ERROR_CHANNEL_ALWAYS,
@@ -600,36 +601,6 @@ def _is_timed_out_error_read(polled) -> bool:
         and len(polled) == 2
         and _as_plain_int(polled[0]) == TIMED_OUT_ERROR_KIND
     )
-
-
-def _only_stops_things(request: linuxcnc_pb2.LinuxCNCCommand) -> bool:
-    """
-    Whether the command can only stop something, never start or move it.
-
-    A client must always be able to stop: such a command is sent even when
-    the server is shutting down or its client has gone, because sending a
-    stop late is safe and dropping it is not. The list is deliberately
-    short. Anything not named here (brake engage included: braking a
-    turning spindle is not plainly harmless) is treated as able to start
-    something.
-    """
-    command_type = request.WhichOneof("command")
-    if command_type == "state":
-        # E-stop and machine off; not E-stop reset, not machine on.
-        return request.state.state in (linuxcnc_pb2.STATE_ESTOP, linuxcnc_pb2.STATE_OFF)
-    if command_type == "jog":
-        return request.jog.type == linuxcnc_pb2.JOG_STOP
-    if command_type == "spindle":
-        return request.spindle.command == linuxcnc_pb2.SPINDLE_CMD_OFF
-    if command_type == "program":
-        # Abort and pause; not open, run, step or resume. A false flag is
-        # not a command at all (the handler rejects it).
-        program_command = request.program.WhichOneof("command")
-        if program_command == "abort":
-            return request.program.abort
-        if program_command == "pause":
-            return request.program.pause
-    return False
 
 
 def stop_rank(request: linuxcnc_pb2.LinuxCNCCommand) -> int:

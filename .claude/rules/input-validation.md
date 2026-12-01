@@ -1,6 +1,7 @@
 ---
 paths:
   - "src/linuxcnc_grpc/linuxcnc_service.py"
+  - "src/linuxcnc_grpc/stop_commands.py"
   - "tests/test_linuxcnc_service.py"
   - "tests/mock_server.py"
 ---

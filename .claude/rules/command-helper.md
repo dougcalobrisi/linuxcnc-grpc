@@ -1,6 +1,7 @@
 ---
 paths:
   - "src/linuxcnc_grpc/linuxcnc_service.py"
+  - "src/linuxcnc_grpc/stop_commands.py"
   - "src/linuxcnc_grpc/command_helper*.py"
   - "tests/test_command_helper.py"
   - "tests/helper_stand_in/**"
@@ -257,7 +258,10 @@ the LinuxCNC 2.9.4 simulator (Debian's `linuxcnc-uspace` 2.9.4 package; CI's e2e
 - **Stops go first** (see "Stops first"). `_only_stops_things` is the one list of stop
   commands. `_reason_not_to_send` is the one place a command is refused for shutdown, a gone
   client or a gone LinuxCNC; the refusals because of a stop are the scheduler's (waiting) and
-  the counter checks in `_send_holding_the_turn` and `_command`; keep it that way.
+  the counter checks in `_send_holding_the_turn` and `_command`; keep it that way. The list
+  lives in `stop_commands.py` (`only_stops_things`, which depends only on the proto and
+  imports no `linuxcnc`), imported by the servicer as `_only_stops_things` and by the
+  WebSocket bridge, which uses it to exempt stops from its per-connection command cap.
 - **Trailing metadata on not-connected.** `_abort_not_connected` sets
   `REASON_METADATA_KEY` / `REASON_NOT_CONNECTED` (`linuxcnc-grpc-reason: not-connected`)
   with `context.set_trailing_metadata` *before* `context.abort` (abort sends what the context

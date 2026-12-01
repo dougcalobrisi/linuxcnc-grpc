@@ -1,6 +1,7 @@
 ---
 paths:
   - "src/linuxcnc_grpc/linuxcnc_service.py"
+  - "src/linuxcnc_grpc/stop_commands.py"
   - "src/linuxcnc_grpc/server.py"
   - "src/linuxcnc_grpc/linuxcnc_instance.py"
   - "src/linuxcnc_grpc/command_helper*.py"
@@ -152,7 +153,7 @@ of this without re-measuring):
     when a poll raised.
   - `_never_destroy` takes one extra reference through ctypes, so not even the interpreter's
     shutdown frees the object. `test_a_pinned_object_is_not_destroyed_at_interpreter_exit`
-    checks that in a child interpreter; CI runs the suite on Python 3.12 and 3.13. The
+    checks that in a child interpreter; CI runs the suite on Python 3.10, 3.12, 3.13 and 3.14. The
     stand-in logs every destroyed `stat` and `command` to `destroyed.log`, and the helper and
     probe tests check that it stays empty.
   - HAL is not affected: a process holding a `hal.component` of the old LinuxCNC (it ignored
@@ -374,6 +375,60 @@ of this without re-measuring):
   of the three runs whatever the others did, and the first failure is raised at the end. The
   servicer comes last because `close()` takes up to about 8.5 s (the bounds below). The
   transport's shutdown and grace period must not start late because of that.
+- **With the WebSocket bridge (`--websocket-port`), `serve()` closes the bridge before it
+  calls that `server.stop` (by decision), so the three steps above start late by as long as
+  `WebSocketBridge.close()` takes.** `serve()`'s stop order is then: `websocket_bridge.close()`,
+  `server.stop(grace)` (health `NOT_SERVING`, transport, `servicer.close()`), the wait for
+  the stop event. Why first: the bridge is a gRPC client of this server, and the calls it
+  has handed on need the server to answer them; stopped first, the server would cancel a
+  stop of the bridge's that still waits for a command thread, and a stop cancelled there is
+  lost (`websocket-bridge.md`, "A stop is never cancelled because its connection ended").
+  **The window this leaves:** until `close()` has returned, the server is as it was before
+  the signal. Health says `SERVING`, the gRPC port accepts new calls from native clients,
+  and the servicer's stop flag is not set, so a command that starts motion (a jog start, an
+  MDI line) sent by a native client in that time is written to LinuxCNC by a server that
+  has been told to stop. Without the bridge the same signal gives `NOT_SERVING`, the
+  transport stop and `close()` within `SHUTDOWN_POLL_INTERVAL` (0.2 s), and commands that
+  are not stops are refused from then on (`SERVER_SHUTTING_DOWN_MESSAGE`). New WebSocket
+  calls are not part of the window: `close()` first stops accepting connections and ends
+  every connection, after which no frame starts a call (short calls already waiting in the
+  bridge for a place are still handed on during the 5 s below). How long the window is:
+  - **Milliseconds** when the bridge's connections have nothing in flight, or only streams
+    and WaitComplete calls, which `close()` cancels at once. Measured (macOS, a backend
+    built like the real server, 3 runs each): `close()` 0.001 s with no call, 0.001 s with
+    a stream open, 0.001 to 0.002 s with a WaitComplete pending. Until WaitComplete was
+    cancelled with the streams, one pending WaitComplete with a long `timeout` made it the
+    full 5.00 s, which was the common case of a page waiting on a move.
+  - **Up to 3 s** (`CONNECTION_CLOSE_TIMEOUT_SECONDS` + 1, from the code) while a WebSocket
+    client does not answer the closing handshake; measured on macOS: 2.01 s with 12
+    stalled streams.
+  - **Up to 5 s** (`PEER_END_UNARY_GRACE_SECONDS`) while a short unary call or a command
+    that is not a stop, handed on by the bridge, is unanswered: measured 5.01 s with a
+    GetStatus whose handler did not return. In that time a command of a WebSocket client
+    that still waits for its turn is sent too, as it would be after the page had gone
+    (`websocket-bridge.md`, "Disconnecting does not stop motion").
+  - **Up to 12 s** (`STOP_ANSWER_WAIT_SECONDS`, counted from the start of `close()`, so it
+    includes the times above) while a stop sent through the bridge is unanswered. This one
+    bounds how late the server stops, not how long motion can be started (from the rules
+    of "Stops first", not measured in this arrangement): a stop that waits for its turn or
+    is being written is ahead of every command that is not a stop, so for as long as the
+    bridge waits for it no such command of a native client is written before it; the wait
+    ends when the stop's RPC is answered, and if the task had not taken the stop by then,
+    the stop hold refuses those commands from there on (`STOP_NOT_TAKEN_MESSAGE`). A
+    command queued behind a stop that the task does take is written right after it, as at
+    any other time.
+  - **No total bound is claimed.** `close()` has joins without a timeout (the accepting
+    thread, the dispatcher, the stream pool, each connection's writer), each of which ends
+    once the sockets are shut and the channel is closed; if one hung, `server.stop` would
+    never be called. None was produced (measured: 0.00 s after 240 abrupt disconnects).
+  A failure of `close()` (an interrupt included) does not skip `server.stop`
+  (`websocket-bridge.md`, "Order in `serve()`"). Do not move `server.stop` ahead of the
+  bridge's `close()`. Not built: a way to tell the servicer that shutdown has begun before
+  the bridge is closed, which would refuse native commands in the window. The only such
+  signal today is `servicer.close()`, and after it a command the bridge handed on that is
+  not a stop and still waits for its turn is refused unsent, which is what the grace time
+  is there to avoid; a separate "refuse new native commands" state would be a new rule in
+  the servicer and was left for a decision of its own.
 - `close()` waits for nothing without a limit (the limits below are its own waits; a status
   read that holds the interpreter lock stretches every one of them, so no total is claimed).
   It sets the stop flag first, without the lock; a connect checks the
@@ -443,11 +498,25 @@ of this without re-measuring):
     before.
   - A server that `create_server` returned and that is never started keeps its port after
     `stop()`, for the same reason. Start it or let the process end.
+  - **`serve()` binds the WebSocket bridge's port next, before `server.start()`**, by the
+    same rule: after `create_server` has returned (the bridge's target and limits come from
+    the server that was built), `WebSocketBridge.bind()` takes the port without accepting,
+    then `server.start()`, then the bridge's `start()`. A WebSocket port that cannot be
+    bound raises out of `serve()` with the gRPC server never started; the `finally` closes
+    the bridge and calls `server.stop`, whose wrapper closes the servicer, and whose event
+    on a never-started server is already set (measured, grpcio 1.76), so nothing waits for
+    `SHUTDOWN_WAIT_TIMEOUT`. What that failure leaves is what a gRPC port in use leaves,
+    plus the gRPC port itself, bound until the process exits (it exits 1). Bound after
+    `server.start()`, as it first was, a busy WebSocket port let the server answer calls
+    for a moment on every restart a supervisor made.
+    `test_busy_websocket_port_never_starts_the_grpc_server` (`tests/test_server_options.py`).
 - **`serve()`'s signal handler only appends to a list**; the main thread polls it every
   `SHUTDOWN_POLL_INTERVAL` (0.2 s) and then stops the server in a `finally`, which also
   covers a failed `server.start()`. The handlers are installed before `create_server` is
   called (it can take as long as a probe), so a signal during startup is recorded: the
-  server is created, started, and stopped on the loop's first pass. If `create_server`
+  server is created, started, and stopped on the loop's first pass (with the WebSocket
+  bridge: bound, the server started, the bridge started, then the bridge closed and the
+  server stopped). If `create_server`
   raises there is no server to stop and only the handlers are restored. The stop is
   `stop(grace=SHUTDOWN_GRACE_PERIOD)` (5 s) and its event is waited on for at most
   `SHUTDOWN_WAIT_TIMEOUT` (15 s), then an error is logged and `serve()` goes on: gRPC starts
