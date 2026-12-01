@@ -366,6 +366,159 @@ class TestGetServerInfo:
         assert self._get_server_info(service, mock_grpc_context).linuxcnc_version == ""
 
 
+class TestConnectionIdentity:
+    """
+    ServerInfo.server_instance and the connection_id stamped on ServerInfo,
+    statuses, error messages and dispatched commands.
+    """
+
+    @staticmethod
+    def _server_info(service, context):
+        from linuxcnc_pb import linuxcnc_pb2
+
+        return service.GetServerInfo(linuxcnc_pb2.GetServerInfoRequest(), context)
+
+    @staticmethod
+    def _status(service, context):
+        from linuxcnc_pb import linuxcnc_pb2
+
+        status = service.GetStatus(linuxcnc_pb2.GetStatusRequest(), context)
+        context.abort.assert_not_called()
+        return status
+
+    @staticmethod
+    def _mdi(service, context):
+        from linuxcnc_pb import linuxcnc_pb2
+
+        return service.SendCommand(
+            linuxcnc_pb2.LinuxCNCCommand(mdi=linuxcnc_pb2.MdiCommand(command="G0 X1")),
+            context,
+        )
+
+    def test_the_server_instance_is_random_per_servicer_and_stable(
+        self, make_service, mock_grpc_context
+    ):
+        first_service = make_service(error_channel_mode="off")
+        second_service = make_service(error_channel_mode="off")
+
+        first_instance = self._server_info(first_service, mock_grpc_context).server_instance
+
+        assert first_instance
+        assert self._server_info(first_service, mock_grpc_context).server_instance == (
+            first_instance
+        )
+        assert self._server_info(second_service, mock_grpc_context).server_instance not in (
+            "", first_instance
+        )
+
+    def test_the_connection_id_is_empty_until_connected(
+        self, make_service, linuxcnc_switch, mock_grpc_context
+    ):
+        linuxcnc_switch.is_running = False
+        service = make_service(require_linuxcnc=False, error_channel_mode="off")
+
+        waiting = self._server_info(service, mock_grpc_context)
+        assert waiting.server_instance
+        assert waiting.connection_id == ""
+
+        linuxcnc_switch.is_running = True
+        assert service._connect() is True
+
+        connected = self._server_info(service, mock_grpc_context)
+        assert connected.server_instance == waiting.server_instance
+        assert connected.connection_id != ""
+
+    def test_status_command_and_server_info_carry_the_same_id(
+        self, make_service, mock_grpc_context
+    ):
+        service = make_service(error_channel_mode="off")
+
+        connection_id = self._server_info(service, mock_grpc_context).connection_id
+        status = self._status(service, mock_grpc_context)
+        response = self._mdi(service, mock_grpc_context)
+
+        assert connection_id
+        assert status.connection_id == connection_id
+        assert response.HasField("linuxcnc_serial")
+        assert response.connection_id == connection_id
+
+    def test_a_new_connection_gets_a_new_id_in_the_same_process(
+        self, make_service, mock_grpc_context
+    ):
+        service = make_service(error_channel_mode="off")
+        before = self._server_info(service, mock_grpc_context)
+        status_before = self._status(service, mock_grpc_context)
+
+        assert service._connect() is True
+
+        after = self._server_info(service, mock_grpc_context)
+        assert after.server_instance == before.server_instance
+        assert after.connection_id not in ("", before.connection_id)
+        assert self._status(service, mock_grpc_context).connection_id == after.connection_id
+        assert self._mdi(service, mock_grpc_context).connection_id == after.connection_id
+        assert status_before.connection_id == before.connection_id
+
+    @staticmethod
+    def _one_message(text):
+        """An error channel poll that gives one operator error, then nothing."""
+        waiting = [(11, text)]
+        return lambda: waiting.pop() if waiting else None
+
+    def test_an_error_message_carries_the_id_of_the_connection_it_was_read_through(
+        self, make_service, mock_grpc_context
+    ):
+        service = make_service(error_channel_mode="on-demand")
+        broker = service._error_broker
+        with broker.subscribe():
+            # The reader thread may take the message first; either way it is
+            # read under the state lock, which a connect needs to change the
+            # channel and the id.
+            first_id = self._server_info(service, mock_grpc_context).connection_id
+            service._error_channel.poll = MagicMock(side_effect=self._one_message("first"))
+            broker.read_available()
+            wait_until(lambda: len(broker.recent(10)) == 1)
+            assert service._connect() is True
+            second_id = self._server_info(service, mock_grpc_context).connection_id
+            service._error_channel.poll = MagicMock(side_effect=self._one_message("second"))
+            broker.read_available()
+            wait_until(lambda: len(broker.recent(10)) == 2)
+
+        errors = self._status(service, mock_grpc_context).errors
+
+        assert [(error.message, error.connection_id) for error in errors] == [
+            ("first", first_id), ("second", second_id)
+        ]
+        # The sequence goes on across connections: it is the process's.
+        assert [error.sequence for error in errors] == [1, 2]
+
+    def test_a_refused_command_carries_no_id(self, make_service, mock_grpc_context):
+        from linuxcnc_pb import linuxcnc_pb2
+
+        service = make_service(error_channel_mode="off")
+
+        response = service.SendCommand(
+            linuxcnc_pb2.LinuxCNCCommand(mdi=linuxcnc_pb2.MdiCommand(command="")),
+            mock_grpc_context,
+        )
+
+        assert response.status == linuxcnc_pb2.RCS_ERROR
+        assert response.not_sent is True
+        assert response.connection_id == ""
+
+    def test_the_connection_id_is_empty_once_linuxcnc_is_gone(
+        self, make_service, mock_grpc_context
+    ):
+        service = make_service(error_channel_mode="off")
+        before = self._server_info(service, mock_grpc_context)
+
+        assert service._set_gone_reason("the segments were removed")
+        after = self._server_info(service, mock_grpc_context)
+
+        assert after.linuxcnc_connected is False
+        assert after.connection_id == ""
+        assert after.server_instance == before.server_instance
+
+
 class TestWaitingForLinuxCNC:
     """The background thread that connects once LinuxCNC is up, and the RPC-side reconnect."""
 

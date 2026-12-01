@@ -998,6 +998,8 @@ class TestStatusStall:
         record_before = service._latest_dispatch_record
         issued_before = list(service._issued_linuxcnc_serials)
         generation_before = service._connection_generation
+        connection_id_before = response.connection_id
+        assert connection_id_before
         command_channel_before = service._command_channel
         error_channel_before = service._error_channel
 
@@ -1009,7 +1011,10 @@ class TestStatusStall:
             get_status_or_abort(service)
             model.status_semaphore_held = False
             wait_until(lambda: get_status_or_abort(service)[0] is not None)
+            status_after, _ = get_status_or_abort(service)
 
+        # The same LinuxCNC through a new status channel: the same connection.
+        assert status_after.connection_id == connection_id_before
         reconnect.assert_not_called()
         connect.assert_not_called()
         assert service._latest_dispatch_record == record_before
@@ -1020,6 +1025,42 @@ class TestStatusStall:
         assert service._connected is True
         assert connection_changes == [True]
         assert service.linuxcnc_is_gone is False
+
+    def test_a_replacement_after_linuxcnc_restarted_is_not_published(
+        self, make_service, model, service_module
+    ):
+        """
+        A new status channel keeps the connection_id, so it must read the same
+        LinuxCNC. One that started again removed the segments the old
+        channels are attached to: the replacement declares it gone and the
+        new channel is not used.
+        """
+        from linuxcnc_grpc.linuxcnc_instance import RemovedSegment
+
+        service = make_service()
+        stat_before = service._stat
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        model.status_semaphore_held = False
+
+        answers = []
+        with patch.object(
+            service_module.linuxcnc_instance, "gone_linuxcnc_segments",
+            return_value=[RemovedSegment("status (key 0x3ea)", key_is_certain=True)],
+        ):
+            def ask():
+                status, context = get_status_or_abort(service)
+                answers.append((status, trailing_reason(context)))
+                return service.linuxcnc_is_gone
+            wait_until(ask)
+
+        # The call that found it gone already says so.
+        assert answers[-1] == (None, "linuxcnc-gone")
+        status, context = get_status_or_abort(service)
+        assert status is None
+        assert trailing_reason(context) == "linuxcnc-gone"
+        assert service._stat is stat_before
+        assert len(model.stats_created) >= 1
 
     def test_every_status_channel_made_is_pinned(self, make_service, model, service_module):
         service = make_service()
@@ -1107,6 +1148,35 @@ class TestStatusStall:
         reconnect.assert_called_once()
         assert status is None
         assert context.abort.call_args[0][0] == grpc.StatusCode.UNAVAILABLE
+
+    def test_a_new_channel_that_cannot_be_opened_after_a_restart_is_found_gone(
+        self, make_service, model, service_module, mock_linuxcnc_module
+    ):
+        """
+        A new status channel whose first poll fails can mean LinuxCNC is
+        starting again. Its old segments are removed by then: the shared
+        memory check says so before the reconnect path would attach this
+        server to the new LinuxCNC.
+        """
+        from linuxcnc_grpc.linuxcnc_instance import RemovedSegment
+
+        service = make_service()
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        model.new_stat_first_poll_error = mock_linuxcnc_module.error("emcStatusBuffer invalid err=3")
+        time.sleep(FAKE_FIRST_INTERVAL * 1.5)
+
+        with patch.object(service, "_reconnect", return_value=False) as reconnect, \
+                patch.object(
+                    service_module.linuxcnc_instance, "gone_linuxcnc_segments",
+                    return_value=[RemovedSegment("status (key 0x3ea)", key_is_certain=True)],
+                ):
+            status, context = get_status_or_abort(service)
+
+        reconnect.assert_not_called()
+        assert status is None
+        assert trailing_reason(context) == "linuxcnc-gone"
+        assert service.linuxcnc_is_gone is True
 
     def test_other_status_errors_keep_the_reconnect_path(
         self, make_service, model, mock_linuxcnc_module
@@ -1330,6 +1400,39 @@ class TestWaitCompleteDuringAStall:
         assert answer.status == linuxcnc_pb2.RCS_EXEC
         assert answer.error_message == ""
 
+    def test_a_wait_whose_last_poll_finds_linuxcnc_gone_says_so(
+        self, make_service, model, service_module
+    ):
+        """
+        A replacement that finds LinuxCNC gone raises StatusUnreadable. The
+        wait answers that the outcome is unknown, also when that poll ran
+        past its deadline, never RCS_EXEC.
+        """
+        from linuxcnc_grpc.linuxcnc_instance import RemovedSegment
+
+        service = make_service()
+        self.send_a_long_move(service, model)
+        model.status_semaphore_held = True
+        wait_for_unreadable_status(service)
+        model.status_semaphore_held = False
+        time.sleep(FAKE_FIRST_INTERVAL * 1.5)
+
+        def removed_after_the_deadline(_segment_keys):
+            time.sleep(0.2)
+            return [RemovedSegment("status (key 0x3ea)", key_is_certain=True)]
+
+        with patch.object(
+            service_module.linuxcnc_instance, "gone_linuxcnc_segments",
+            side_effect=removed_after_the_deadline,
+        ):
+            answer = service.WaitComplete(
+                linuxcnc_pb2.WaitCompleteRequest(timeout=0.05), aborting_context()
+            )
+
+        assert service.linuxcnc_is_gone is True
+        assert answer.status == linuxcnc_pb2.RCS_ERROR
+        assert "unknown" in answer.error_message
+
     def test_waits_started_after_the_stall_are_not_answered_done_mid_move(
         self, make_service, model
     ):
@@ -1494,9 +1597,43 @@ class TestErrorChannelStall:
         assert [buffered.message for buffered in service._error_broker.recent(10)] == [
             "posted after the stall"
         ]
+        # A replaced error channel is the same connection.
+        assert service._error_broker.recent(10)[0].connection_id == (
+            service._connection_identity
+        ) != ""
         assert service._error_channel is not error_channel_before
         assert service._error_channel is model.error_channels_created[-1]
         assert not service._error_channel_replacement.pending
+
+    def test_a_replacement_after_linuxcnc_restarted_reads_nothing(
+        self, service, model, service_module
+    ):
+        """
+        A new error channel keeps the connection_id, so it must read the same
+        LinuxCNC. One that started again removed the segments the old
+        channels are attached to: the replacement declares it gone before its
+        first poll, which would take a message from the new LinuxCNC's queue,
+        and the old channel stays.
+        """
+        from linuxcnc_grpc.linuxcnc_instance import RemovedSegment
+
+        error_channel_before = service._error_channel
+        model.error_semaphore_held = True
+        self.read_into_broker(service)
+        with patch.object(
+            service_module.linuxcnc_instance, "gone_linuxcnc_segments",
+            return_value=[RemovedSegment("error (key 0x3eb)", key_is_certain=True)],
+        ):
+            # Queued before the task lets go, so any poll of a new channel
+            # would find it.
+            model.queued_error_messages.append((11, "from the new LinuxCNC"))
+            model.error_semaphore_held = False
+            wait_until(lambda: self.read_into_broker(service) or service.linuxcnc_is_gone)
+
+        assert service.linuxcnc_is_gone is True
+        assert service._error_channel is error_channel_before
+        assert model.queued_error_messages == [(11, "from the new LinuxCNC")]
+        assert service._error_broker.recent(10) == []
 
     def test_a_message_read_by_the_first_poll_of_a_new_channel_is_kept(self, service, model):
         model.error_semaphore_held = True

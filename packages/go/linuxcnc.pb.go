@@ -2572,7 +2572,11 @@ type ErrorMessage struct {
 	// one per message while the server runs. The same message has the same
 	// sequence in StreamErrors and in LinuxCNCStatus.errors, so clients can
 	// drop duplicates and notice gaps. It restarts when the server restarts.
-	Sequence      int64 `protobuf:"varint,4,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	Sequence int64 `protobuf:"varint,4,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	// The server connection to LinuxCNC whose error channel this message was
+	// read from. See ServerInfo.connection_id for what equal and different
+	// values mean. Empty from a server older than this field.
+	ConnectionId  string `protobuf:"bytes,5,opt,name=connection_id,json=connectionId,proto3" json:"connection_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2635,6 +2639,13 @@ func (x *ErrorMessage) GetSequence() int64 {
 	return 0
 }
 
+func (x *ErrorMessage) GetConnectionId() string {
+	if x != nil {
+		return x.ConnectionId
+	}
+	return ""
+}
+
 type LinuxCNCStatus struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Metadata
@@ -2657,7 +2668,12 @@ type LinuxCNCStatus struct {
 	// them out, so use ErrorMessage.sequence to tell new from already seen.
 	// Empty unless the server reads the error channel: see the server's
 	// --error-channel option.
-	Errors        []*ErrorMessage `protobuf:"bytes,20,rep,name=errors,proto3" json:"errors,omitempty"`
+	Errors []*ErrorMessage `protobuf:"bytes,20,rep,name=errors,proto3" json:"errors,omitempty"`
+	// The server connection to LinuxCNC this status was read through, taken
+	// in the same lock hold as the read. See ServerInfo.connection_id for what
+	// equal and different values mean. Empty from a server older than this
+	// field.
+	ConnectionId  string `protobuf:"bytes,21,opt,name=connection_id,json=connectionId,proto3" json:"connection_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2788,6 +2804,13 @@ func (x *LinuxCNCStatus) GetErrors() []*ErrorMessage {
 		return x.Errors
 	}
 	return nil
+}
+
+func (x *LinuxCNCStatus) GetConnectionId() string {
+	if x != nil {
+		return x.ConnectionId
+	}
+	return ""
 }
 
 // Set machine state (estop, on, off)
@@ -4952,7 +4975,19 @@ type CommandResponse struct {
 	// command refused because of a stop before any of its messages was
 	// written is true. A server older than this
 	// field never sets it.
-	NotSent       bool `protobuf:"varint,6,opt,name=not_sent,json=notSent,proto3" json:"not_sent,omitempty"`
+	NotSent bool `protobuf:"varint,6,opt,name=not_sent,json=notSent,proto3" json:"not_sent,omitempty"`
+	// From SendCommand: the server connection to LinuxCNC that took the
+	// command, set only together with linuxcnc_serial and only when the server
+	// can tell. linuxcnc_serial is then comparable with the echo_serial_number
+	// of a status with the same connection_id, and only with that. Empty
+	// whenever linuxcnc_serial is unset; also empty when the server's status
+	// turned out to belong to another LinuxCNC than the one that took the
+	// command, and for a stop written by a command helper process started for
+	// it (after the server found LinuxCNC gone, or when the previous helper had
+	// ended): such a helper opens whatever LinuxCNC runs at that moment. See
+	// ServerInfo.connection_id for what equal and different values mean.
+	// Always empty from WaitComplete and from a server older than this field.
+	ConnectionId  string `protobuf:"bytes,7,opt,name=connection_id,json=connectionId,proto3" json:"connection_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5027,6 +5062,13 @@ func (x *CommandResponse) GetNotSent() bool {
 		return x.NotSent
 	}
 	return false
+}
+
+func (x *CommandResponse) GetConnectionId() string {
+	if x != nil {
+		return x.ConnectionId
+	}
+	return ""
 }
 
 type GetStatusRequest struct {
@@ -6471,6 +6513,36 @@ type ServerInfo struct {
 	// finds an echo serial that went backwards (a LinuxCNC that started
 	// again) clears it.
 	StopsNotTaken int32 `protobuf:"varint,5,opt,name=stops_not_taken,json=stopsNotTaken,proto3" json:"stops_not_taken,omitempty"`
+	// A random value made when the server starts (one per server object; the
+	// linuxcnc-grpc command runs one per process), the same for its whole
+	// life. A different value means a different server: what a client learnt
+	// from the old one (serials, error sequences, the stops hold) does not
+	// carry over. Opaque: compare it, do not parse it. Empty from a server
+	// older than this field.
+	ServerInstance string `protobuf:"bytes,6,opt,name=server_instance,json=serverInstance,proto3" json:"server_instance,omitempty"`
+	// The server's current connection to LinuxCNC: server_instance plus a
+	// count of the connections this server has made. Empty while the server
+	// is not connected and once it has found LinuxCNC gone. It changes on
+	// every new connection, also on a reconnect to the same LinuxCNC. When
+	// LinuxCNC is restarted under a running server, the server normally finds
+	// it gone (the id becomes empty) and stops, and the next server process
+	// has a new server_instance; if the server reconnects instead, the new
+	// connection has a new id. It does not change when the server replaces a
+	// status or error channel it could not read (same LinuxCNC, same
+	// connection; the server checks LinuxCNC's shared memory before it uses
+	// the new channel).
+	//
+	// The same value is set on LinuxCNCStatus, ErrorMessage and
+	// CommandResponse. Two of them with equal, non-empty connection_id came
+	// through the same connection of the same server process, so LinuxCNC
+	// serials, echo serials and error sequences in them may be compared. Do
+	// not compare values carrying different or empty connection_ids: LinuxCNC
+	// counts serials from the start again after a restart. The id names the
+	// server's connection; it is not a check made on LinuxCNC itself, so it is
+	// only as good as the server's own detection of a restarted LinuxCNC
+	// (which makes the server stop, see the server guide). Opaque: compare it,
+	// do not parse it.
+	ConnectionId  string `protobuf:"bytes,7,opt,name=connection_id,json=connectionId,proto3" json:"connection_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6538,6 +6610,20 @@ func (x *ServerInfo) GetStopsNotTaken() int32 {
 		return x.StopsNotTaken
 	}
 	return 0
+}
+
+func (x *ServerInfo) GetServerInstance() string {
+	if x != nil {
+		return x.ServerInstance
+	}
+	return ""
+}
+
+func (x *ServerInfo) GetConnectionId() string {
+	if x != nil {
+		return x.ConnectionId
+	}
+	return ""
 }
 
 var File_linuxcnc_proto protoreflect.FileDescriptor
@@ -6734,12 +6820,13 @@ const file_linuxcnc_proto_rawDesc = "" +
 	"limitFlags\x12\x14\n" +
 	"\x05homed\x18\x02 \x03(\bR\x05homed\x12\x1d\n" +
 	"\n" +
-	"misc_error\x18\x03 \x03(\x05R\tmiscError\"\xad\x02\n" +
+	"misc_error\x18\x03 \x03(\x05R\tmiscError\"\xd2\x02\n" +
 	"\fErrorMessage\x124\n" +
 	"\x04type\x18\x01 \x01(\x0e2 .linuxcnc.ErrorMessage.ErrorTypeR\x04type\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12\x1c\n" +
 	"\ttimestamp\x18\x03 \x01(\x03R\ttimestamp\x12\x1a\n" +
-	"\bsequence\x18\x04 \x01(\x03R\bsequence\"\x92\x01\n" +
+	"\bsequence\x18\x04 \x01(\x03R\bsequence\x12#\n" +
+	"\rconnection_id\x18\x05 \x01(\tR\fconnectionId\"\x92\x01\n" +
 	"\tErrorType\x12\x1a\n" +
 	"\x16ERROR_TYPE_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eOPERATOR_ERROR\x10\x01\x12\x11\n" +
@@ -6747,7 +6834,7 @@ const file_linuxcnc_proto_rawDesc = "" +
 	"\x10OPERATOR_DISPLAY\x10\x03\x12\r\n" +
 	"\tNML_ERROR\x10\x04\x12\f\n" +
 	"\bNML_TEXT\x10\x05\x12\x0f\n" +
-	"\vNML_DISPLAY\x10\x06\"\xe2\x04\n" +
+	"\vNML_DISPLAY\x10\x06\"\x87\x05\n" +
 	"\x0eLinuxCNCStatus\x12\x1c\n" +
 	"\ttimestamp\x18\x01 \x01(\x03R\ttimestamp\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x14\n" +
@@ -6765,7 +6852,8 @@ const file_linuxcnc_proto_rawDesc = "" +
 	"\x02io\x18\x11 \x01(\v2\x12.linuxcnc.IOStatusR\x02io\x12+\n" +
 	"\x05gcode\x18\x12 \x01(\v2\x15.linuxcnc.GCodeStatusR\x05gcode\x12-\n" +
 	"\x06limits\x18\x13 \x01(\v2\x15.linuxcnc.LimitStatusR\x06limits\x12.\n" +
-	"\x06errors\x18\x14 \x03(\v2\x16.linuxcnc.ErrorMessageR\x06errors\"9\n" +
+	"\x06errors\x18\x14 \x03(\v2\x16.linuxcnc.ErrorMessageR\x06errors\x12#\n" +
+	"\rconnection_id\x18\x15 \x01(\tR\fconnectionId\"9\n" +
 	"\fStateCommand\x12)\n" +
 	"\x05state\x18\x01 \x01(\x0e2\x13.linuxcnc.TaskStateR\x05state\"5\n" +
 	"\vModeCommand\x12&\n" +
@@ -6895,14 +6983,15 @@ const file_linuxcnc_proto_rawDesc = "" +
 	"\x0etask_plan_sync\x18# \x01(\v2\x1d.linuxcnc.TaskPlanSyncCommandH\x00R\ftaskPlanSync\x12.\n" +
 	"\x05debug\x18$ \x01(\v2\x16.linuxcnc.DebugCommandH\x00R\x05debug\x12M\n" +
 	"\x10operator_message\x18% \x01(\v2 .linuxcnc.OperatorMessageCommandH\x00R\x0foperatorMessageB\t\n" +
-	"\acommand\"\x92\x02\n" +
+	"\acommand\"\xb7\x02\n" +
 	"\x0fCommandResponse\x12\x16\n" +
 	"\x06serial\x18\x01 \x01(\x05R\x06serial\x12+\n" +
 	"\x06status\x18\x02 \x01(\x0e2\x13.linuxcnc.RcsStatusR\x06status\x12#\n" +
 	"\rerror_message\x18\x03 \x01(\tR\ferrorMessage\x12,\n" +
 	"\x0flinuxcnc_serial\x18\x04 \x01(\x05H\x00R\x0elinuxcncSerial\x88\x01\x01\x12'\n" +
 	"\facknowledged\x18\x05 \x01(\bH\x01R\facknowledged\x88\x01\x01\x12\x19\n" +
-	"\bnot_sent\x18\x06 \x01(\bR\anotSentB\x12\n" +
+	"\bnot_sent\x18\x06 \x01(\bR\anotSent\x12#\n" +
+	"\rconnection_id\x18\a \x01(\tR\fconnectionIdB\x12\n" +
 	"\x10_linuxcnc_serialB\x0f\n" +
 	"\r_acknowledged\"\x12\n" +
 	"\x10GetStatusRequest\"\x89\x01\n" +
@@ -7017,14 +7106,16 @@ const file_linuxcnc_proto_rawDesc = "" +
 	"\x12nc_files_directory\x18\x19 \x01(\tR\x10ncFilesDirectory\x12-\n" +
 	"\x06joints\x18\x1e \x03(\v2\x15.linuxcnc.JointConfigR\x06joints\x12(\n" +
 	"\x04axes\x18\x1f \x03(\v2\x14.linuxcnc.AxisConfigR\x04axes\"\x16\n" +
-	"\x14GetServerInfoRequest\"\xe3\x01\n" +
+	"\x14GetServerInfoRequest\"\xb1\x02\n" +
 	"\n" +
 	"ServerInfo\x12%\n" +
 	"\x0eserver_version\x18\x01 \x01(\tR\rserverVersion\x12-\n" +
 	"\x12linuxcnc_connected\x18\x02 \x01(\bR\x11linuxcncConnected\x12)\n" +
 	"\x10linuxcnc_version\x18\x03 \x01(\tR\x0flinuxcncVersion\x12,\n" +
 	"\x12error_channel_mode\x18\x04 \x01(\tR\x10errorChannelMode\x12&\n" +
-	"\x0fstops_not_taken\x18\x05 \x01(\x05R\rstopsNotTaken*w\n" +
+	"\x0fstops_not_taken\x18\x05 \x01(\x05R\rstopsNotTaken\x12'\n" +
+	"\x0fserver_instance\x18\x06 \x01(\tR\x0eserverInstance\x12#\n" +
+	"\rconnection_id\x18\a \x01(\tR\fconnectionId*w\n" +
 	"\vInterpState\x12\x1c\n" +
 	"\x18INTERP_STATE_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vINTERP_IDLE\x10\x01\x12\x12\n" +

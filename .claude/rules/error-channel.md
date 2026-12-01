@@ -121,4 +121,7 @@ the server cannot hide its reading from the GUI; never claim it can.
   (measured: one new error channel per hold). Before this, the fake message reached StreamErrors and `status.errors`, and the
   10 s wait stalled the server (measured with a synthetic hold of the error semaphore;
   natural hits of it were 0 in every run: the task writes errors rarely).
+- Each message carries the `connection_id` of the connection whose channel it was read from
+  (stamped in `_poll_error_channel`; see "GetServerInfo", Identity, in
+  `status-and-config.md`). `sequence` is the process's and does not restart on a reconnect.
 - `LinuxCNCServiceServicer.close()` stops the reader thread.

@@ -194,6 +194,7 @@ describe('LinuxCNCService', () => {
     expect(response.status).toBe(RcsStatus.RCS_DONE);
     expect(response.acknowledged).toBe(true);
     expect(response.notSent).toBe(false);
+    expect(response.connectionId).toBe('mock-instance-1');
   });
 
   it('SendCommand answers a stop like any command', async () => {
@@ -271,6 +272,8 @@ describe('LinuxCNCService', () => {
     expect(serverInfo.linuxcncVersion).toBe('2.9.0-mock');
     expect(serverInfo.errorChannelMode).toBe('always');
     expect(serverInfo.stopsNotTaken).toBe(0);
+    expect(serverInfo.serverInstance).toBe('mock-instance');
+    expect(serverInfo.connectionId).toBe('mock-instance-1');
   });
 
   it('StreamStatus returns multiple updates', async () => {

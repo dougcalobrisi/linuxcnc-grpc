@@ -77,6 +77,9 @@ neighbouring command's serial, so a targeted WaitComplete can answer `RCS_ERROR`
 command or `RCS_DONE` for the refused one, while interpreter errors were never misattributed
 (0 of 220).
 
+`CommandResponse.connection_id` (field 7) is set with `linuxcnc_serial` when the status
+can judge the serial (see "GetServerInfo", Identity, in `status-and-config.md`).
+
 **A command LinuxCNC did not take**: when the write to the command channel fails,
 `emcSendCommand` returns before it updates the channel's serial, and the Python wrappers
 (`mdi`, `state`, ...) ignore its return value and come back normally. `command.serial` is

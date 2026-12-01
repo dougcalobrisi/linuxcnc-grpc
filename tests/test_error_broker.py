@@ -19,6 +19,7 @@ from linuxcnc_grpc.error_broker import (
     ERROR_CHANNEL_OFF,
     ERROR_CHANNEL_ON_DEMAND,
     ErrorBroker,
+    StampedErrorRead,
     auto_mode_for_display,
     display_program_name,
 )
@@ -248,6 +249,36 @@ class TestErrorBrokerBuffer:
             ErrorBroker(lambda: None, mode="sometimes")
         with pytest.raises(ValueError, match="buffer_size"):
             ErrorBroker(lambda: None, buffer_size=0)
+
+
+class TestErrorBrokerConnectionId:
+    """The poll function may name the connection a message was read through."""
+
+    def test_a_stamped_read_keeps_its_connection_id(self):
+        reads = [StampedErrorRead(11, "with an id", "instance-3"), None]
+        broker = ErrorBroker(lambda: reads.pop(0))
+
+        assert broker.read_available() == 1
+
+        (buffered,) = broker.recent(10)
+        assert (buffered.message, buffered.connection_id) == ("with an id", "instance-3")
+
+    def test_a_plain_three_part_tuple_is_not_taken_for_an_id(self):
+        """Only the servicer's StampedErrorRead carries an id; any other shape is dropped."""
+        reads = [(11, "odd", "not an id"), None]
+        broker = ErrorBroker(lambda: reads.pop(0))
+
+        assert broker.read_available() == 0
+        assert broker.recent(10) == []
+
+    def test_a_two_part_read_has_no_connection_id(self):
+        channel = FakeErrorChannel()
+        channel.post(11, "without an id")
+        broker = ErrorBroker(channel.poll)
+
+        broker.read_available()
+
+        assert broker.recent(10)[0].connection_id == ""
 
 
 class TestErrorBrokerReader:

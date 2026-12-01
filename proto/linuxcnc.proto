@@ -368,6 +368,10 @@ message ErrorMessage {
   // sequence in StreamErrors and in LinuxCNCStatus.errors, so clients can
   // drop duplicates and notice gaps. It restarts when the server restarts.
   int64 sequence = 4;
+  // The server connection to LinuxCNC whose error channel this message was
+  // read from. See ServerInfo.connection_id for what equal and different
+  // values mean. Empty from a server older than this field.
+  string connection_id = 5;
 }
 
 // ============================================================================
@@ -398,6 +402,12 @@ message LinuxCNCStatus {
   // Empty unless the server reads the error channel: see the server's
   // --error-channel option.
   repeated ErrorMessage errors = 20;
+
+  // The server connection to LinuxCNC this status was read through, taken
+  // in the same lock hold as the read. See ServerInfo.connection_id for what
+  // equal and different values mean. Empty from a server older than this
+  // field.
+  string connection_id = 21;
 }
 
 // ============================================================================
@@ -688,6 +698,18 @@ message CommandResponse {
   // written is true. A server older than this
   // field never sets it.
   bool not_sent = 6;
+  // From SendCommand: the server connection to LinuxCNC that took the
+  // command, set only together with linuxcnc_serial and only when the server
+  // can tell. linuxcnc_serial is then comparable with the echo_serial_number
+  // of a status with the same connection_id, and only with that. Empty
+  // whenever linuxcnc_serial is unset; also empty when the server's status
+  // turned out to belong to another LinuxCNC than the one that took the
+  // command, and for a stop written by a command helper process started for
+  // it (after the server found LinuxCNC gone, or when the previous helper had
+  // ended): such a helper opens whatever LinuxCNC runs at that moment. See
+  // ServerInfo.connection_id for what equal and different values mean.
+  // Always empty from WaitComplete and from a server older than this field.
+  string connection_id = 7;
 }
 
 // ============================================================================
@@ -983,4 +1005,34 @@ message ServerInfo {
   // finds an echo serial that went backwards (a LinuxCNC that started
   // again) clears it.
   int32 stops_not_taken = 5;
+  // A random value made when the server starts (one per server object; the
+  // linuxcnc-grpc command runs one per process), the same for its whole
+  // life. A different value means a different server: what a client learnt
+  // from the old one (serials, error sequences, the stops hold) does not
+  // carry over. Opaque: compare it, do not parse it. Empty from a server
+  // older than this field.
+  string server_instance = 6;
+  // The server's current connection to LinuxCNC: server_instance plus a
+  // count of the connections this server has made. Empty while the server
+  // is not connected and once it has found LinuxCNC gone. It changes on
+  // every new connection, also on a reconnect to the same LinuxCNC. When
+  // LinuxCNC is restarted under a running server, the server normally finds
+  // it gone (the id becomes empty) and stops, and the next server process
+  // has a new server_instance; if the server reconnects instead, the new
+  // connection has a new id. It does not change when the server replaces a
+  // status or error channel it could not read (same LinuxCNC, same
+  // connection; the server checks LinuxCNC's shared memory before it uses
+  // the new channel).
+  //
+  // The same value is set on LinuxCNCStatus, ErrorMessage and
+  // CommandResponse. Two of them with equal, non-empty connection_id came
+  // through the same connection of the same server process, so LinuxCNC
+  // serials, echo serials and error sequences in them may be compared. Do
+  // not compare values carrying different or empty connection_ids: LinuxCNC
+  // counts serials from the start again after a restart. The id names the
+  // server's connection; it is not a check made on LinuxCNC itself, so it is
+  // only as good as the server's own detection of a restarted LinuxCNC
+  // (which makes the server stop, see the server guide). Opaque: compare it,
+  // do not parse it.
+  string connection_id = 7;
 }

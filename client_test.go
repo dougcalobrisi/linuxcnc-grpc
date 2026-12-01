@@ -284,6 +284,9 @@ func TestSendCommandReportsAcknowledged(t *testing.T) {
 	if resp.GetNotSent() {
 		t.Errorf("an accepted command must not be marked not_sent")
 	}
+	if resp.ConnectionId != "mock-instance-1" {
+		t.Errorf("expected connection id mock-instance-1, got %q", resp.ConnectionId)
+	}
 }
 
 func TestSendCommandAnswersAStopLikeAnyCommand(t *testing.T) {
@@ -904,5 +907,11 @@ func TestClientGetServerInfo(t *testing.T) {
 	}
 	if serverInfo.StopsNotTaken != 0 {
 		t.Errorf("expected no stops not taken, got %d", serverInfo.StopsNotTaken)
+	}
+	if serverInfo.ServerInstance != "mock-instance" {
+		t.Errorf("expected server instance mock-instance, got %q", serverInfo.ServerInstance)
+	}
+	if serverInfo.ConnectionId != "mock-instance-1" {
+		t.Errorf("expected connection id mock-instance-1, got %q", serverInfo.ConnectionId)
 	}
 }

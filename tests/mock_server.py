@@ -165,6 +165,13 @@ MOCK_LINUXCNC_VERSION = "2.9.0-mock"
 # "always".
 MOCK_ERROR_CHANNEL_MODE_CONNECTED = "always"
 MOCK_ERROR_CHANNEL_MODE_NOT_CONNECTED = "auto"
+# ServerInfo.server_instance and the connection_id the mock stamps on
+# ServerInfo, statuses, error messages and dispatched commands. Fixed, so the
+# client tests can compare them; the real server's are random per process.
+# The mock never reconnects, so it has one connection (empty while it plays
+# disconnected).
+MOCK_SERVER_INSTANCE = "mock-instance"
+MOCK_CONNECTION_ID = "mock-instance-1"
 # The mock's LinuxCNC takes every command at once, so a stop is answered
 # like any command (acknowledged) and stops_not_taken is always 0.
 
@@ -477,6 +484,7 @@ class MockLinuxCNCServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             error_message="",
             linuxcnc_serial=linuxcnc_serial,
             acknowledged=True,
+            connection_id=MOCK_CONNECTION_ID,
         )
         return response
 
@@ -525,6 +533,7 @@ class MockLinuxCNCServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 message=MOCK_BUFFERED_ERROR_TEXT,
                 timestamp=MOCK_PROGRAM_MODIFIED_NS,
                 sequence=1,
+                connection_id=MOCK_CONNECTION_ID,
             )
         # The mock generates no new errors; just keep the connection alive
         while context.is_active():
@@ -616,6 +625,8 @@ class MockLinuxCNCServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 else MOCK_ERROR_CHANNEL_MODE_NOT_CONNECTED
             ),
             stops_not_taken=0,
+            server_instance=MOCK_SERVER_INSTANCE,
+            connection_id=MOCK_CONNECTION_ID if self._linuxcnc_connected else "",
         )
 
     def GetMachineConfig(self, request, context):
@@ -675,6 +686,7 @@ class MockLinuxCNCServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             timestamp=int(time.time() * 1000),
             version=MOCK_LINUXCNC_VERSION,
             debug=0,
+            connection_id=MOCK_CONNECTION_ID,
         )
 
         # Task status
