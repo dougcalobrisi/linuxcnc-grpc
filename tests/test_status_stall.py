@@ -1610,16 +1610,40 @@ class TestSemaphoreGate:
     def test_attempts_while_held_are_spaced_by_the_minimum(
         self, make_service, model, readable_semaphores, service_module
     ):
-        """A semaphore value misread as held cannot keep the status unreadable."""
+        """
+        A semaphore value misread as held cannot keep the status unreadable:
+        new channels are still tried, no closer together than the minimum.
+
+        The attempt times are the servicer's own (the `now` it records), not
+        the test's, so a slow runner can only make the test take longer, not
+        fail it; each attempt costs a read timeout.
+        """
+        minimum_spacing = 0.2
+        attempts_wanted = 3
         service = make_service()
         service._buffer_keys = dict(readable_semaphores)
-        with patch.object(service_module, "MIN_ATTEMPT_SPACING_WHILE_SEMAPHORE_HELD", 0.2):
+        replacement = service._status_replacement
+        attempt_times = []
+        original_record_attempt = replacement.record_attempt
+
+        def record_attempt(now, semaphore_read_free=False):
+            attempt_times.append((now, semaphore_read_free))
+            original_record_attempt(now, semaphore_read_free)
+
+        with patch.object(
+            service_module, "MIN_ATTEMPT_SPACING_WHILE_SEMAPHORE_HELD", minimum_spacing
+        ), patch.object(replacement, "record_attempt", record_attempt):
             model.status_semaphore_held = True
-            started = time.monotonic()
-            while time.monotonic() - started < 0.7:
+            deadline = time.monotonic() + 10
+            while len(attempt_times) < attempts_wanted and time.monotonic() < deadline:
                 get_status_or_abort(service)
 
-        assert 2 <= len(model.stats_created) - 1 <= 4
+        assert len(attempt_times) >= attempts_wanted
+        assert not any(read_free for _, read_free in attempt_times)
+        assert len(model.stats_created) - 1 == len(attempt_times)
+        times = [now for now, _ in attempt_times]
+        gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+        assert min(gaps) >= minimum_spacing
 
     def test_a_short_hold_costs_no_new_attempt_delay(
         self, make_service, model, readable_semaphores
