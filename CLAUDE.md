@@ -326,4 +326,4 @@ make docs-serve    # Downloads theme + starts live-reload server at localhost:13
 make docs-build    # Production build to docs/public/
 ```
 
-The Hugo theme (hugo-book) is downloaded at build time and gitignored. The GitHub Actions workflow (`.github/workflows/docs.yml`) builds and deploys on push to main when `docs/**` changes.
+The Hugo theme (hugo-book) is downloaded at build time and gitignored. The GitHub Actions workflow (`.github/workflows/docs.yml`) builds and deploys on push to main when `docs/**`, the workflow or the `Makefile` changes; the hugo-book theme is pinned in the `Makefile` (`HUGO_BOOK_VERSION`, `HUGO_BOOK_COMMIT`).

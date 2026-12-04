@@ -21,6 +21,11 @@ All notable changes to linuxcnc-grpc (the server and the Python, Go, Node.js and
 ### Documentation
 - The API reference explains how to tell servers and connections apart (`GetServerInfo`, "Telling servers and connections apart").
 
+### Maintainer tooling
+- `scripts/wait-for-linuxcnc.py` refuses a NaN, infinite or negative `--timeout` or `--interval` (a NaN timeout used to wait forever).
+- `scripts/publish-all.sh` refuses `--allow-dirty` together with `--tag`, so a tree with uncommitted changes is never tagged as the published release.
+- `make docs-setup` clones hugo-book v0.16.0 and checks its commit, the theme the docs workflow uses (the workflow now runs `make docs-setup`). An existing `docs/themes/hugo-book` at another commit makes it fail; remove the folder and run it again. The docs workflow also runs when the workflow file or the `Makefile` changes.
+
 ## 1.1.0-rc.1
 
 Everything in this release is additive on the wire: 1.0 clients work with a 1.1 server, and 1.1 clients work with a 1.0 server apart from the new RPCs and fields. The package version is the API version; the protos carry no version of their own and the `linuxcnc` and `hal` package names are unchanged.

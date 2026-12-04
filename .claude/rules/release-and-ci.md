@@ -33,7 +33,7 @@ All automation scripts are in the `scripts/` directory:
 | `publish-python.sh` | Publish to PyPI |
 | `publish-node.sh` | Publish to npm |
 | `publish-rust.sh` | Publish to crates.io |
-| `publish-all.sh` | Publish all packages (with confirmation). Refuses a working tree with uncommitted changes unless given `--allow-dirty`; with `--tag`, checks an existing local or remote tag first and creates the tag only if every package was published |
+| `publish-all.sh` | Publish all packages (with confirmation). Refuses a working tree with uncommitted changes unless given `--allow-dirty`; with `--tag`, checks an existing local or remote tag first and creates the tag only if every package was published. `--allow-dirty` with `--tag` is refused (exit 1, before anything else, dry run included): a dirty tree must not be tagged as what was published |
 | `sync-versions.sh` | Synchronize version across all packages, the example projects and doc examples |
 | `common.sh` | Shared helper functions sourced by other scripts |
 | `wait-for-linuxcnc.py` | Poll LinuxCNC readiness (used by e2e CI). Each attempt, and the initial `import linuxcnc` check, runs in a child process with a timeout; `--timeout` covers the whole run |

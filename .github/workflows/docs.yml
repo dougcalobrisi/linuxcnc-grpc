@@ -5,6 +5,10 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
+      # The build also reads these: the workflow itself, and the Makefile,
+      # which pins the hugo-book theme (make docs-setup).
+      - '.github/workflows/docs.yml'
+      - 'Makefile'
   workflow_dispatch:
 
 # The build job only reads the repository. Publishing rights are granted to
@@ -26,10 +30,6 @@ env:
   # hugo_<HUGO_VERSION>_checksums.txt on the Hugo release page. Change it
   # together with HUGO_VERSION.
   HUGO_SHA256: "841a5462853aefc9942e4de1e8a5d75584b6a5181941e6ad3f1d745190e03cd8"
-  # hugo-book release and the commit its tag points to. The clone is checked
-  # against the commit. This release needs Hugo 0.158 or newer.
-  HUGO_BOOK_VERSION: "v0.16.0"
-  HUGO_BOOK_COMMIT: "c3319fd7fa8fa18f8f2c3dcaa4f7193652f88b15"
 
 jobs:
   build:
@@ -45,15 +45,11 @@ jobs:
           tar -xzf "$HUGO_ARCHIVE" -C /usr/local/bin hugo
           hugo version
 
+      # The hugo-book release and its commit are pinned in the Makefile
+      # (HUGO_BOOK_VERSION, HUGO_BOOK_COMMIT). make docs-setup clones that tag
+      # and fails if it is not at that commit; local builds use the same target.
       - name: Download hugo-book theme
-        run: |
-          mkdir -p docs/themes
-          git clone --depth 1 --branch "$HUGO_BOOK_VERSION" https://github.com/alex-shpak/hugo-book.git docs/themes/hugo-book
-          ACTUAL_COMMIT=$(git -C docs/themes/hugo-book rev-parse HEAD)
-          if [ "$ACTUAL_COMMIT" != "$HUGO_BOOK_COMMIT" ]; then
-            echo "::error::hugo-book $HUGO_BOOK_VERSION is at $ACTUAL_COMMIT, expected $HUGO_BOOK_COMMIT"
-            exit 1
-          fi
+        run: make docs-setup
 
       - name: Build
         run: hugo --minify --source docs

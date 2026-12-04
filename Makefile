@@ -188,9 +188,56 @@ sync-version:
 
 # --- Documentation ---
 
-# Download Hugo theme (one-time setup)
+# hugo-book release and the commit its tag points to. This is the only copy:
+# the docs workflow (.github/workflows/docs.yml) runs `make docs-setup` too, so
+# local builds and the published site use the same theme. Change the two
+# together. This release needs Hugo 0.158 or newer.
+HUGO_BOOK_VERSION := v0.16.0
+HUGO_BOOK_COMMIT := c3319fd7fa8fa18f8f2c3dcaa4f7193652f88b15
+HUGO_BOOK_DIR := docs/themes/hugo-book
+
+# Download the Hugo theme at the pinned release and check its commit. A theme
+# directory that is already there is used only if it is at that commit and has
+# no local changes. Every failed step fails the target.
 docs-setup:
-	@test -d docs/themes/hugo-book || git clone --depth 1 https://github.com/alex-shpak/hugo-book.git docs/themes/hugo-book
+	@remove_hint="  Remove it and run make docs-setup again: rm -rf $(HUGO_BOOK_DIR)"; \
+	if [ -e "$(HUGO_BOOK_DIR)" ]; then \
+		actual_commit=$$(git -C "$(HUGO_BOOK_DIR)" rev-parse HEAD 2>/dev/null) || actual_commit="not a git checkout"; \
+		if [ "$$actual_commit" != "$(HUGO_BOOK_COMMIT)" ]; then \
+			echo "ERROR: $(HUGO_BOOK_DIR) is at $$actual_commit, expected hugo-book $(HUGO_BOOK_VERSION) ($(HUGO_BOOK_COMMIT))." >&2; \
+			echo "$$remove_hint" >&2; \
+			exit 1; \
+		fi; \
+		if ! local_changes=$$(git -C "$(HUGO_BOOK_DIR)" status --porcelain); then \
+			echo "ERROR: could not check $(HUGO_BOOK_DIR) for local changes." >&2; \
+			echo "$$remove_hint" >&2; \
+			exit 1; \
+		fi; \
+		if [ -n "$$local_changes" ]; then \
+			echo "ERROR: $(HUGO_BOOK_DIR) is at the pinned commit but has local changes:" >&2; \
+			echo "$$local_changes" >&2; \
+			echo "$$remove_hint" >&2; \
+			exit 1; \
+		fi; \
+	else \
+		mkdir -p "$$(dirname "$(HUGO_BOOK_DIR)")" || exit 1; \
+		if ! git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$(HUGO_BOOK_VERSION)" https://github.com/alex-shpak/hugo-book.git "$(HUGO_BOOK_DIR)"; then \
+			echo "ERROR: could not clone hugo-book $(HUGO_BOOK_VERSION) into $(HUGO_BOOK_DIR)." >&2; \
+			rm -rf "$(HUGO_BOOK_DIR)"; \
+			exit 1; \
+		fi; \
+		if ! actual_commit=$$(git -C "$(HUGO_BOOK_DIR)" rev-parse HEAD); then \
+			echo "ERROR: could not read the commit of $(HUGO_BOOK_DIR); the clone was removed." >&2; \
+			rm -rf "$(HUGO_BOOK_DIR)"; \
+			exit 1; \
+		fi; \
+		if [ "$$actual_commit" != "$(HUGO_BOOK_COMMIT)" ]; then \
+			echo "ERROR: hugo-book $(HUGO_BOOK_VERSION) is at $$actual_commit, expected $(HUGO_BOOK_COMMIT); the clone was removed." >&2; \
+			rm -rf "$(HUGO_BOOK_DIR)"; \
+			exit 1; \
+		fi; \
+		echo "hugo-book $(HUGO_BOOK_VERSION) ($(HUGO_BOOK_COMMIT)) in $(HUGO_BOOK_DIR)"; \
+	fi
 
 # Serve docs locally with live reload
 docs-serve: docs-setup

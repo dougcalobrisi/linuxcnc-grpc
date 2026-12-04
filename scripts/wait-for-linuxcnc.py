@@ -13,6 +13,7 @@ process would never succeed once the first attempt had come too early.
 """
 
 import argparse
+import math
 import subprocess
 import sys
 import time
@@ -25,6 +26,38 @@ PROBE_CODE = (
     "print(status.task_state, status.interp_state)\n"
 )
 PROBE_TIMEOUT_SECONDS = 10.0
+
+
+def check_seconds(name: str, value: float) -> float:
+    """Return value if it is a usable number of seconds, else raise ValueError.
+
+    NaN and infinity are refused: with a NaN timeout every "time left" comparison
+    is false, so the wait would never end; an infinite one never ends by design.
+    A negative value is refused too (time.sleep() and subprocess timeouts reject it).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number of seconds, not {value!r}")
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number of seconds, not {value!r}")
+    if value < 0:
+        raise ValueError(f"{name} must not be negative, not {value!r}")
+    return float(value)
+
+
+def seconds_argument(name: str):
+    """argparse type for --timeout and --interval: the same check as check_seconds."""
+
+    def parse_seconds(text: str) -> float:
+        try:
+            value = float(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+        try:
+            return check_seconds(name, value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+
+    return parse_seconds
 
 
 def probe_linuxcnc(probe_timeout: float = PROBE_TIMEOUT_SECONDS) -> tuple[int, int]:
@@ -56,7 +89,11 @@ def wait_for_linuxcnc(timeout: float = 60.0, interval: float = 0.5) -> bool:
     a deadline for the whole call: no child process is given more than the
     time left, the wait between attempts stops at the deadline, and an answer
     that arrives after the deadline does not count as ready.
+
+    Raises ValueError if timeout or interval is NaN, infinite or negative.
     """
+    timeout = check_seconds("timeout", timeout)
+    interval = check_seconds("interval", interval)
     # The clock starts here, so the module check counts towards the timeout.
     start = time.monotonic()
     deadline = start + timeout
@@ -140,13 +177,13 @@ def main():
     parser = argparse.ArgumentParser(description="Wait for LinuxCNC to be ready")
     parser.add_argument(
         "--timeout",
-        type=float,
+        type=seconds_argument("--timeout"),
         default=60.0,
         help="Maximum seconds to wait (default: 60)",
     )
     parser.add_argument(
         "--interval",
-        type=float,
+        type=seconds_argument("--interval"),
         default=0.5,
         help="Seconds between poll attempts (default: 0.5)",
     )

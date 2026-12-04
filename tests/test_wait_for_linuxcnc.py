@@ -215,3 +215,62 @@ class TestWaitForLinuxCNCScript:
 
         assert became_ready is False
         assert sleep_durations == []
+
+
+class TestWaitForLinuxCNCArguments:
+    """NaN, infinite and negative --timeout/--interval are refused, on the command line
+    and by wait_for_linuxcnc() itself. A NaN timeout used to make the wait endless."""
+
+    @pytest.fixture
+    def wait_script(self):
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "wait-for-linuxcnc.py"
+        script_spec = importlib.util.spec_from_file_location("wait_for_linuxcnc_script", script_path)
+        script_module = importlib.util.module_from_spec(script_spec)
+        script_spec.loader.exec_module(script_module)
+        return script_module
+
+    @staticmethod
+    def _children_must_not_start(command, **run_arguments):
+        raise AssertionError(f"no child process may start, but {command!r} did")
+
+    @pytest.mark.parametrize("bad_seconds", [float("nan"), float("inf"), float("-inf"), -1.0])
+    @pytest.mark.parametrize("argument_name", ["timeout", "interval"])
+    def test_the_function_refuses_unusable_seconds(self, wait_script, argument_name, bad_seconds):
+        fake_subprocess = SimpleNamespace(
+            run=self._children_must_not_start, TimeoutExpired=subprocess.TimeoutExpired
+        )
+        arguments = {"timeout": 1.0, "interval": 0.5, argument_name: bad_seconds}
+        with patch.object(wait_script, "subprocess", fake_subprocess), \
+                pytest.raises(ValueError, match=argument_name):
+            wait_script.wait_for_linuxcnc(**arguments)
+
+    @pytest.mark.parametrize("bad_text", ["nan", "NaN", "inf", "-inf", "infinity", "-1", "soon"])
+    @pytest.mark.parametrize("option", ["--timeout", "--interval"])
+    def test_the_command_line_refuses_unusable_seconds(self, wait_script, option, bad_text, capsys):
+        fake_subprocess = SimpleNamespace(
+            run=self._children_must_not_start, TimeoutExpired=subprocess.TimeoutExpired
+        )
+        with patch.object(wait_script, "subprocess", fake_subprocess), \
+                patch.object(wait_script.sys, "argv", ["wait-for-linuxcnc.py", option, bad_text]), \
+                pytest.raises(SystemExit) as exit_info:
+            wait_script.main()
+
+        # argparse's usage error: exit status 2 and the option named on stderr.
+        assert exit_info.value.code == 2
+        assert option in capsys.readouterr().err
+
+    def test_finite_seconds_from_the_command_line_reach_the_function(self, wait_script):
+        received_arguments = {}
+
+        def recording_wait(**arguments):
+            received_arguments.update(arguments)
+            return True
+
+        with patch.object(wait_script, "wait_for_linuxcnc", recording_wait), \
+                patch.object(wait_script.sys, "argv",
+                             ["wait-for-linuxcnc.py", "--timeout", "2.5", "--interval", "0"]), \
+                pytest.raises(SystemExit) as exit_info:
+            wait_script.main()
+
+        assert exit_info.value.code == 0
+        assert received_arguments == {"timeout": 2.5, "interval": 0.0}
