@@ -23,7 +23,7 @@ Claude Code ──MCP/stdio──▶ linuxcnc-mcp ──gRPC (SSH tunnel)──�
 ## Safety model
 - **Read-only by default.** Control tiers (`operate`, `full`) are opt-in, and in Claude Code, by default, every control call asks for approval.
 - **Software stops** (`estop`, `abort`, `pause`, `jog_stop`) bypass queued writes. The physical e-stop is still the only real e-stop.
-- **This server has no authentication or TLS yet.** Bind it to `127.0.0.1` and use an SSH tunnel (see [Server]({{< ref "server" >}})).
+- **By default this server has no authentication or TLS.** Bind it to `127.0.0.1` and use an SSH tunnel, or start it with a token and TLS (see [Security Considerations]({{< ref "server#security-considerations" >}})).
 
 ## How linuxcnc-mcp uses this API
 - **Completion is detected by polling `GetStatus`.** It snapshots `task.echo_serial_number` before sending and waits for it to advance, never comparing it with `CommandResponse.serial`. It never calls `WaitComplete`.

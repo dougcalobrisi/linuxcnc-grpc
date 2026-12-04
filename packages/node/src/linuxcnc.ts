@@ -1876,6 +1876,19 @@ export interface ServerInfo {
    * do not parse it.
    */
   connectionId: string;
+  /**
+   * Whether this server requires a token ('authorization: Bearer <token>'
+   * metadata) on every call but the health service's (--token-file). A
+   * client only sees true here when it sent the right token, since the
+   * call is refused with UNAUTHENTICATED otherwise. False from a server
+   * older than this field.
+   */
+  authRequired: boolean;
+  /**
+   * Whether this server's port is served with TLS (--tls-cert and
+   * --tls-key). False from a server older than this field.
+   */
+  tls: boolean;
 }
 
 function createBasePosition(): Position {
@@ -10588,6 +10601,8 @@ function createBaseServerInfo(): ServerInfo {
     stopsNotTaken: 0,
     serverInstance: "",
     connectionId: "",
+    authRequired: false,
+    tls: false,
   };
 }
 
@@ -10613,6 +10628,12 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     }
     if (message.connectionId !== "") {
       writer.uint32(58).string(message.connectionId);
+    }
+    if (message.authRequired !== false) {
+      writer.uint32(64).bool(message.authRequired);
+    }
+    if (message.tls !== false) {
+      writer.uint32(72).bool(message.tls);
     }
     return writer;
   },
@@ -10680,6 +10701,22 @@ export const ServerInfo: MessageFns<ServerInfo> = {
           message.connectionId = reader.string();
           continue;
         }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.authRequired = reader.bool();
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.tls = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -10698,6 +10735,8 @@ export const ServerInfo: MessageFns<ServerInfo> = {
       stopsNotTaken: isSet(object.stopsNotTaken) ? globalThis.Number(object.stopsNotTaken) : 0,
       serverInstance: isSet(object.serverInstance) ? globalThis.String(object.serverInstance) : "",
       connectionId: isSet(object.connectionId) ? globalThis.String(object.connectionId) : "",
+      authRequired: isSet(object.authRequired) ? globalThis.Boolean(object.authRequired) : false,
+      tls: isSet(object.tls) ? globalThis.Boolean(object.tls) : false,
     };
   },
 
@@ -10724,6 +10763,12 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     if (message.connectionId !== "") {
       obj.connectionId = message.connectionId;
     }
+    if (message.authRequired !== false) {
+      obj.authRequired = message.authRequired;
+    }
+    if (message.tls !== false) {
+      obj.tls = message.tls;
+    }
     return obj;
   },
 
@@ -10739,6 +10784,8 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     message.stopsNotTaken = object.stopsNotTaken ?? 0;
     message.serverInstance = object.serverInstance ?? "";
     message.connectionId = object.connectionId ?? "";
+    message.authRequired = object.authRequired ?? false;
+    message.tls = object.tls ?? false;
     return message;
   },
 };

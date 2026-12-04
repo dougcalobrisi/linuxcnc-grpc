@@ -32,10 +32,12 @@ uv pip install linuxcnc-grpc
 linuxcnc-grpc --host 0.0.0.0 --port 50051
 ```
 
-> **Security warning:** the server has no authentication and no TLS. Anyone
-> who can reach the port can command the machine. Bind to `127.0.0.1` and
-> connect through an SSH tunnel (`ssh -N -L 50051:127.0.0.1:50051 user@cnc-machine`),
-> or use `--host 0.0.0.0` only on a trusted LAN. See
+> **Security warning:** by default the server has no authentication and no
+> TLS. Anyone who can reach the port can command the machine. On a network,
+> start it with a token and TLS (`--token-file`, `--tls-cert`, `--tls-key`);
+> otherwise bind to `127.0.0.1` and connect through an SSH tunnel
+> (`ssh -N -L 50051:127.0.0.1:50051 user@cnc-machine`), or use `--host 0.0.0.0`
+> without them only on a trusted LAN. See
 > [Security Considerations](https://doug.sh/docs/linuxcnc-grpc/server/#security-considerations).
 
 The server can start before LinuxCNC: it waits, reports `NOT_SERVING` on the gRPC health service and answers `UNAVAILABLE` on the RPCs that need LinuxCNC until it is up (`GetServerInfo`, `UploadFile`, `ListFiles`, `ReadFile`, `DeleteFile` and the HAL service work meanwhile). Pass `--require-linuxcnc` to make it exit instead.
@@ -180,36 +182,39 @@ linuxcnc-grpc --host 0.0.0.0 --nc-files /path/to/nc_files
 
 ## Safety Warning
 
-This server provides remote control of CNC machinery, and it has **no
-authentication and no TLS**: anyone who can reach the port can command the
-machine. Ensure proper safety measures:
+This server provides remote control of CNC machinery, and by default it has
+**no authentication and no TLS**: anyone who can reach the port can command
+the machine. Ensure proper safety measures:
 
-- Bind to localhost (`--host 127.0.0.1`) and connect through an SSH tunnel:
+- On a network, require a token and use TLS (`--token-file`, `--tls-cert`,
+  `--tls-key`; see
+  [Security Considerations](https://doug.sh/docs/linuxcnc-grpc/server/#security-considerations))
+- Or bind to localhost (`--host 127.0.0.1`) and connect through an SSH tunnel:
   `ssh -N -L 50051:127.0.0.1:50051 user@cnc-machine`
-- Otherwise use `--host 0.0.0.0` only on a trusted, isolated LAN, never on a
-  shared network or the internet
+- Without either, use `--host 0.0.0.0` only on a trusted, isolated LAN, never
+  on a shared network or the internet
 - Never leave machines unattended during remote operation
 - Verify E-stop and safety systems are functional
 
 ## Production Deployment
 
-The packaged server does not enable TLS; the SSH tunnel above is the supported
-way to secure it. If you embed the servicers in your own server, you can add
-TLS yourself:
+Start the server with a token and TLS:
 
-```python
-# Server with TLS
-credentials = grpc.ssl_server_credentials([(private_key, certificate)])
-server.add_secure_port('[::]:50051', credentials)
+```bash
+linuxcnc-grpc --host 0.0.0.0 --token-file /etc/linuxcnc-grpc/token \
+    --tls-cert /etc/linuxcnc-grpc/server.pem --tls-key /etc/linuxcnc-grpc/server.key
 ```
 
 ```python
-# Client with TLS
-credentials = grpc.ssl_channel_credentials(root_certificates)
-channel = grpc.secure_channel('your-machine:50051', credentials)
+# Client: trust the CA that signed the server's certificate, send the token
+credentials = grpc.composite_channel_credentials(
+    grpc.ssl_channel_credentials(open("ca.pem", "rb").read()),
+    grpc.access_token_call_credentials(open("token").read().strip()),
+)
+channel = grpc.secure_channel("cnc-machine:50051", credentials)
 ```
 
-See [Server Configuration](https://doug.sh/docs/linuxcnc-grpc/server/#security-considerations) for complete TLS setup instructions.
+See [Security Considerations](https://doug.sh/docs/linuxcnc-grpc/server/#security-considerations) for making the token and certificates, and [Getting Started](https://doug.sh/docs/linuxcnc-grpc/getting-started/#connecting-with-a-token-and-tls) for every language.
 
 ## Development
 

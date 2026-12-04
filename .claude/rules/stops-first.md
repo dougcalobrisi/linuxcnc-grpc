@@ -204,7 +204,8 @@ by `SIGSTOP` where it says so; raw output and scripts are not in the repository.
   the request is read and cannot tell a stop from another `SendCommand`; the pool's queue is
   first come first served; and a command refused over the limit still takes a pool thread for
   the moment its refusal takes. A client that sends `SendCommand` faster than they are refused
-  (there is no authentication) fills that queue, and a stop sent then waits behind it before
+  (any client without `--token-file`; with it, only one that holds the token, since
+  `TokenInterceptor` turns the others away before the request is read) fills that queue, and a stop sent then waits behind it before
   its handler runs. And a status read that waits for a held buffer stops the whole process,
   both pools included. Both pools are `ShutdownTolerantExecutor`s (`new_command_pool`,
   `new_general_pool`): `create_server`'s stop wrapper shuts them down only after the

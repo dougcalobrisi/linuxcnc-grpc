@@ -27,6 +27,7 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── command_helper_process.py  # The child process (run as a script, owns linuxcnc.command())
 │   ├── command_scheduler.py   # Whose message goes to LinuxCNC next: stops first, the hold after a stop
 │   ├── call_budget.py         # SendCommand's own thread pool, the command limit, the stream cap
+│   ├── auth.py                # Optional token (TokenInterceptor, the token file) and TLS credentials
 │   ├── linuxcnc_instance.py   # /proc readers: is the LinuxCNC this process attached to still there?
 │   ├── nml_file.py            # The one NML file parser; the private copy with short read timeouts
 │   └── hal_service.py, hal_mapper.py  # HalService
@@ -66,6 +67,7 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── test_stop_priority.py  # Stops first in the servicer: refusals, the hold, answers, no status read on a stop's way
 │   ├── test_command_scheduler.py  # The command scheduler on its own
 │   ├── test_call_budget.py    # The worker budget, the long-lived call cap, the command pool router
+│   ├── test_auth.py           # Token file, TokenInterceptor in the real pipeline, TLS, startup warnings
 │   ├── test_linuxcnc_instance.py  # The /proc readers, with made-up /proc content
 │   ├── test_status_stall.py   # Status/error buffer held by a stopped task: NML copy, replacement, RPCs
 │   ├── test_server_options.py # Server-level gRPC options
@@ -195,10 +197,18 @@ Each is stated in full, with the measurements behind it, in the file named.
 - **Keep until 2.0:** the deprecated `AutoCommand` (`commands.md`) and the TypeScript type
   (`number`) of 64-bit fields (`proto-generation.md`).
 - **Dependencies:** never a full re-resolve; one package at a time (`release-and-ci.md`).
-- **Docs must keep stating** that the server has no authentication or TLS (Security, below).
-
-**Security**: the server has no authentication or TLS. Docs tell users to bind to
-`127.0.0.1` and use an SSH tunnel, or to run only on a trusted LAN (`docs/content/server.md`).
+- **Security (`auth.py`, `docs/content/server.md` "Security Considerations").** A token
+  (`--token-file` / `LINUXCNC_GRPC_TOKEN_FILE`) and TLS (`--tls-cert` with `--tls-key`) are
+  optional and independent; without them the server has no authentication or encryption,
+  and docs must keep saying so wherever they tell users how to bind it. The token is read
+  once from a private file (checked on descriptors, never through a symbolic link); there
+  is no option that takes its value, and it never appears in a log line, an error or an
+  answer. `TokenInterceptor` comes right after `CommandPoolRouter` (so a refused
+  `SendCommand` stays in the command pool) and before `LongLivedCallBudget` (so a refused
+  stream is never counted); it exempts only `grpc.health.v1`, compares in constant time,
+  reads nothing but the metadata and calls nothing, so it adds nothing to a stop's way. A
+  non-loopback bind without a token or without TLS is warned about at startup, never
+  refused (the owner's decision). `tests/test_auth.py`.
 
 ## Development Setup
 

@@ -327,6 +327,101 @@ the server's NC files directory, and `ResolveFile` tells you whether a name is
 the program LinuxCNC has loaded. See
 [File Management](api-reference.md#file-management).
 
+## Connecting with a token and TLS
+
+A server started with `--token-file` refuses every call (except health
+checks) that does not carry `authorization: Bearer <token>`, with
+`UNAUTHENTICATED`; one started with `--tls-cert` and `--tls-key` needs a TLS
+connection. Both are optional and independent (see
+[Security Considerations](server.md#security-considerations)). Below, `token`
+is the server's token file and `ca.pem` the CA that signed its certificate;
+connect by a name or address the certificate lists. The examples in
+`examples/` connect without either: add these lines to use them against such
+a server.
+
+{{%  tabs "token-tls"  %}}
+{{%  tab "Python"  %}}
+```python
+import grpc
+from linuxcnc_pb import linuxcnc_pb2_grpc
+
+token = open("token").read().strip()
+credentials = grpc.composite_channel_credentials(
+    grpc.ssl_channel_credentials(root_certificates=open("ca.pem", "rb").read()),
+    grpc.access_token_call_credentials(token),  # sends "authorization: Bearer <token>"
+)
+channel = grpc.secure_channel("cnc-machine:50051", credentials)
+stub = linuxcnc_pb2_grpc.LinuxCNCServiceStub(channel)
+
+# A token without TLS (an SSH tunnel): grpc only sends call credentials over
+# TLS, so pass the metadata on each call instead.
+# stub.GetStatus(request, metadata=(("authorization", f"Bearer {token}"),))
+```
+{{%  /tab  %}}
+{{%  tab "Go"  %}}
+```go
+token, err := linuxcnc.ReadTokenFile("token")
+if err != nil {
+    log.Fatal(err)
+}
+// useTLS true with "ca.pem"; false (plain TCP) for an SSH tunnel.
+opts, err := linuxcnc.DialOptions(token, true, "ca.pem")
+if err != nil {
+    log.Fatal(err)
+}
+client, err := linuxcnc.NewClient("cnc-machine:50051", opts...)
+```
+{{%  /tab  %}}
+{{%  tab "Node.js / TypeScript"  %}}
+```typescript
+import * as fs from "fs";
+import * as grpc from "@grpc/grpc-js";
+import { LinuxCNCServiceClient } from "linuxcnc-grpc";
+
+const token = fs.readFileSync("token", "utf8").trim();
+const withToken = grpc.credentials.createFromMetadataGenerator((_params, callback) => {
+  const metadata = new grpc.Metadata();
+  metadata.add("authorization", `Bearer ${token}`);
+  callback(null, metadata);
+});
+const client = new LinuxCNCServiceClient(
+  "cnc-machine:50051",
+  grpc.credentials.combineChannelCredentials(
+    grpc.credentials.createSsl(fs.readFileSync("ca.pem")),
+    withToken,
+  ),
+);
+// A token without TLS (an SSH tunnel): grpc-js only sends call credentials
+// over TLS, so pass a grpc.Metadata with "authorization" on each call instead.
+```
+{{%  /tab  %}}
+{{%  tab "Rust"  %}}
+```rust
+// Cargo.toml: tonic = { version = "0.12", features = ["tls"] }
+use linuxcnc_grpc::linuxcnc::linux_cnc_service_client::LinuxCncServiceClient;
+use tonic::metadata::MetadataValue;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig};
+use tonic::Request;
+
+let tls = ClientTlsConfig::new()
+    .ca_certificate(Certificate::from_pem(std::fs::read("ca.pem")?))
+    .domain_name("cnc-machine");
+let channel = Channel::from_static("https://cnc-machine:50051")
+    .tls_config(tls)?
+    .connect()
+    .await?;
+let token: MetadataValue<_> =
+    format!("Bearer {}", std::fs::read_to_string("token")?.trim()).parse()?;
+let mut client = LinuxCncServiceClient::with_interceptor(channel, move |mut request: Request<()>| {
+    request.metadata_mut().insert("authorization", token.clone());
+    Ok(request)
+});
+// Without TLS: Channel::from_static("http://localhost:50051").connect() and
+// the same interceptor.
+```
+{{%  /tab  %}}
+{{%  /tabs  %}}
+
 ## Error Handling
 
 All gRPC calls can raise `grpc.RpcError`. Common status codes:
@@ -334,6 +429,7 @@ All gRPC calls can raise `grpc.RpcError`. Common status codes:
 | Code | Meaning |
 |------|---------|
 | `UNAVAILABLE` | Server not reachable, or the server is running but LinuxCNC is not (it connects by itself when LinuxCNC starts; `GetServerInfo` tells the two apart), LinuxCNC's status cannot be read right now, the server is stopping after its LinuxCNC went away, or LinuxCNC raised an error while the server read its status. The `linuxcnc-grpc-reason` trailing metadata may or may not be there. The server sets it for LinuxCNC not connected (`not-connected`), status not readable (`status-unreadable`) and LinuxCNC gone (`linuxcnc-gone`); see the [API reference](api-reference.md#linuxcncservice). A LinuxCNC error during a status read comes without it (message `LinuxCNC unavailable: ...`), and a failure of the connection itself (server down, network) never carries it, so a missing entry does not by itself mean the server was not reached |
+| `UNAUTHENTICATED` | The server requires a token and the call carried none or a wrong one (trailing metadata `linuxcnc-grpc-reason: unauthenticated`); see [Connecting with a token and TLS](#connecting-with-a-token-and-tls) |
 | `UNIMPLEMENTED` | The server is older than the RPC, for example `GetServerInfo` on a 1.0 server |
 | `INVALID_ARGUMENT` | A file RPC was given a bad argument: a file name outside the NC files directory, an empty name, empty or too large upload content |
 | `NOT_FOUND` | A file that does not exist |
@@ -363,6 +459,6 @@ except grpc.RpcError as e:
 
 ## Next Steps
 
-- [Server Configuration](server.md) - Auto-start, TLS, and advanced setup
+- [Server Configuration](server.md) - Auto-start, token, TLS, and advanced setup
 - [API Reference](api-reference.md) - Complete API documentation
 - [Examples Guide](examples.md) - Detailed example walkthroughs

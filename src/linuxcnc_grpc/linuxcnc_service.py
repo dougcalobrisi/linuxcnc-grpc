@@ -768,6 +768,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         command_helper: bool = False,
         status_read_timeout: float | None = nml_file.DEFAULT_STATUS_READ_TIMEOUT,
         max_concurrent_commands: int | None = None,
+        auth_required: bool = False,
+        tls: bool = False,
     ):
         """
         Initialize the service with real LinuxCNC connection.
@@ -820,6 +822,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 create_server sets it below its worker count, so that
                 these commands alone cannot take every thread (streams are
                 not counted). None (the default here) sets no limit.
+            auth_required, tls: What GetServerInfo reports about the
+                server's token and TLS; create_server enforces both.
 
         Raises:
             Exception: If require_linuxcnc is True and LinuxCNC is not
@@ -908,6 +912,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         # Commands that do not only stop things, from SendCommand's start
         # to its end, and the most allowed (None: no limit).
         self._max_concurrent_commands = max_concurrent_commands
+        self._auth_required = auth_required
+        self._tls = tls
         self._commands_in_progress = 0
         self._commands_in_progress_lock = threading.Lock()
         self._uses_command_helper = command_helper
@@ -5567,6 +5573,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             # One attribute read, no lock; empty while not connected and once
             # LinuxCNC is gone, like linuxcnc_connected.
             connection_id=self._connection_identity if linuxcnc_connected else "",
+            auth_required=self._auth_required,
+            tls=self._tls,
         )
 
     # =========================================================================
