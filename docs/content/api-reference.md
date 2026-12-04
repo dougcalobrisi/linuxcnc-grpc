@@ -100,6 +100,12 @@ except grpc.RpcError as error:
         ...  # LinuxCNC's task is stopped; ask again shortly
 ```
 
+Not every `UNAVAILABLE` from the server carries an entry: when LinuxCNC's
+Python module raises an error during a status read in `GetStatus`,
+`StreamStatus`, `ResolveFile` or `GetMachineConfig` (rare), the answer is
+`UNAVAILABLE` with the message `LinuxCNC unavailable: ...` and no entry. An
+`UNAVAILABLE` of the connection to the server never has one.
+
 ### GetStatus
 
 Get the current machine status.
@@ -207,7 +213,7 @@ rpc SendCommand(LinuxCNCCommand) returns (CommandResponse)
 | `status` | RcsStatus | `RCS_DONE` if the command was dispatched (a stop is answered the same way, once its LinuxCNC call has returned). `RCS_ERROR` if the server rejected it, refused it because of a stop (see [Stops](#stops)), a LinuxCNC call failed, LinuxCNC did not take the command or the server's command helper process was lost with it; a command made of several LinuxCNC messages may then be partly sent (see [`RCS_ERROR` from `SendCommand`](server.md#rcs_error-from-sendcommand)) |
 | `error_message` | string | Error details if status is RCS_ERROR |
 | `linuxcnc_serial` | optional int32 | LinuxCNC's own serial for the command. Set when the command was dispatched. It identifies the command LinuxCNC was given; it is not proof that the task received it or finished it. Pass it to [WaitComplete](#waitcomplete), or compare it with `task.echo_serial_number` in the status, to follow the command and confirm it (see [Command and Error Semantics](server.md#linuxcnc_serial-identifies-the-command-to-linuxcnc)). For a command sent as several LinuxCNC messages it is the serial of the last one LinuxCNC took. Unset whenever `status` is `RCS_ERROR` (also when part of the command was sent) |
-| `acknowledged` | optional bool | What a good status read made after the send returned showed. `true`: the task had echoed `linuxcnc_serial`. `false`: the command was written to LinuxCNC's command queue, but the task had not echoed it (LinuxCNC's own wait of about 5 seconds ran out), so the task is not answering; the command is not withdrawn and runs when the task runs again, unless that LinuxCNC is shut down or restarted meanwhile. Unset when nothing was dispatched, when no good status read was made after the send (the status could not be read), when the server reconnected to LinuxCNC between the send and the read, when the server's status turned out to belong to another LinuxCNC than the one that took the command (the server then stops, see [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)), and from a 1.0 server. It does not change `status`. For a command sent as several LinuxCNC messages it describes the last one. See [A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond) |
+| `acknowledged` | optional bool | What a good status read made after the send returned showed. `true`: the task had echoed `linuxcnc_serial`. `false`: the command was written to LinuxCNC's command queue, but the task had not echoed it (LinuxCNC's own wait of about 5 seconds ran out), so the task is not answering; the command is not withdrawn and runs when the task runs again, unless that LinuxCNC is shut down or restarted meanwhile. Unset when nothing was dispatched, for a stop whose own status read could not get the state lock at once (a stop never waits for a status read; the hold it adds is kept and later status reads can release it), when no good status read was made after the send (the status could not be read), when the server reconnected to LinuxCNC between the send and the read, when the server's status turned out to belong to another LinuxCNC than the one that took the command (the server then stops, see [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)), and from a 1.0 server. It does not change `status`. For a command sent as several LinuxCNC messages it describes the last one. See [A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond) |
 | `not_sent` | bool | With `RCS_ERROR`: `true` when the server is certain nothing was written to LinuxCNC for this request (it rejected the request, dropped it while it waited its turn, refused it because of a stop or because too many commands were waiting, could not start its command helper, the connection or helper kept changing while it waited, or LinuxCNC took none of its messages), so sending it again cannot run it twice. `false` means the server cannot rule out that something was written (a failure during a send, a command of several messages that failed part-way or was cut short by a stop, the command helper lost with the command, or a reply from it without a usable serial), and is what a 1.0 server always sends |
 | `connection_id` | string | The server connection to LinuxCNC that took the command, set only together with `linuxcnc_serial` and only when the server can name it. Empty whenever `linuxcnc_serial` is unset; also empty when the server's status turned out to belong to another LinuxCNC than the one that took the command, and for a stop written by a command helper the server has not yet checked against its connection: one started for the stop (after the server found LinuxCNC gone, or when the previous helper had ended), or one started to replace a helper that ended, before the server's next check of LinuxCNC's shared memory. Such a helper opens whatever LinuxCNC runs at that moment. Always empty from `WaitComplete`. See [Telling servers and connections apart](#telling-servers-and-connections-apart) |
 
@@ -344,7 +350,10 @@ that fails a check gets `RCS_ERROR` with the reason in `error_message`, has no
   override, brake, `set_limit` and `override_config` commands must exist on
   the machine. Joints are counted as the machine has them
   (`trajectory.joints`) and spindles likewise (`trajectory.spindles`), which is
-  also how many entries `joints` and `spindles` have in the status. A
+  also how many entries `joints` and `spindles` have in the status. An axis
+  number is checked against the status's 9 axis slots (0 = X … 8 = W), not
+  against the configured axes (`axis_mask`): an axis the configuration does
+  not have is passed to LinuxCNC, which decides what to do with it. A
   negative number is rejected, except `-1` for home and unhome, which means
   all joints. A command made of several messages (`set_limit`,
   `override_config`) is checked completely before the first one is sent.
@@ -490,13 +499,31 @@ rpc WaitComplete(WaitCompleteRequest) returns (CommandResponse)
 |--------|---------|
 | `RCS_DONE` | The command finished |
 | `RCS_ERROR` | The command failed, or LinuxCNC could not be read (`error_message` then carries the error) |
-| `RCS_EXEC` | The timeout expired and the command is still running |
+| `RCS_EXEC` | The wait ended (timeout, or the client went away) before the server saw the command finish. It is not proof that the command is still running: it may have finished just after the last status read, or the status could not be read |
 
-The server polls status while it waits and does not block other RPCs, so a
-command such as an estop can be sent while a `WaitComplete` is in progress.
-The timeout also covers the time the call itself spends waiting for the
-server's internal lock: if another RPC holds the lock past the deadline, the
-answer is `RCS_EXEC`, as for any timeout.
+The server polls status while it waits and holds no lock that a stop needs,
+so a command such as an estop can be sent while a `WaitComplete` is in
+progress (`SendCommand` runs in a thread pool of its own). One delay remains,
+shared with every status read: while a read waits for a status buffer that
+LinuxCNC's task holds, LinuxCNC's Python module keeps the whole server
+process from running, stops included, for up to the status read timeout (see
+[Stops go first](server.md#stops-go-first)). A wait is not free
+for the other RPCs, though: it occupies one of the general pool's worker
+threads, counted against the limit of streams and `WaitComplete` calls (26
+with the default 32 workers), and each poll takes the server's state lock
+for one status read, which `GetStatus`, `GetMachineConfig` and `ResolveFile`
+also need.
+
+The timeout bounds the waiting, including the time spent waiting for that
+lock: if another RPC holds the lock past the deadline, the answer is
+`RCS_EXEC`, as for any timeout. It is not a hard limit on the whole call: a
+status read already under way when the deadline passes is finished first.
+Its wait for a held buffer is bounded by the status read timeout (0.1 s by
+default, `--status-read-timeout`), but a read that times out can be followed
+at once by a try with a new status channel, which can wait again. With
+`--status-read-timeout off`, or when the server could not make its private
+copy of LinuxCNC's NML file, the wait is the one in LinuxCNC's own NML file
+(10 s in the stock file).
 
 A wait without `linuxcnc_serial` that arrives while a command is still being
 sent (its `SendCommand` waiting for a task that does not respond, say) waits
@@ -532,7 +559,8 @@ server reconnect.
 
 If LinuxCNC has already moved on to a later command, or the server has no
 command to wait for (nothing sent yet, or it reconnected to LinuxCNC), the
-result is `RCS_DONE` immediately. A wait that names a `linuxcnc_serial` is
+result is `RCS_DONE` immediately; with no command to wait for, the status is
+not read, so a status that cannot be read does not change that answer. A wait that names a `linuxcnc_serial` is
 stricter in one respect: a reconnect during the wait makes it return
 `RCS_ERROR`, not `RCS_DONE`. It checks only the number, though: a serial from
 an earlier connection is accepted again once the current connection has
@@ -708,6 +736,7 @@ rpc StreamErrors(StreamErrorsRequest) returns (stream ErrorMessage)
 |------|-----------|
 | `FAILED_PRECONDITION` | The server runs with `--error-channel off` |
 | `UNAVAILABLE` | The server is not connected to LinuxCNC, or its LinuxCNC is gone (see the top of this page) |
+| `INTERNAL` | The stream failed with an unexpected I/O error on the server (`Stream failed: ...`, naming the error) |
 | `RESOURCE_EXHAUSTED` | The server's limit of streams and `WaitComplete` calls in progress is reached (26 with the default 32 workers; see [Thread Pool](server.md#thread-pool)). Try again when one has ended |
 
 **Example (Python):**
@@ -747,7 +776,7 @@ rpc UploadFile(UploadFileRequest) returns (UploadFileResponse)
 | Field | Type | Description |
 |-------|------|-------------|
 | `path` | string | Absolute path where file was written |
-| `overwritten` | bool | True if an existing file was replaced |
+| `overwritten` | bool | True if a file already existed at the name when the server checked (one stat before the write; not atomic with the replace) |
 
 **Error codes:**
 
@@ -995,8 +1024,8 @@ The Go client has a `ReadFile(ctx, filename)` helper that does the same loop.
 
 Resolve a name in the nc_files directory to its canonical path, and say
 whether it is the program LinuxCNC has loaded. Use it before replacing or
-deleting a file, to make sure you are not changing a program that is loaded
-or running.
+deleting a file, to check whether the name is a program that is loaded or
+running (see the limits below).
 
 ```protobuf
 rpc ResolveFile(ResolveFileRequest) returns (ResolveFileResponse)
@@ -1025,19 +1054,30 @@ as `task.file`, or to the same file on disk (a hard link). It compares
 resolved paths, so a symbolic link to the loaded program counts, and so does
 a program LinuxCNC opened through a link.
 
+It compares what the names point to now, not the file LinuxCNC has open. If
+the loaded program's name was given a new file after LinuxCNC opened it (an
+upload that replaced it, or an editor that saves by writing a new file and
+renaming it), LinuxCNC still reads the old file, and another name that still
+points to that old file (a hard link made earlier) reports false. So false
+means "not the name of the loaded program as it stands now", not proof that
+changing the file cannot affect what LinuxCNC runs.
+
 LinuxCNC keeps reporting the last program it opened, even after it has
 finished. A loaded program is only *in use* while `interp_state` is not
 `INTERP_IDLE`. A safe rule for clients:
 
-- `is_loaded_program` false: the name is not the loaded program; replace or
-  delete it freely.
+- `is_loaded_program` false: the name is not the loaded program's name as it
+  stands now. Replacing it with `UploadFile` or deleting it is safe, since
+  both leave the old file's content alone; a tool that writes into the file
+  in place should first rule out the case above.
 - `is_loaded_program` true and `interp_state` is `INTERP_IDLE`: the program is
   loaded but not running. Replacing it is safe, but LinuxCNC keeps the version
   it read until the program is opened again.
 - `is_loaded_program` true and any other `interp_state`: leave the file alone.
 
 The answer is a snapshot: another client or the operator can load a program
-right after you ask.
+right after you ask. `UploadFile` and `DeleteFile` do not check the loaded
+program again before they change the file.
 
 **Error codes:**
 
@@ -1094,7 +1134,7 @@ rpc GetMachineConfig(GetMachineConfigRequest) returns (MachineConfig)
 | `angular_units_name` | string | status | `degree`, `radian` or `grad`; empty for anything else |
 | `max_linear_velocity`, `default_linear_velocity` | double | INI | `[TRAJ]`, machine units per second |
 | `max_angular_velocity`, `default_angular_velocity` | double | INI | `[TRAJ]` |
-| `lathe`, `back_tool_lathe` | bool | INI | `[DISPLAY]LATHE`, `[DISPLAY]BACK_TOOL_LATHE` |
+| `lathe`, `back_tool_lathe` | bool | INI | `[DISPLAY]LATHE`, `[DISPLAY]BACK_TOOL_LATHE`. True only for `1`, `true` or `yes` (any case). AXIS counts any non-empty value as on, so `LATHE = 0` is a lathe in AXIS but false here |
 | `max_feed_override` | double | INI | `[DISPLAY]MAX_FEED_OVERRIDE` (1.2 means 120%) |
 | `min_spindle_override`, `max_spindle_override` | double | INI | `[DISPLAY]` |
 | `nc_files_directory` | string | server | Directory the file RPCs and `program open` work in |
@@ -1144,8 +1184,8 @@ Notes:
   joints is `trajectory.num_extrajoints` in the status. Do not jog such a
   joint to move an axis: jogging an axis never moves it, and after homing
   LinuxCNC drives it from the HAL pin `joint.N.posthome-cmd`.
-- **INI values are read once per connection** to LinuxCNC, from the file
-  named in status, and kept: LinuxCNC reads its INI file once when it starts,
+- **INI values are read once per connection** to LinuxCNC (and again if the
+  INI file name in status changes), from the file named in status, and kept: LinuxCNC reads its INI file once when it starts,
   so they do not change while it runs. Once they are read a call opens no file. They are the
   configured values: a limit changed at run time with `set_limit` shows in
   the status-based limits, but a velocity changed in HAL does not show
@@ -1233,25 +1273,41 @@ rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfo)
   `linuxcnc_connected = false`; this RPC never fails with `UNAVAILABLE`
   because of LinuxCNC.
 - **It is cheap and never waits behind a command.** The server answers from
-  values it already holds: it does not ask LinuxCNC anything and does not
-  wait for a `SendCommand` that is in progress, so it is safe to call often
-  and with a short deadline. `stops_not_taken` is kept up to date by the
-  server as stops are written and as it reads the status, and read here
-  without a lock.
-- **A 1.0 server answers `UNIMPLEMENTED`.** This RPC was added in 1.1. A
-  client that gets `UNIMPLEMENTED` is talking to a 1.0 server and should not
-  use the other RPCs and fields added since (`ReadFile`, `ResolveFile`,
-  `GetMachineConfig`, `linuxcnc_serial` and so on). Any answer means 1.1 or
-  later, and `server_version` says which.
+  values it already holds: it does not ask LinuxCNC anything, takes none of
+  the server's locks and does not wait for a `SendCommand` that is in
+  progress, so it is safe to call often. `stops_not_taken` is kept up to date
+  by the server as stops are written and as it reads the status, and read
+  here without a lock.
+- **It still needs a worker thread.** Like every RPC but `SendCommand` it
+  runs in the server's general thread pool (see
+  [Thread Pool](server.md#thread-pool)). When every thread of that pool is
+  busy (many slow calls at once), it waits for one, and something that holds
+  up the whole server process (an INI file read, or a status read with
+  `--status-read-timeout off` while LinuxCNC's task holds the status buffer)
+  delays it too, so a very short deadline can expire on a healthy server.
+- **`UNIMPLEMENTED` says only that the server lacks this RPC.** This RPC was
+  added in 1.1, so a 1.0 server answers `UNIMPLEMENTED`; a client that gets
+  it should not count on the RPCs and fields added since (`ReadFile`,
+  `ResolveFile`, `GetMachineConfig`, `linuxcnc_serial` and so on). An answer
+  says the server has this RPC. Whether it has a field or RPC added later is
+  known from `server_version` only for published releases: a server built
+  from an unreleased commit can report the version of the last release
+  before it while it already has later additions, or a pre-release version
+  (`1.1.0rc1`, say). Fields a server does not have arrive empty, so treat an
+  empty value as "not reported", and an `UNIMPLEMENTED` from another RPC as
+  the answer for that RPC.
 - `linuxcnc_version` comes from the LinuxCNC installed on the server's
   machine, so it is filled in while `linuxcnc_connected` is false too. Only
   `linuxcnc_connected` says whether LinuxCNC is running. While connected it
   is the same string as `LinuxCNCStatus.version`, except that a version the
   server does not know is empty here and `"unknown"` there.
-- `linuxcnc_connected` is what the server holds, not a check of LinuxCNC made
-  for this call. It is the same state the gRPC health service reports, and
-  like it does not show a crashed LinuxCNC (see
+- `linuxcnc_connected` is the server's connection state, not a check of
+  LinuxCNC made for this call. It is the same state the gRPC health service
+  reports, and like it does not show a crashed LinuxCNC (see
   [What happens when LinuxCNC stops](server.md#what-happens-when-linuxcnc-stops)).
+  It can also lag a LinuxCNC that has exited: it turns false only once the
+  server has noticed (its background check runs every 2 seconds; see
+  [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)).
 
 #### Telling servers and connections apart
 
@@ -1321,7 +1377,7 @@ process, with a new `server_instance`.
 
 | Code | Condition |
 |------|-----------|
-| `UNIMPLEMENTED` | The server is version 1.0, which does not have this RPC |
+| `UNIMPLEMENTED` | The server does not have this RPC: version 1.0 |
 
 **Example (Python):**
 
@@ -1564,7 +1620,7 @@ disconnects.
 | Code | Condition |
 |------|-----------|
 | `INVALID_ARGUMENT` | No names, more than 1000 different names, or a name that cannot be read when the watch starts |
-| `INTERNAL` | HAL could not be read when the watch started, or a watched name could not be read in five polls in a row (it was removed, for example). The message names an item that failed. Changes of the other names are still sent until then |
+| `INTERNAL` | HAL could not be read when the watch started, or five polls in a row each failed to read at least one watched name (a name that was removed, for example; it need not be the same name each time). The message names the first item that failed in the last poll. Changes of the names that could be read are still sent until then |
 | `RESOURCE_EXHAUSTED` | The server's limit of streams and `WaitComplete` calls in progress is reached (26 with the default 32 workers; see [Thread Pool](server.md#thread-pool)). Try again when one has ended |
 
 ---
@@ -1852,9 +1908,14 @@ JavaScript `number`, which holds whole numbers exactly only up to 2^53 - 1
   milliseconds, so `new Date(status.timestamp)` works as it is.
 - **Everything else** (`s64_value` and `u64_value` in `HalValue`,
   `ErrorMessage.sequence`, file sizes and offsets) is not scaled. A value
-  beyond 2^53 arrives as the nearest number, so its low digits are lost:
-  9007199254740993 arrives as 9007199254740992. Up to 1.0 such a value was
-  divided by 1,000,000.
+  beyond 2^53 arrives rounded to the nearest number, so its low digits are
+  lost: 9007199254740993 arrives as 9007199254740992. Up to 1.0 such a value
+  was divided by 1,000,000.
+- **Values near the 64-bit maximum round out of range.** The int64 maximum
+  (2^63 - 1) arrives as 2^63 and the uint64 maximum (2^64 - 1) as 2^64, one
+  past what the field can hold. Encoding a decoded message that holds such a
+  value again (to forward it, say) throws. The HAL service is read-only, so a
+  client never has to send one back to this server.
 
 The Python, Go and Rust clients use 64-bit integer types and get every value
 exactly, with timestamps in nanoseconds.

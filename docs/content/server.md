@@ -621,6 +621,19 @@ The error channel is handled the same way, and a read of it that gives up
 (which LinuxCNC's Python module returns as a message "unrecognized error -1")
 is not passed on.
 
+The error buffer's lock is taken by every program that reads LinuxCNC's
+error messages, the GUI included, not only by the task. If such a program
+dies while it holds that lock, the lock stays taken until LinuxCNC is
+restarted, and a server that reads the error channel (in `always` mode, or
+in `on-demand` while a `StreamErrors` client is connected) treats LinuxCNC as
+gone once it finds that holder exited, under the same conditions as above
+(the same process found exited on two checks at least a second apart, the
+lock held both times; a holder it cannot see counts as alive). A supervised server restarted
+in `always` mode (or `auto` reading as `always`) finds the same dead holder
+and stops again, every time, until LinuxCNC is restarted. Restart LinuxCNC
+in that case. This has not been measured with a real GUI; it follows from
+how the server checks the holder.
+
 **The server's copy of the NML file.** The 0.1-second wait is set in a copy
 of LinuxCNC's NML file. Before it opens anything, the server copies the NML
 file to a directory of its own (`linuxcnc-grpc-nml-XXXXXXXX/linuxcnc.nml` in
@@ -1313,13 +1326,26 @@ The rest of this section describes the wait without `linuxcnc_serial`.
 |--------|---------|
 | `RCS_DONE` | The command finished |
 | `RCS_ERROR` | The command failed (`error_message` is `"Command failed"`), or LinuxCNC could not be read |
-| `RCS_EXEC` | The timeout expired and the command is still running |
+| `RCS_EXEC` | The wait ended (timeout, or the client went away) before the server saw the command finish; not proof that it is still running |
 
 - A `timeout` of 0 means the default of 5 seconds.
-- The timeout covers the whole call, including the time it waits for the
+- The timeout bounds the waiting, including the time the call waits for the
   server's internal lock (and the connection check at the start). If another
   RPC holds the lock past the deadline, the answer is `RCS_EXEC`, as for any
-  timeout.
+  timeout. It is not a hard limit on the whole call: a status read already
+  under way at the deadline is finished first. Its wait for a held buffer is
+  bounded by the status read timeout (0.1 s by default), but a read that
+  times out can be followed at once by a try with a new status channel,
+  which can wait again (see
+  [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status)).
+  With `--status-read-timeout off`, or when the server could not make its
+  private copy of the NML file, the wait is the one in LinuxCNC's own NML
+  file (10 s in the stock file).
+- `RCS_EXEC` means only that the server had not seen the command finish
+  when the wait ended. The command may have finished just after the last
+  status read, or the status may not have been readable (see
+  [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status)).
+  Read the status before acting on it.
 - The command it waits on is the latest one dispatched when the call arrives.
   A command sent while the wait is in progress does not change its target.
 - A command whose messages are still being sent when the call arrives (a
@@ -1359,9 +1385,14 @@ The rest of this section describes the wait without `linuxcnc_serial`.
   `RCS_DONE` if there is none. Check the status rather than rely on
   `WaitComplete` across a reconnect.
 - The server polls status about every 50 ms while it waits. A wait in
-  progress does not hold the server's internal lock, so an estop sent from
-  another client or thread is not queued behind it. (Up to 1.0.0 it was:
-  every other RPC waited until the `WaitComplete` returned.)
+  progress holds the server's internal lock only for each status read, and
+  stops do not need that lock, so an estop sent from another client or thread
+  is not queued behind it. (Up to 1.0.0 it was: every other RPC waited until
+  the `WaitComplete` returned.) Its status reads can still delay a stop as
+  any status read can: while one waits for a held buffer, the whole server
+  process waits (see [Stops go first](#stops-go-first)). Other RPCs that read the status
+  (`GetStatus`, `GetMachineConfig`, `ResolveFile`) do take turns with the
+  wait's reads for that lock.
 - Each waiting `WaitComplete` occupies one of the server's general worker
   threads (32 by default) until it returns. Streams and `WaitComplete` calls
   together may hold 26 of them with the default 32 workers; one more is
@@ -1370,7 +1401,15 @@ The rest of this section describes the wait without `linuxcnc_serial`.
   of its own and does not wait for these threads.
 - A stop counts as the latest command like any other. Its `SendCommand`
   answers only once its LinuxCNC call has returned, so an untargeted wait
-  made after that answer judges the stop.
+  made after that answer judges the stop, but only if the stop is still the
+  latest command the server has tracked when the wait takes its target: a
+  command sent by any client in between (another stop, say) becomes the
+  target instead. To judge one stop, wait with its `linuxcnc_serial` when the
+  response has one (and its `connection_id` matches
+  `ServerInfo.connection_id`); if that wait is refused because the serial was
+  not issued, the server could not tie the stop to its status, so read the
+  status. The server remembers only the last 4096 serials it issued, so a
+  wait on an older stop's serial is refused the same way.
 
 ### Error messages and the GUI
 
@@ -1569,9 +1608,16 @@ opens no file.
   loses most of its error popups to the server. The same applies when the
   server cannot read the INI file.
 - **A headless machine, or one driven entirely over gRPC:** keep the default
-  (it reads as `always`) or say `always`. Every client then sees every
-  message the server read, `status.errors` is filled, and `replay_buffered`
-  returns the newest 256 from before the client connected. Do not use `off`
+  (it reads as `always`) or say `always`. But if the INI file names one of
+  the listed GUIs that is not actually running (an AXIS configuration started
+  headless, say), `auto` reads as `on-demand` and nothing reads the queue
+  while no `StreamErrors` client is connected (the `DISPLAY = axis`, nothing
+  reading row of the table above); start the
+  server with `--error-channel always`. With `always`, every `StreamErrors`
+  client is offered every message the server read (one that falls more than
+  256 behind loses the older ones, see below), `status.errors` is filled,
+  and `replay_buffered` returns the newest 256 from before the client
+  connected. Do not use `off`
   or `on-demand` on such a machine unless something else reads the queue: it
   stalls from the 26th message.
 
@@ -1661,8 +1707,11 @@ for `""` (the server as a whole), `linuxcnc.LinuxCNCService` and
 - If the server finds that the LinuxCNC it is attached to is gone, all three
   turn `NOT_SERVING` (HAL belongs to that LinuxCNC too) and the server stops.
 - When the server stops, every service turns `NOT_SERVING` before the gRPC
-  shutdown begins, and stays so. Each open `Watch` then sends `NOT_SERVING`
-  and ends with status `OK`, so watchers do not hold up the stop.
+  shutdown begins, and stays so. Each open `Watch` on one of those three
+  names then sends `NOT_SERVING` (unless that is already the last status it
+  sent) and ends with status `OK`, so watchers do not hold up the stop. A `Watch` on a name the server does not know has
+  nothing new to send: it just ends, with status `OK`, after the
+  `SERVICE_UNKNOWN` it already sent.
 - A service name the server does not know gets `NOT_FOUND` from `Check`.
 
 **Use `Check` for probes.** It answers at once and holds nothing on the

@@ -47,6 +47,45 @@ More rules for the motion examples, the same in all four languages:
   at its last non-zero value until the machine is turned on again, so a wait on velocity
   alone ran into its 10 s timeout ("X was still moving"). The jog stop on the way out is
   still sent; LinuxCNC refuses it, which is harmless.
+- **`jog_axis` does not take a dispatched jog stop as a stopped axis.** After a stop sent on
+  a failure or an interrupt (start or hold failed, Ctrl+C, the incremental wait failed), and
+  when the wait after the normal continuous stop fails (status read fails, Ctrl+C, still
+  moving), `axis_is_confirmed_stopped` / `axisIsConfirmedStopped` reads fresh status for
+  `STOP_CONFIRM_TIMEOUT` (2 s, plus at most one `GetStatus` deadline). Stopped means
+  `STOP_CONFIRM_READINGS` (3) readings in a row with the machine on and velocity below
+  `STOPPED_VELOCITY`, or the machine explicitly in `STATE_ESTOP`, `STATE_ESTOP_RESET` or
+  `STATE_OFF` (velocity sticks after an E-stop, see below; `MACHINE_NOT_ON_STATES` /
+  `machineIsExplicitlyNotOn` / `machine_is_explicitly_not_on`). A still reading counts only
+  if it was made after LinuxCNC took the stop (`status_is_after_stop` / `statusIsAfterStop`):
+  the stop's answer has `linuxcnc_serial` and a `connection_id`, the status has the same
+  `connection_id`, and its `echo_serial_number` has reached that serial (compared as int32,
+  wrapping). A task frozen before it takes the jog keeps returning its old idle reading
+  while the jog and the stop wait, and that reading must not confirm anything. Without the
+  serial or the connection id (a server older than 1.1) only the E-stop/off shortcut
+  confirms. A failed read counts as
+  not confirmed and is retried, and so does a reading with `TASK_STATE_UNSPECIFIED` (or any
+  other state), no `task` or no `trajectory`: such a reading shows nothing and resets the
+  count. Do not go back to "not `STATE_ON` means stopped": a status missing its task
+  would then confirm a stop. It sleeps with a plain sleep, never the interruptible
+  `pause`, which would fail at once after Ctrl+C. Confirmed: the earlier error and its exit
+  code stand (130 stays 130). Not confirmed: "the outcome is unknown. The axis may still be
+  moving: use the E-stop. Earlier error: ...", exit 1 (Go `stopNotConfirmedError`, Node
+  `StopNotConfirmedError`, Python `ExampleError`, Rust a plain error, none of which is an
+  interrupt). The check never gates the stop; panic paths and stop-failed paths are
+  unchanged. Run against a stub gRPC server in all four languages (Ctrl+C with the axis
+  stopping: 130; Ctrl+C with velocity stuck: 1; status reads failing after the stop: 1;
+  a refused jog after the stop: the original error, 1; normal run: 0; after the stop the
+  status has no task, so `TASK_STATE_UNSPECIFIED`: 1; no trajectory: 1; `STATE_ESTOP` with
+  the velocity stuck: 130), not on the simulator.
+- **Node's local timing uses `performance.now()`** (the `pause` hold, the mode-change
+  confirmation deadline, the motion wait), so a wall-clock step cannot stretch the jog hold
+  before its stop. gRPC deadlines stay `Date`-based (the API takes a `Date`), and
+  `cmd.timestamp` is a wire timestamp. Python, Go and Rust already use monotonic clocks.
+- **`upload_file` leaves the uploaded file on the machine by default** and prints how to
+  delete it. `--cleanup` stays opt-in and prints a warning first: `DeleteFile` deletes by
+  name, so a file another client put under the same name after the upload is the one
+  deleted. Do not turn deletion on by default. With `--cleanup` the delete runs even when
+  the listing failed, and when both fail all four languages report both errors.
 - **`mdi_command`'s confirmation also requires `task_state == STATE_ON`** (`machine_is_on` /
   `machineIsOn`, checked on every poll before the busy test). Measured on the 2.9 sim in all
   four languages: an E-stop from a second client 1 unit into `G1 X-2 F60` ended the targeted

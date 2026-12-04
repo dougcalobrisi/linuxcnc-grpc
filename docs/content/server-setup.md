@@ -31,21 +31,39 @@ This installs both the gRPC server and the Python client library.
 
 The server can be started before or after LinuxCNC. If LinuxCNC is not running yet, the server waits for it and answers `UNAVAILABLE` until it has connected.
 
+> **The server has no authentication and no TLS.** Anyone who can reach its
+> port can command the machine (motion, spindle, programs, E-stop reset) and
+> read, upload and delete files in its NC files directory. Bind it to
+> `127.0.0.1` and reach it from other machines through an SSH tunnel, or bind
+> it to a LAN address only on a trusted, isolated machine network. Without
+> `--host` it listens on all interfaces (`0.0.0.0`). See
+> [Security Considerations](server.md#security-considerations).
+
 ```bash
 # Start LinuxCNC (if not already running)
 linuxcnc /path/to/your/machine.ini
 
 # Start the gRPC server
-linuxcnc-grpc --host 0.0.0.0 --port 50051
+linuxcnc-grpc --host 127.0.0.1 --port 50051
 ```
 
-`--host 0.0.0.0` makes the server listen on all network interfaces so remote clients can connect. Use `127.0.0.1` to restrict to local-only access.
+`--host 127.0.0.1` makes the server listen only on the LinuxCNC machine
+itself. A client on another machine connects through an SSH tunnel, which
+supplies the authentication and encryption the server lacks:
 
-You should see:
+```bash
+# On the client machine; then point the client at localhost:50051
+ssh -N -L 50051:127.0.0.1:50051 user@machine
+```
+
+Among the startup lines you should see:
 
 ```
-2024-01-15 10:30:45 [INFO] linuxcnc_grpc.server: Server configured on 0.0.0.0:50051
+2024-01-15 10:30:45 [INFO] linuxcnc_grpc.server: Server configured; binding 127.0.0.1:50051
+2024-01-15 10:30:45 [INFO] linuxcnc_grpc.server: ============================================================
 2024-01-15 10:30:45 [INFO] linuxcnc_grpc.server: LinuxCNC + HAL gRPC Server
+2024-01-15 10:30:45 [INFO] linuxcnc_grpc.server: ============================================================
+2024-01-15 10:30:45 [INFO] linuxcnc_grpc.server: Listening on 127.0.0.1:50051
 ```
 
 ## Verify It's Working
@@ -68,8 +86,10 @@ channel.close()
 
 ### From a remote machine
 
-Install the client (`pip install linuxcnc-grpc`) and run the check above with
-`LINUXCNC_IP:50051` in place of `localhost:50051`.
+Install the client (`pip install linuxcnc-grpc`), open the SSH tunnel shown
+above, and run the check above as it is: through the tunnel the server is at
+`localhost:50051`. (A server bound to a LAN address on a trusted network is
+at `LINUXCNC_IP:50051` instead.)
 
 The server also answers the standard gRPC health service for its two
 services, `linuxcnc.LinuxCNCService` and `hal.HalService`:
@@ -79,7 +99,7 @@ python3 -c "
 import grpc
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
-channel = grpc.insecure_channel('LINUXCNC_IP:50051')
+channel = grpc.insecure_channel('localhost:50051')
 health = health_pb2_grpc.HealthStub(channel)
 for service in ('linuxcnc.LinuxCNCService', 'hal.HalService'):
     reply = health.Check(health_pb2.HealthCheckRequest(service=service), timeout=5)
@@ -100,20 +120,21 @@ LinuxCNC. Use `Check` for probes; `Watch` is limited to a few clients
 at a time (see [Health service](server.md#health-service)). The server does not offer gRPC reflection, so `grpcurl ... list`
 does not work.
 
-Or just test network connectivity:
+Or just test that the port answers (through the tunnel, or at `LINUXCNC_IP`
+for a LAN bind):
 
 ```bash
-nc -zv LINUXCNC_IP 50051
+nc -zv localhost 50051
 ```
 
-If this fails, check your firewall settings — see [Server Configuration](server.md#firewall).
+If a LAN bind does not answer, check your firewall settings — see [Server Configuration](server.md#firewall).
 
 ## Auto-Start with LinuxCNC
 
 For production use, you'll want the gRPC server to start automatically when LinuxCNC launches. The simplest approach is to add it to your machine's HAL file:
 
 ```hal
-loadusr linuxcnc-grpc --host 0.0.0.0 --port 50051
+loadusr linuxcnc-grpc --host 127.0.0.1 --port 50051
 ```
 
 See [Server Configuration](server.md#auto-start-with-linuxcnc) for all auto-start methods (HAL file, dedicated HAL file, systemd service).
@@ -125,7 +146,7 @@ LinuxCNC shutdown and restarted by the supervisor, so the unit needs
 
 ```ini
 [Service]
-ExecStart=/usr/local/bin/linuxcnc-grpc --host 0.0.0.0 --port 50051
+ExecStart=/usr/local/bin/linuxcnc-grpc --host 127.0.0.1 --port 50051
 Restart=always
 RestartSec=2
 ```

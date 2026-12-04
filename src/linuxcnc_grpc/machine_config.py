@@ -84,7 +84,14 @@ def _ini_int(ini_lookup: IniLookup, section: str, key: str) -> int | None:
 
 
 def _ini_flag(ini_lookup: IniLookup, section: str, key: str) -> bool:
-    """True for an INI value LinuxCNC treats as on (1, true, yes)."""
+    """
+    True for an INI value this server counts as on: 1, true or yes, in any
+    case, surrounding whitespace ignored. Anything else is off.
+
+    This is the server's rule, not LinuxCNC's: AXIS treats any non-empty
+    value of [DISPLAY]LATHE as on (bool of the string), so LATHE = 0 is a
+    lathe in AXIS but false here.
+    """
     return _ini_string(ini_lookup, section, key).lower() in ("1", "true", "yes")
 
 

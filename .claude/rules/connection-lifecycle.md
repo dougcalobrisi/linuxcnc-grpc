@@ -205,8 +205,9 @@ of this without re-measuring):
      and RTAPI's keys are fixed, so certain; the other two triggers still work). The connect
      logs which (`Watching LinuxCNC's shared memory keys read from <file>`, or a warning).
      The NML reader (`nml_file.config_lines`, the one parser of NML files; `linuxcnc_instance`
-     uses it) follows LinuxCNC's own (`cms_cfg.cc`): lines shorter than 3 characters, longer
-     than 255 (`separate_words` refuses them), starting with white space or `#`, or with fewer
+     uses it) follows LinuxCNC's own (`cms_cfg.cc`): a line longer than 254 bytes is read in
+     pieces of 254, each a line of its own (`fgets` with `LINELEN` 255, `read_pieces`);
+     lines shorter than 3 bytes, starting with white space or `#`, or with fewer
      than 4 words are skipped; the first `B` line for a buffer and the first `P` line for a
      process and buffer are the ones used; names are compared with case, the buffer type
      without; it joins a line with the next only when the last character it read is a
@@ -315,7 +316,8 @@ of this without re-measuring):
 - `_reconnect(failed_connection)` is 1.0's RPC-side reconnect (GetStatus/StreamStatus call it
   when a held `poll()` raises `linuxcnc.error` other than the read timeout, which per the
   above rarely if ever happens).
-  It keeps its backoff loop but asks the probe before every connect. The callers take the
+  It keeps its backoff loop (its waits: the last point of "Starting without LinuxCNC") but asks the probe
+  before every connect. The callers take the
   snapshot in the lock hold of the poll that failed, so a reconnect for an old failure
   cannot replace a connection another RPC made since. Failing leaves `_connected` as it was.
 - `_set_connected` calls `on_connection_change` **with the lock held**, so the listener runs
@@ -460,9 +462,13 @@ of this without re-measuring):
   after the server has stopped, whether it returns or fails. A previous handler of `None`
   (one not set from Python) cannot be put back; `serve()` installs `signal.SIG_DFL` instead,
   the closest there is, because leaving its own handler would swallow every later signal.
-- Known and left as in 1.0: `_reconnect()`'s backoff sleeps (up to 16 s) are not interrupted
-  by shutdown, so a process stopping while an RPC is in one can exit later than the grace
-  period. StreamStatus's wait between updates is interrupted (see Streaming waits).
+- `_reconnect()`'s backoff waits on `_stop_requested` (the flag `close()` sets first, the
+  one the waiting thread also waits on), not `time.sleep`: five attempts with waits of 1, 2,
+  4 and 8 s between them and none after the last, and `close()` ends a wait at once (the
+  call returns False). In 1.0 the sleeps were not interrupted and the last attempt was
+  followed by a 16 s sleep, so a process stopping while an RPC was in one could exit later
+  than the grace period. StreamStatus's wait between updates is interrupted too (see
+  Streaming waits).
 
 **Connecting**: `_connect(expected_snapshot=None)` runs one at a time (`_connect_serializer`)
 and builds everything **outside the turn and the state lock**: with the helper it first starts

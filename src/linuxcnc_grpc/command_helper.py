@@ -878,13 +878,17 @@ class HelperCommandChannel:
         CommandHelperLost: the outcome is not known.
         """
         with self._process_lock:
-            process = self._process_admitted_for_this_message()
+            # The line is made before the gate is asked for the last time, so
+            # that between that answer and the write there is only the write
+            # (a long MDI line takes a while to serialize). The id is used
+            # only if the gate admits the message.
             request_id = self._next_request_id
-            self._next_request_id += 1
             request_line = (
                 json.dumps({"id": request_id, "method": method_name, "args": list(arguments)})
                 + "\n"
             ).encode()
+            process = self._process_admitted_for_this_message()
+            self._next_request_id += 1
             give_up = None if self._current_command_is_a_stop else self.give_up_writing
             try:
                 process.write_request(request_line, HELPER_WRITE_TIMEOUT, give_up)

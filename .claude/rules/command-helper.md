@@ -51,7 +51,10 @@ the LinuxCNC 2.9.4 simulator (Debian's `linuxcnc-uspace` 2.9.4 package; CI's e2e
   is removed from `sys.path`. It ignores `SIGTERM`/`SIGINT` (a signal to the whole group or
   cgroup must not cut a send in half) and ends at EOF on stdin, i.e. when the server closes
   the pipe or dies. **It always ends with `os._exit`** (`_exit_without_destroying_channels`,
-  also after a failed start and after any exception), never through a normal Python exit,
+  also after a failed start and after any exception, even when printing its traceback fails
+  on a broken standard error; the exit is made inside the `except` handler, because the
+  traceback keeps `main()`'s frame and its channel objects alive only until the handler
+  ends; a `finally` also ends it should `main()` ever return), never through a normal Python exit,
   because destroying its `linuxcnc.command()` can remove the command buffer's semaphore (see
   "LinuxCNC's semaphores" under "Starting without LinuxCNC"). The stand-in logs every
   destroyed command object to `destroyed.log`; `TestChannelsAreNeverDestroyed` checks that it

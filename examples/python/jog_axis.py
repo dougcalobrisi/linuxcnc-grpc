@@ -45,6 +45,11 @@ WAIT_DEADLINE_MARGIN = 5.0    # WaitComplete's client deadline = its timeout + t
 MOTION_START_TIMEOUT = 2.0    # A jog that has not moved by now was refused
 MOTION_TIMEOUT = 10.0         # A jog must be finished and stopped within this
 POLL_INTERVAL = 0.05
+# After a jog stop on a failure or an interrupt: how long fresh status reads
+# may take to show the axis standing still. Worst case is this plus one
+# GetStatus deadline (RPC_TIMEOUT).
+STOP_CONFIRM_TIMEOUT = 2.0
+STOP_CONFIRM_READINGS = 3     # Consecutive still readings that count as stopped
 INTERRUPT_CHECK_INTERVAL = 0.02  # How often a sleep looks at the interrupt flag
 
 # The demo moves. Jog velocity is in machine units per second.
@@ -56,6 +61,13 @@ INCREMENT_DISTANCE = 1.0      # Machine units
 CONTINUOUS_JOG_SECONDS = 0.5
 MOVED_THRESHOLD = 0.01        # Machine units; more than feedback jitter, far less than either jog
 STOPPED_VELOCITY = 1e-6
+# The task states in which the stop confirmation takes "not on" as stopped
+# (the velocity sticks after an E-stop). An unspecified state is not one.
+MACHINE_NOT_ON_STATES = (
+    linuxcnc_pb2.STATE_ESTOP,
+    linuxcnc_pb2.STATE_ESTOP_RESET,
+    linuxcnc_pb2.STATE_OFF,
+)
 
 # Set by Ctrl+C or SIGTERM. The handler only sets this flag; the waits below
 # check it, so the program always leaves through the code that stops the jog.
@@ -312,8 +324,12 @@ def prepare_for_axis_jog(client: LinuxCNCClient) -> None:
             lambda new_status: new_status.trajectory.motion_mode == linuxcnc_pb2.TRAJ_MODE_TELEOP)
 
 
-def stop_jog(client: LinuxCNCClient, axis: int) -> None:
-    """Send the jog stop and insist that it was dispatched."""
+def stop_jog(client: LinuxCNCClient, axis: int) -> linuxcnc_pb2.CommandResponse:
+    """Send the jog stop, insist that it was dispatched, and return its answer.
+
+    The answer's linuxcnc_serial and connection_id are what the stop
+    confirmation needs to tell a reading made after LinuxCNC took the stop.
+    """
     axis_letter = AXIS_LETTERS[axis]
     try:
         sent = client.jog_stop(axis)
@@ -325,6 +341,7 @@ def stop_jog(client: LinuxCNCClient, axis: int) -> None:
         raise ExampleError(
             f"The jog stop for {axis_letter} was refused: {sent.error_message}. "
             "The axis may still be moving: use the E-stop.")
+    return sent
 
 
 def wait_for_motion_to_end(client: LinuxCNCClient, axis: int, start_position: float) -> float:
@@ -360,6 +377,103 @@ def wait_for_motion_to_end(client: LinuxCNCClient, axis: int, start_position: fl
         pause(POLL_INTERVAL)
 
 
+def describe_error(error: BaseException) -> str:
+    if isinstance(error, Interrupted):
+        return "interrupted"
+    if isinstance(error, grpc.RpcError):
+        return f"gRPC error {error.code()}: {error.details()}"
+    return str(error)
+
+
+def status_is_after_stop(status: linuxcnc_pb2.LinuxCNCStatus,
+                         stop_response: linuxcnc_pb2.CommandResponse) -> bool:
+    """True if this status was read after LinuxCNC took the jog stop.
+
+    That needs the stop's linuxcnc_serial and connection_id, a status with
+    the same connection_id, and the task's echo serial at or past the stop's
+    serial. Serials are int32 and wrap, so the difference is taken as int32.
+    A task that has not taken the stop (frozen, say) keeps showing its old
+    idle reading, which must not count as the axis stopped.
+    """
+    if not stop_response.HasField("linuxcnc_serial") or not stop_response.connection_id:
+        return False
+    if status.connection_id != stop_response.connection_id or not status.HasField("task"):
+        return False
+    serial_difference = (status.task.echo_serial_number - stop_response.linuxcnc_serial) & 0xFFFFFFFF
+    return serial_difference < 0x80000000  # (int32)(echo - serial) >= 0
+
+
+def axis_is_confirmed_stopped(client: LinuxCNCClient,
+                              stop_response: linuxcnc_pb2.CommandResponse) -> bool:
+    """After a dispatched jog stop, check on fresh status that motion has ended.
+
+    RCS_DONE on the stop means dispatched, not finished, so this reads the
+    status for at most STOP_CONFIRM_TIMEOUT (plus one GetStatus deadline).
+    The axis counts as stopped once STOP_CONFIRM_READINGS readings in a row,
+    each made after LinuxCNC took the stop (status_is_after_stop), show the
+    machine on and velocity below STOPPED_VELOCITY. If the stop's answer has
+    no linuxcnc_serial or connection_id (an older server, for one), no
+    reading can show that, and only the next rule can confirm. The axis also
+    counts as stopped as soon as the machine is explicitly in E-stop, E-stop
+    reset or off: an E-stop stops the axis, but the velocity in the status
+    keeps its last value. An unspecified task state, a status without the
+    task or trajectory, a reading from another connection_id or one whose
+    echo serial has not reached the stop's counts as not confirmed, like a
+    failed status read, and is retried until the time is up.
+
+    It sleeps with time.sleep, not pause(): after Ctrl+C pause() would raise
+    at once and the check would never run. The wait is bounded instead.
+    """
+    deadline = time.monotonic() + STOP_CONFIRM_TIMEOUT
+    still_readings = 0
+    while True:
+        try:
+            status = client.get_status()
+        except grpc.RpcError:
+            status = None
+            still_readings = 0
+        if status is not None:
+            task_state = (status.task.task_state if status.HasField("task")
+                          else linuxcnc_pb2.TASK_STATE_UNSPECIFIED)
+            if task_state in MACHINE_NOT_ON_STATES:
+                return True
+            if (task_state == linuxcnc_pb2.STATE_ON
+                    and status.HasField("trajectory")
+                    and abs(status.trajectory.current_vel) < STOPPED_VELOCITY
+                    and status_is_after_stop(status, stop_response)):
+                still_readings += 1
+                if still_readings >= STOP_CONFIRM_READINGS:
+                    return True
+            else:
+                # Moving, or a reading that shows nothing: an unspecified or
+                # unknown task state, no trajectory, or a reading not known
+                # to be from after LinuxCNC took the stop. Not confirmed.
+                still_readings = 0
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_INTERVAL)
+
+
+def raise_unless_stop_confirmed(client: LinuxCNCClient, axis: int,
+                                stop_response: linuxcnc_pb2.CommandResponse,
+                                earlier_error: BaseException) -> None:
+    """Called after a jog stop was dispatched on a failure or an interrupt.
+
+    Returns if fresh status shows the axis stopped: the caller then re-raises
+    the earlier error, with its usual exit code. Otherwise the outcome is
+    unknown, and that is reported instead (exit 1), with the earlier error
+    kept as context.
+    """
+    if axis_is_confirmed_stopped(client, stop_response):
+        return
+    axis_letter = AXIS_LETTERS[axis]
+    raise ExampleError(
+        f"The jog stop for {axis_letter} was sent, but no fresh status showed "
+        f"{axis_letter} stopped within {STOP_CONFIRM_TIMEOUT:g} s, so the outcome is "
+        "unknown. The axis may still be moving: use the E-stop. "
+        f"Earlier error: {describe_error(earlier_error)}") from earlier_error
+
+
 def demo_incremental_jog(client: LinuxCNCClient) -> None:
     """Jog one axis by a fixed distance and wait until it has arrived."""
     axis_letter = AXIS_LETTERS[INCREMENT_AXIS]
@@ -376,11 +490,13 @@ def demo_incremental_jog(client: LinuxCNCClient) -> None:
         if sent.status != linuxcnc_pb2.RCS_DONE:
             raise ExampleError(f"Incremental jog was refused: {sent.error_message}")
         end_position = wait_for_motion_to_end(client, INCREMENT_AXIS, start_position)
-    except BaseException:
+    except BaseException as jog_error:
         # Interrupted or failed part way (including a start whose answer never
         # came): do not leave the axis moving. When the wait succeeds no stop
         # is needed: the status showed the axis moved and is standing still.
-        stop_jog(client, INCREMENT_AXIS)
+        stop_response = stop_jog(client, INCREMENT_AXIS)
+        # Dispatched is not stopped: confirm it on fresh status.
+        raise_unless_stop_confirmed(client, INCREMENT_AXIS, stop_response, jog_error)
         raise
 
     report(f"{axis_letter} moved from {start_position:.4f} to {end_position:.4f}")
@@ -397,19 +513,29 @@ def demo_continuous_jog(client: LinuxCNCClient) -> None:
     start_position = axis_position(ready_status_for_jog(client), CONTINUOUS_AXIS)
     pause(0)  # Do not start a jog after an interrupt
     try:
-        # From here on the stop below is always sent: after the sleep, on
-        # Ctrl+C and on any error, including a start whose answer never came.
-        # Nothing is printed until the stop has been sent: a failed print
-        # must not come before it.
+        # From here on a stop is always sent: after the sleep, on Ctrl+C and
+        # on any error, including a start whose answer never came. Nothing is
+        # printed until the stop has been sent: a failed print must not come
+        # before it.
         sent = client.jog_continuous(CONTINUOUS_AXIS, JOG_VELOCITY)
         if sent.status != linuxcnc_pb2.RCS_DONE:
             raise ExampleError(f"Continuous jog was refused: {sent.error_message}")
         pause(CONTINUOUS_JOG_SECONDS)
-    finally:
-        stop_jog(client, CONTINUOUS_AXIS)
+    except BaseException as jog_error:
+        stop_response = stop_jog(client, CONTINUOUS_AXIS)
+        # Dispatched is not stopped: confirm it on fresh status.
+        raise_unless_stop_confirmed(client, CONTINUOUS_AXIS, stop_response, jog_error)
+        raise
+    stop_response = stop_jog(client, CONTINUOUS_AXIS)
     report("Jog stop sent.")
 
-    end_position = wait_for_motion_to_end(client, CONTINUOUS_AXIS, start_position)
+    try:
+        end_position = wait_for_motion_to_end(client, CONTINUOUS_AXIS, start_position)
+    except BaseException as wait_error:
+        # The stop was dispatched but the wait did not see the axis stop (a
+        # failed status read, Ctrl+C, still moving): check once more.
+        raise_unless_stop_confirmed(client, CONTINUOUS_AXIS, stop_response, wait_error)
+        raise
     report(f"{axis_letter} moved from {start_position:.4f} to {end_position:.4f}")
 
 

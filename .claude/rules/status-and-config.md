@@ -58,7 +58,34 @@ the interpreter lock, so a hung file holds up only its thread.
   `ini_filename` are those it was read for and neither `close()` nor gone has happened, else
   dropped together with its `auto` decision (so a same-generation file name change cannot
   install the old file's decision). A connect waits for a deferred read in progress (at worst
-  for the length of that read).
+  for the length of that read). If a read ran while it waited (`_ini_reads_made` changed), its
+  plan decides again from what that read left: when the
+  settings installed meanwhile (a new object, readable, same `ini_filename`, `covers` the keys
+  of the connect's status) can serve and the connect's status is not from a restarted
+  LinuxCNC, the connect uses them and does not read the file again
+  (that read ended after its status was polled, while that LinuxCNC ran); else,
+  when the published status (`self._stat`, the newest the server has; only while connected)
+  shows the machine in cycle, the read is deferred as for a connect in cycle. Without a read
+  meanwhile only the connect's own status counts. No extra poll, no I/O under the state lock.
+  - **The count and the result are seen together**: a read is counted (`_count_ini_read`)
+    under the state lock in the hold that installs or drops its result (the deferred read's
+    `apply_result`, which counts first; the connect's own read right after it, with no
+    `apply_result`), and the connect samples `_ini_reads_made` and `_ini_settings` in one
+    hold of the state lock before it waits. Counting before the install (as first written)
+    let a connect sample the new count with the old settings, take that read for an earlier
+    one and skip both the reuse and the newer-status check
+    (`test_a_read_is_counted_in_the_lock_hold_that_installs_it`). Residual, accepted: a
+    deferred read that installs between the connect's poll and its sample counts as
+    earlier, so the connect reads the file again on its own (fresh) status, without the
+    newer-status check, as any connect without a read meanwhile does.
+  - **No reuse across a restart**: the reused read may have opened the file before a restart
+    (an INI edited at the same path). So no reuse when the connect's status comes from a
+    LinuxCNC that started again, by the connect's own test,
+    `_status_is_from_a_restarted_linuxcnc(new_stat, read_before_the_new_channel)` (echo
+    serial behind the newest good read before the new channel's first poll, the test
+    `_swap_in_connection` uses for `new_linuxcnc`); the file is read again (unless the
+    published status shows the machine in cycle). A restart that test does not catch is not
+    caught here either (`test_settings_read_meanwhile_are_not_reused_after_a_restart`).
 - The deferred read: `_refresh_ini_settings_if_due` is called with no lock held by the instance
   watch after each successful poll (every `LINUXCNC_INSTANCE_CHECK_INTERVAL`, 2 s) and by
   GetMachineConfig. Not by GetStatus/StreamStatus, by choice: the read freezes every thread
@@ -90,7 +117,13 @@ status without it is tolerated), and an empty name ends as `ini_readable = false
 that cannot be opened.
 - With no settings for the current file, the RPC polls, calls `_refresh_ini_settings_if_due`
   outside the lock (which reads only if that poll shows the machine not in cycle), and polls and
-  builds again. Still nothing: `FAILED_PRECONDITION`, `INI_NOT_READ_IN_CYCLE_MESSAGE`, trailing
+  builds again. If the first poll showed the machine in cycle and the second shows it idle, the
+  second poll gets the same refresh and a third pass polls and builds: one refresh admitted by
+  an idle poll per call, at most three status reads; a second poll still in cycle refuses after
+  two, as before. The NC files directory (`_resolved_nc_files_dir`: `Path.resolve()` and
+  `os.stat()`, which a hung mount can block) is resolved once before the passes with no lock
+  held, never under the state lock; an `OSError` from it is raised only where the answer is
+  built (`INTERNAL`), so a call refused in cycle is still refused as below. Still nothing: `FAILED_PRECONDITION`, `INI_NOT_READ_IN_CYCLE_MESSAGE`, trailing
   metadata `linuxcnc-grpc-reason: ini-not-read-in-cycle` (`REASON_INI_NOT_READ_IN_CYCLE`),
   aborted after the `try`. Refused rather than answered with `ini_readable = false`, by
   decision: a configuration silently missing its INI half misleads a client that plans motion
@@ -126,6 +159,9 @@ that cannot be opened.
   `inf`, `1e999`, all of which `float()` accepts).
 - Unit names are derived from `stat.linear_units`/`angular_units`, not from the INI strings
   (which may be `inch`, `mm`, `metric` or a number).
+- `[DISPLAY]LATHE` and `BACK_TOOL_LATHE` (`_ini_flag`) count only `1`, `true` or `yes` (any
+  case, whitespace stripped) as on, deliberately unlike AXIS, which treats any non-empty value
+  as on.
 
 **GetServerInfo**: returns `ServerInfo` (`server_version`, `linuxcnc_connected`,
 `linuxcnc_version`, `error_channel_mode`, see "Errors") and always answers, also while the

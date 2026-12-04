@@ -3,10 +3,12 @@
 Upload File Example
 
 Uploads a G-code file to the LinuxCNC nc_files directory via gRPC,
-lists files to confirm, and optionally cleans up.
+lists files to confirm, and leaves the file there unless --cleanup is given.
 
 The upload never replaces a file: if the name is already taken the example
-stops, and --cleanup only deletes a file this run created.
+stops. --cleanup is off by default and deletes by name: if another client
+replaced the file under the same name after this run uploaded it, that
+client's file is the one deleted.
 
 Usage:
     python upload_file.py [--host HOST] [--port PORT] [--filename NAME] [--cleanup]
@@ -45,14 +47,19 @@ M2
 
 RPC_TIMEOUT = 10.0  # seconds, for every RPC
 
+DELETE_BY_NAME_WARNING = (
+    "Deletion is by name: if another client replaced the file under this "
+    "name since the upload, that client's file is the one deleted.")
+
 
 def upload_file(host: str, port: int, filename: str, cleanup: bool) -> None:
     """Upload a G-code file, list files, and optionally clean up."""
     channel = grpc.insecure_channel(f"{host}:{port}")
     stub = linuxcnc_pb2_grpc.LinuxCNCServiceStub(channel)
 
-    # True only once this run has created the file, so that --cleanup can
-    # never delete a file that was there before.
+    # True only once this run has created the file, so that --cleanup never
+    # deletes a file that was there before the upload. It deletes by name,
+    # so a later replacement by another client is not protected.
     file_was_created = False
 
     try:
@@ -94,10 +101,15 @@ def upload_file(host: str, port: int, filename: str, cleanup: bool) -> None:
         try:
             # Optionally clean up, but only the file this run created.
             if cleanup and file_was_created:
-                print(f"\nDeleting '{filename}'...")
+                print(f"\nDeleting '{filename}' (--cleanup)...")
+                print(f"  {DELETE_BY_NAME_WARNING}")
                 delete_request = linuxcnc_pb2.DeleteFileRequest(filename=filename)
                 delete_response = stub.DeleteFile(delete_request, timeout=RPC_TIMEOUT)
                 print(f"  Deleted: {delete_response.path}")
+            elif file_was_created:
+                print(f"\n'{filename}' was left on the machine. Delete it in the "
+                      "LinuxCNC GUI or the nc_files directory, or with the "
+                      "DeleteFile RPC, when you no longer need it.")
         except grpc.RpcError as rpc_error:
             print(f"Could not delete '{filename}': {rpc_error.code()}: "
                   f"{rpc_error.details()}", file=sys.stderr)
@@ -113,7 +125,10 @@ def main():
     parser.add_argument("--filename", default="grpc_example.ngc",
                         help="Name to upload as (default: grpc_example.ngc)")
     parser.add_argument("--cleanup", action="store_true",
-                        help="Delete the uploaded file afterwards")
+                        help="Delete the uploaded file afterwards (off by default). "
+                             "Deletion is by name: a file another client put "
+                             "under the same name since the upload is deleted "
+                             "instead")
     args = parser.parse_args()
 
     upload_file(args.host, args.port, args.filename, args.cleanup)

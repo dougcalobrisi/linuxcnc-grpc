@@ -48,6 +48,11 @@ const (
 	motionStartTimeout = 2 * time.Second  // A jog that has not moved by now was refused
 	motionTimeout      = 10 * time.Second // A jog must be finished and stopped within this
 	pollInterval       = 50 * time.Millisecond
+	// After a jog stop on a failure or an interrupt: how long fresh status
+	// reads may take to show the axis standing still. Worst case is this plus
+	// one GetStatus deadline (rpcTimeout).
+	stopConfirmTimeout  = 2 * time.Second
+	stopConfirmReadings = 3 // Consecutive still readings that count as stopped
 )
 
 // The demo moves. Jog velocity is in machine units per second.
@@ -73,6 +78,20 @@ type jogStopError struct {
 
 func (stopError *jogStopError) Error() string {
 	return stopError.message
+}
+
+// stopNotConfirmedError says that a jog stop was dispatched but fresh status
+// did not show the axis stopped, so the outcome is unknown. Like a failed
+// stop, it decides the exit code (1), even when Ctrl+C led to the stop.
+type stopNotConfirmedError struct {
+	axis         int32
+	earlierError error
+}
+
+func (notConfirmed *stopNotConfirmedError) Error() string {
+	letter := axisLetter(notConfirmed.axis)
+	return fmt.Sprintf("the jog stop for %s was sent, but no fresh status showed %s stopped within %v, so the outcome is unknown. The axis may still be moving: use the E-stop. Earlier error: %v",
+		letter, letter, stopConfirmTimeout, notConfirmed.earlierError)
 }
 
 // LinuxCNCClient wraps the gRPC client with helper methods
@@ -394,18 +413,20 @@ func prepareForAxisJog(interrupt context.Context, client *LinuxCNCClient) error 
 	return nil
 }
 
-// stopJog sends the jog stop and insists that it was dispatched.
-func stopJog(client *LinuxCNCClient, axis int32) error {
+// stopJog sends the jog stop, insists that it was dispatched, and returns its
+// answer. The answer's LinuxcncSerial and ConnectionId are what the stop
+// confirmation needs to tell a reading made after LinuxCNC took the stop.
+func stopJog(client *LinuxCNCClient, axis int32) (*pb.CommandResponse, error) {
 	sent, err := client.JogStop(axis)
 	if err != nil {
-		return &jogStopError{fmt.Sprintf("the jog stop for %s did not get through (%v). The axis may still be moving: use the E-stop",
+		return nil, &jogStopError{fmt.Sprintf("the jog stop for %s did not get through (%v). The axis may still be moving: use the E-stop",
 			axisLetter(axis), err)}
 	}
 	if sent.GetStatus() != pb.RcsStatus_RCS_DONE {
-		return &jogStopError{fmt.Sprintf("the jog stop for %s was refused: %s. The axis may still be moving: use the E-stop",
+		return nil, &jogStopError{fmt.Sprintf("the jog stop for %s was refused: %s. The axis may still be moving: use the E-stop",
 			axisLetter(axis), sent.GetErrorMessage())}
 	}
-	return nil
+	return sent, nil
 }
 
 // reportStopFailureBeforePanic prints a failed stop to standard error. A
@@ -415,6 +436,99 @@ func reportStopFailureBeforePanic(stopErr error) {
 	if stopErr != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "Error: %v\n", stopErr)
 	}
+}
+
+// machineIsExplicitlyNotOn reports whether the task state is one in which the
+// stop confirmation takes "not on" as stopped (the velocity sticks after an
+// E-stop). An unspecified state is not one.
+func machineIsExplicitlyNotOn(taskState pb.TaskState) bool {
+	switch taskState {
+	case pb.TaskState_STATE_ESTOP, pb.TaskState_STATE_ESTOP_RESET, pb.TaskState_STATE_OFF:
+		return true
+	default:
+		return false
+	}
+}
+
+// statusIsAfterStop reports whether this status was read after LinuxCNC took
+// the jog stop. That needs the stop's LinuxcncSerial and ConnectionId, a
+// status with the same ConnectionId, and the task's echo serial at or past the
+// stop's serial. Serials are int32 and wrap, so the difference is taken as
+// int32. A task that has not taken the stop (frozen, say) keeps showing its
+// old idle reading, which must not count as the axis stopped.
+func statusIsAfterStop(status *pb.LinuxCNCStatus, stopResponse *pb.CommandResponse) bool {
+	if stopResponse.LinuxcncSerial == nil || stopResponse.GetConnectionId() == "" {
+		return false
+	}
+	if status.GetConnectionId() != stopResponse.GetConnectionId() || status.GetTask() == nil {
+		return false
+	}
+	// (int32)(echo - serial) >= 0; int32 subtraction wraps in Go.
+	return status.GetTask().GetEchoSerialNumber()-stopResponse.GetLinuxcncSerial() >= 0
+}
+
+// axisIsConfirmedStopped checks on fresh status, after a dispatched jog stop,
+// that motion has ended.
+//
+// RCS_DONE on the stop means dispatched, not finished, so this reads the
+// status for at most stopConfirmTimeout (plus one GetStatus deadline). The
+// axis counts as stopped once stopConfirmReadings readings in a row, each
+// made after LinuxCNC took the stop (statusIsAfterStop), show the machine on
+// and velocity below stoppedVelocity. If the stop's answer has no
+// LinuxcncSerial or ConnectionId (an older server, for one), no reading can
+// show that, and only the next rule can confirm. The axis also counts as
+// stopped as soon as the machine is explicitly in E-stop, E-stop reset or
+// off: an E-stop stops the axis, but the velocity in the status keeps its
+// last value. An unspecified task state, a status without the task or
+// trajectory, a reading from another ConnectionId or one whose echo serial
+// has not reached the stop's counts as not confirmed, like a failed status
+// read, and is retried until the time is up.
+//
+// It sleeps with time.Sleep, not pause: after Ctrl+C pause would return at
+// once and the check would never run. The wait is bounded instead.
+func axisIsConfirmedStopped(client *LinuxCNCClient, stopResponse *pb.CommandResponse) bool {
+	deadline := time.Now().Add(stopConfirmTimeout)
+	stillReadings := 0
+	for {
+		status, err := client.GetStatus()
+		if err != nil {
+			stillReadings = 0
+		} else {
+			taskState := status.GetTask().GetTaskState()
+			if machineIsExplicitlyNotOn(taskState) {
+				return true
+			}
+			if taskState == pb.TaskState_STATE_ON && status.GetTrajectory() != nil &&
+				math.Abs(status.GetTrajectory().GetCurrentVel()) < stoppedVelocity &&
+				statusIsAfterStop(status, stopResponse) {
+				stillReadings++
+				if stillReadings >= stopConfirmReadings {
+					return true
+				}
+			} else {
+				// Moving, or a reading that shows nothing: an unspecified or
+				// unknown task state, no trajectory, or a reading not known to
+				// be from after LinuxCNC took the stop. Not confirmed.
+				stillReadings = 0
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(pollInterval)
+	}
+}
+
+// errorUnlessStopConfirmed is called after a jog stop was dispatched on a
+// failure or an interrupt. If fresh status shows the axis stopped it returns
+// the earlier error unchanged, with its usual exit code. Otherwise the
+// outcome is unknown, and it returns a stopNotConfirmedError that keeps the
+// earlier error as context.
+func errorUnlessStopConfirmed(client *LinuxCNCClient, axis int32, stopResponse *pb.CommandResponse, earlierError error) error {
+	if axisIsConfirmedStopped(client, stopResponse) {
+		return earlierError
+	}
+	return &stopNotConfirmedError{axis: axis, earlierError: earlierError}
 }
 
 // waitForMotionToEnd waits until the axis has moved and stopped again, and
@@ -487,12 +601,17 @@ func demoIncrementalJog(interrupt context.Context, client *LinuxCNCClient) (err 
 	defer func() {
 		panicValue := recover()
 		if err != nil || panicValue != nil {
-			stopErr := stopJog(client, incrementAxis)
-			err = errors.Join(err, stopErr)
+			stopResponse, stopErr := stopJog(client, incrementAxis)
 			if panicValue != nil {
 				reportStopFailureBeforePanic(stopErr)
 				panic(panicValue)
 			}
+			if stopErr != nil {
+				err = errors.Join(err, stopErr)
+				return
+			}
+			// Dispatched is not stopped: confirm it on fresh status.
+			err = errorUnlessStopConfirmed(client, incrementAxis, stopResponse, err)
 		}
 	}()
 
@@ -518,26 +637,36 @@ func demoIncrementalJog(interrupt context.Context, client *LinuxCNCClient) (err 
 // The stop is always sent: after the sleep, on Ctrl+C, on any error
 // (including a start whose answer never came) and on a panic. It has its own
 // fresh deadline, so it still goes out when another deadline has expired.
-// Nothing is printed between the start and the stop.
-func runContinuousJogAndStop(interrupt context.Context, client *LinuxCNCClient) (err error) {
+// Nothing is printed between the start and the stop. It returns the stop's
+// answer, which the stop confirmation needs.
+func runContinuousJogAndStop(interrupt context.Context, client *LinuxCNCClient) (stopResponse *pb.CommandResponse, err error) {
 	defer func() {
 		panicValue := recover()
-		stopErr := stopJog(client, continuousAxis)
-		err = errors.Join(err, stopErr)
+		var stopErr error
+		stopResponse, stopErr = stopJog(client, continuousAxis)
 		if panicValue != nil {
 			reportStopFailureBeforePanic(stopErr)
 			panic(panicValue)
+		}
+		if stopErr != nil {
+			err = errors.Join(err, stopErr)
+			return
+		}
+		if err != nil {
+			// The start or the hold failed or was interrupted. Dispatched is
+			// not stopped: confirm it on fresh status.
+			err = errorUnlessStopConfirmed(client, continuousAxis, stopResponse, err)
 		}
 	}()
 
 	sent, err := client.JogContinuous(continuousAxis, jogVelocity)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if sent.GetStatus() != pb.RcsStatus_RCS_DONE {
-		return fmt.Errorf("continuous jog was refused: %s", sent.GetErrorMessage())
+		return nil, fmt.Errorf("continuous jog was refused: %s", sent.GetErrorMessage())
 	}
-	return pause(interrupt, time.Duration(continuousJogSeconds*float64(time.Second)))
+	return nil, pause(interrupt, time.Duration(continuousJogSeconds*float64(time.Second)))
 }
 
 // demoContinuousJog jogs one axis continuously for a moment, then stops it.
@@ -561,14 +690,17 @@ func demoContinuousJog(interrupt context.Context, client *LinuxCNCClient) error 
 	// the stop is sent.
 	keepRunningWhenOutputIsLost()
 
-	if err := runContinuousJogAndStop(interrupt, client); err != nil {
+	stopResponse, err := runContinuousJogAndStop(interrupt, client)
+	if err != nil {
 		return err
 	}
 	fmt.Println("Jog stop sent.")
 
 	endPosition, err := waitForMotionToEnd(interrupt, client, continuousAxis, startPosition)
 	if err != nil {
-		return err
+		// The stop was dispatched but the wait did not see the axis stop (a
+		// failed status read, Ctrl+C, still moving): check once more.
+		return errorUnlessStopConfirmed(client, continuousAxis, stopResponse, err)
 	}
 	fmt.Printf("%s moved from %.4f to %.4f\n", axisLetter(continuousAxis), startPosition, endPosition)
 	return nil
@@ -623,10 +755,12 @@ func main() {
 	// run returns instead of exiting, so its deferred cleanup always happens.
 	if err := run(*host, *port, *skipDemo); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		// A stop that failed is the more important fact: exit 1 for it even
-		// when an interrupt is what led to the stop.
+		// A stop that failed, or one whose effect could not be confirmed, is
+		// the more important fact: exit 1 for it even when an interrupt is
+		// what led to the stop.
 		var stopError *jogStopError
-		if errors.Is(err, errInterrupted) && !errors.As(err, &stopError) {
+		var notConfirmed *stopNotConfirmedError
+		if errors.Is(err, errInterrupted) && !errors.As(err, &stopError) && !errors.As(err, &notConfirmed) {
 			os.Exit(130)
 		}
 		os.Exit(1)

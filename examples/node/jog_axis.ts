@@ -56,6 +56,11 @@ const WAIT_DEADLINE_MARGIN_MS = 5000; // WaitComplete's client deadline = its ti
 const MOTION_START_TIMEOUT_MS = 2000; // A jog that has not moved by now was refused
 const MOTION_TIMEOUT_MS = 10000; // A jog must be finished and stopped within this
 const POLL_INTERVAL_MS = 50;
+// After a jog stop on a failure or an interrupt: how long fresh status reads
+// may take to show the axis standing still. Worst case is this plus one
+// GetStatus deadline (RPC_TIMEOUT_MS).
+const STOP_CONFIRM_TIMEOUT_MS = 2000;
+const STOP_CONFIRM_READINGS = 3; // Consecutive still readings that count as stopped
 
 // The demo moves. Jog velocity is in machine units per second.
 const AXIS_LETTERS = "XYZABCUVW";
@@ -66,8 +71,22 @@ const INCREMENT_DISTANCE = 1.0; // Machine units
 const CONTINUOUS_JOG_SECONDS = 0.5;
 const MOVED_THRESHOLD = 0.01; // Machine units; more than feedback jitter, far less than either jog
 const STOPPED_VELOCITY = 1e-6;
+// The task states in which the stop confirmation takes "not on" as stopped
+// (the velocity sticks after an E-stop). An unspecified state is not one.
+const MACHINE_NOT_ON_STATES: readonly TaskState[] = [
+  TaskState.STATE_ESTOP,
+  TaskState.STATE_ESTOP_RESET,
+  TaskState.STATE_OFF,
+];
 
 class InterruptedError extends Error {}
+
+/**
+ * A jog stop was dispatched but fresh status did not show the axis stopped,
+ * so the outcome is unknown. Not an InterruptedError: it exits 1 even when
+ * Ctrl+C led to the stop.
+ */
+class StopNotConfirmedError extends Error {}
 
 // Set by Ctrl+C or SIGTERM. The handlers only set this flag; the waits below
 // check it, so the program always leaves through the code that stops the jog.
@@ -104,9 +123,11 @@ function keepRunningWhenOutputIsLost(): void {
 
 /** Sleep, but throw InterruptedError as soon as an interrupt arrives. */
 async function pause(milliseconds: number): Promise<void> {
-  const wakeTime = Date.now() + milliseconds;
-  while (!interrupted && Date.now() < wakeTime) {
-    await new Promise((resolve) => setTimeout(resolve, Math.min(20, wakeTime - Date.now())));
+  // performance.now() is monotonic: a wall-clock step cannot stretch the
+  // hold before a jog stop. Date is only used for gRPC deadlines.
+  const wakeTime = performance.now() + milliseconds;
+  while (!interrupted && performance.now() < wakeTime) {
+    await new Promise((resolve) => setTimeout(resolve, Math.min(20, wakeTime - performance.now())));
   }
   if (interrupted) {
     throw new InterruptedError("Interrupted");
@@ -264,9 +285,9 @@ async function changeAndConfirm(
   }
 
   // Finished is not the same as in effect: check the status, with a deadline.
-  const deadline = Date.now() + STATE_CHANGE_TIMEOUT_MS;
+  const deadline = performance.now() + STATE_CHANGE_TIMEOUT_MS;
   while (!isConfirmed(await getStatus())) {
-    if (Date.now() >= deadline) {
+    if (performance.now() >= deadline) {
       throw new Error(`${description} did not show in the status within ${STATE_CHANGE_TIMEOUT_MS / 1000} s`);
     }
     await pause(POLL_INTERVAL_MS);
@@ -375,8 +396,13 @@ async function prepareForAxisJog(): Promise<void> {
   }
 }
 
-/** Send the jog stop and insist that it was dispatched. */
-async function stopJog(axis: number): Promise<void> {
+/**
+ * Send the jog stop, insist that it was dispatched, and return its answer.
+ *
+ * The answer's linuxcncSerial and connectionId are what the stop confirmation
+ * needs to tell a reading made after LinuxCNC took the stop.
+ */
+async function stopJog(axis: number): Promise<CommandResponse> {
   const axisLetter = AXIS_LETTERS[axis];
   let sent: CommandResponse;
   try {
@@ -391,6 +417,7 @@ async function stopJog(axis: number): Promise<void> {
       `The jog stop for ${axisLetter} was refused: ${sent.errorMessage}. The axis may still be moving: use the E-stop.`
     );
   }
+  return sent;
 }
 
 /**
@@ -406,7 +433,7 @@ async function stopJog(axis: number): Promise<void> {
  */
 async function waitForMotionToEnd(axis: number, startPosition: number): Promise<number> {
   const axisLetter = AXIS_LETTERS[axis];
-  const startedWaiting = Date.now();
+  const startedWaiting = performance.now();
   for (;;) {
     const status = await getStatus();
     requireMachineOn(status);
@@ -417,7 +444,7 @@ async function waitForMotionToEnd(axis: number, startPosition: number): Promise<
       return position;
     }
 
-    const waitedMs = Date.now() - startedWaiting;
+    const waitedMs = performance.now() - startedWaiting;
     if (!hasMoved && waitedMs >= MOTION_START_TIMEOUT_MS) {
       throw new Error(
         `${axisLetter} did not move, so LinuxCNC refused the jog. ${recentOperatorMessages(status)}`
@@ -428,6 +455,117 @@ async function waitForMotionToEnd(axis: number, startPosition: number): Promise<
     }
     await pause(POLL_INTERVAL_MS);
   }
+}
+
+function describeError(err: unknown): string {
+  if (err instanceof InterruptedError) {
+    return "interrupted";
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * True if this status was read after LinuxCNC took the jog stop.
+ *
+ * That needs the stop's linuxcncSerial and connectionId, a status with the
+ * same connectionId, and the task's echo serial at or past the stop's serial.
+ * Serials are int32 and wrap, so the difference is taken as int32. A task
+ * that has not taken the stop (frozen, say) keeps showing its old idle
+ * reading, which must not count as the axis stopped.
+ */
+function statusIsAfterStop(status: LinuxCNCStatus, stopResponse: CommandResponse): boolean {
+  if (stopResponse.linuxcncSerial === undefined || stopResponse.connectionId === "") {
+    return false;
+  }
+  if (status.connectionId !== stopResponse.connectionId || status.task === undefined) {
+    return false;
+  }
+  // (int32)(echo - serial) >= 0
+  return ((status.task.echoSerialNumber - stopResponse.linuxcncSerial) | 0) >= 0;
+}
+
+/**
+ * After a dispatched jog stop, check on fresh status that motion has ended.
+ *
+ * RCS_DONE on the stop means dispatched, not finished, so this reads the
+ * status for at most STOP_CONFIRM_TIMEOUT_MS (plus one GetStatus deadline).
+ * The axis counts as stopped once STOP_CONFIRM_READINGS readings in a row,
+ * each made after LinuxCNC took the stop (statusIsAfterStop), show the
+ * machine on and velocity below STOPPED_VELOCITY. If the stop's answer has no
+ * linuxcncSerial or connectionId (an older server, for one), no reading can
+ * show that, and only the next rule can confirm. The axis also counts as
+ * stopped as soon as the machine is explicitly in E-stop, E-stop reset or
+ * off: an E-stop stops the axis, but the velocity in the status keeps its
+ * last value. An unspecified task state, a status without the task or
+ * trajectory, a reading from another connectionId or one whose echo serial
+ * has not reached the stop's counts as not confirmed, like a failed status
+ * read, and is retried until the time is up.
+ *
+ * It sleeps with a plain timer, not pause(): after Ctrl+C pause() would throw
+ * at once and the check would never run. The wait is bounded instead.
+ */
+async function axisIsConfirmedStopped(stopResponse: CommandResponse): Promise<boolean> {
+  const deadline = performance.now() + STOP_CONFIRM_TIMEOUT_MS;
+  let stillReadings = 0;
+  for (;;) {
+    let status: LinuxCNCStatus | undefined;
+    try {
+      status = await getStatus();
+    } catch {
+      status = undefined;
+      stillReadings = 0;
+    }
+    if (status !== undefined) {
+      const taskState = status.task?.taskState ?? TaskState.TASK_STATE_UNSPECIFIED;
+      if (MACHINE_NOT_ON_STATES.includes(taskState)) {
+        return true;
+      }
+      if (
+        taskState === TaskState.STATE_ON &&
+        status.trajectory !== undefined &&
+        Math.abs(status.trajectory.currentVel) < STOPPED_VELOCITY &&
+        statusIsAfterStop(status, stopResponse)
+      ) {
+        stillReadings += 1;
+        if (stillReadings >= STOP_CONFIRM_READINGS) {
+          return true;
+        }
+      } else {
+        // Moving, or a reading that shows nothing: an unspecified or unknown
+        // task state, no trajectory, or a reading not known to be from after
+        // LinuxCNC took the stop. Not confirmed.
+        stillReadings = 0;
+      }
+    }
+    if (performance.now() >= deadline) {
+      return false;
+    }
+    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+  }
+}
+
+/**
+ * Called after a jog stop was dispatched on a failure or an interrupt.
+ *
+ * Returns if fresh status shows the axis stopped: the caller then rethrows
+ * the earlier error, with its usual exit code. Otherwise the outcome is
+ * unknown, and a StopNotConfirmedError is thrown instead (exit 1), with the
+ * earlier error kept as context.
+ */
+async function throwUnlessStopConfirmed(
+  axis: number,
+  stopResponse: CommandResponse,
+  earlierError: unknown
+): Promise<void> {
+  if (await axisIsConfirmedStopped(stopResponse)) {
+    return;
+  }
+  const axisLetter = AXIS_LETTERS[axis];
+  throw new StopNotConfirmedError(
+    `The jog stop for ${axisLetter} was sent, but no fresh status showed ${axisLetter} stopped ` +
+      `within ${STOP_CONFIRM_TIMEOUT_MS / 1000} s, so the outcome is unknown. The axis may still be ` +
+      `moving: use the E-stop. Earlier error: ${describeError(earlierError)}`
+  );
 }
 
 /** Jog one axis by a fixed distance and wait until it has arrived. */
@@ -452,7 +590,9 @@ async function demoIncrementalJog(): Promise<void> {
     // Interrupted or failed part way (including a start whose answer never
     // came): do not leave the axis moving. When the wait succeeds no stop is
     // needed: the status showed the axis moved and is standing still.
-    await stopJog(INCREMENT_AXIS);
+    const stopResponse = await stopJog(INCREMENT_AXIS);
+    // Dispatched is not stopped: confirm it on fresh status.
+    await throwUnlessStopConfirmed(INCREMENT_AXIS, stopResponse, err);
     throw err;
   }
 
@@ -470,20 +610,32 @@ async function demoContinuousJog(): Promise<void> {
   await pause(0); // Do not start a jog after an interrupt
   keepRunningWhenOutputIsLost();
   try {
-    // From here on the stop below is always sent: after the sleep, on
-    // Ctrl+C and on any error, including a start whose answer never came.
-    // Nothing is printed until the stop has been sent.
+    // From here on a stop is always sent: after the sleep, on Ctrl+C and on
+    // any error, including a start whose answer never came. Nothing is
+    // printed until the stop has been sent.
     const sent = await jogContinuous(CONTINUOUS_AXIS, JOG_VELOCITY);
     if (sent.status !== RcsStatus.RCS_DONE) {
       throw new Error(`Continuous jog was refused: ${sent.errorMessage}`);
     }
     await pause(CONTINUOUS_JOG_SECONDS * 1000);
-  } finally {
-    await stopJog(CONTINUOUS_AXIS);
+  } catch (err) {
+    const stopResponse = await stopJog(CONTINUOUS_AXIS);
+    // Dispatched is not stopped: confirm it on fresh status.
+    await throwUnlessStopConfirmed(CONTINUOUS_AXIS, stopResponse, err);
+    throw err;
   }
+  const stopResponse = await stopJog(CONTINUOUS_AXIS);
   console.log("Jog stop sent.");
 
-  const endPosition = await waitForMotionToEnd(CONTINUOUS_AXIS, startPosition);
+  let endPosition: number;
+  try {
+    endPosition = await waitForMotionToEnd(CONTINUOUS_AXIS, startPosition);
+  } catch (err) {
+    // The stop was dispatched but the wait did not see the axis stop (a
+    // failed status read, Ctrl+C, still moving): check once more.
+    await throwUnlessStopConfirmed(CONTINUOUS_AXIS, stopResponse, err);
+    throw err;
+  }
   console.log(`${axisLetter} moved from ${startPosition.toFixed(4)} to ${endPosition.toFixed(4)}`);
 }
 

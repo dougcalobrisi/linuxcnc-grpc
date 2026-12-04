@@ -978,6 +978,14 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         # One INI read at a time outside a connect (the deferred read).
         # Taken before the state lock, never while holding it.
         self._ini_read_serializer = threading.Lock()
+        # INI reads made so far (each _read_ini_values call through
+        # _admitted_ini_read), counted inside the serializer and under the
+        # state lock, in the same lock hold that installs (or drops) the
+        # read's result, so "a read completed" and what it left are seen
+        # together. A connect samples it with _ini_settings in one hold of
+        # the state lock, before and after its wait, to know that a read ran
+        # meanwhile.
+        self._ini_reads_made = 0
         self._incomplete_ini_settings_logged = False
         # Set once (by _declare_linuxcnc_gone, never cleared) when the LinuxCNC
         # this process is attached to turns out to be gone: a description of
@@ -1201,7 +1209,9 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                 # status that shows the machine not in cycle
                 # (_refresh_ini_settings_if_due). Both results are only
                 # applied when publishing.
-                ini_settings = self._read_ini_for_a_connect(new_stat, expected_snapshot)
+                ini_settings = self._read_ini_for_a_connect(
+                    new_stat, expected_snapshot, read_before_the_new_channel
+                )
                 auto_error_mode = (
                     self._auto_error_mode_for(ini_settings)
                     if self._error_broker.mode == ERROR_CHANNEL_AUTO else None
@@ -1239,7 +1249,13 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             self._compare_nml_file_with_ini(new_stat, ini_nml_files)
             # The first look at the shared memory segments: a process that
             # attached HAL or the status of a LinuxCNC that was shutting down
-            # finds out here, before it answers anything.
+            # finds out here. Not before it answers anything: the connection
+            # was published above (_swap_in_connection called
+            # _set_connected(True)), so RPCs may already be using it, and
+            # this check runs milliseconds later. A survivor of a LinuxCNC
+            # that is going away is caught here, or by the check every
+            # command that is not a stop makes with the turn held, or by the
+            # instance watch.
             self._check_linuxcnc_instance()
             return True
 
@@ -1322,11 +1338,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         # channel), and a stop written to it and not taken may still be in
         # its queue: it keeps holding, and the new read is evidence like any
         # other.
-        new_linuxcnc = (
-            previous_read is not None
-            and new_echo is not None
-            and _signed_serial_difference(new_echo, previous_read) < 0
-        )
+        new_linuxcnc = self._status_is_from_a_restarted_linuxcnc(new_stat, previous_read)
         with self._dispatch_lock:
             # A new command channel starts its own serial bookkeeping, so the
             # record made through the previous one no longer means anything.
@@ -1352,6 +1364,22 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         # earlier connection read.
         self._ini_settings = ini_settings
         self._set_connected(True)
+
+    @staticmethod
+    def _status_is_from_a_restarted_linuxcnc(new_stat, previous_read: int | None) -> bool:
+        """
+        Whether a connect's new status comes from a LinuxCNC that started
+        again: its echo serial is behind previous_read, the newest good read
+        before the new channel's first poll (LinuxCNC's echo serial only
+        moves forward). The one test a connect uses to tell a new LinuxCNC
+        (_swap_in_connection, _read_ini_for_a_connect). Reads no status.
+        """
+        new_echo = _as_plain_int(getattr(new_stat, "echo_serial_number", None))
+        return (
+            previous_read is not None
+            and new_echo is not None
+            and _signed_serial_difference(new_echo, previous_read) < 0
+        )
 
     def _auto_error_mode_for(self, ini_settings: "IniSettings | None") -> str:
         """
@@ -1491,7 +1519,10 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         here, after the read before it. The read is made with no lock held.
         apply_result, if given, is called with the result while the read is
         still the only one, and must validate it itself under the state
-        lock. Returns what was read, or None.
+        lock, and count the read (_count_ini_read) in the lock hold that
+        installs or drops it, so a connect never sees the count of a read
+        without what that read left. Without apply_result the read is
+        counted here, under the state lock. Returns what was read, or None.
         """
         if not self._ini_read_serializer.acquire(blocking=wait_for_a_read_in_progress):
             return None
@@ -1503,22 +1534,57 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             ini_settings = self._read_ini_values(*plan)
             if apply_result is not None:
                 apply_result(ini_settings)
+            else:
+                with self._lock:
+                    self._count_ini_read()
             return ini_settings
         finally:
             self._ini_read_serializer.release()
 
-    def _read_ini_for_a_connect(self, new_stat, expected_snapshot) -> "IniSettings | None":
+    def _count_ini_read(self) -> None:
+        """Count one INI read made (_ini_reads_made). Caller holds self._lock."""
+        self._ini_reads_made += 1
+
+    def _read_ini_for_a_connect(
+        self, new_stat, expected_snapshot, read_before_the_new_channel: int | None = None
+    ) -> "IniSettings | None":
         """
         The INI read of a connect, made before it publishes, or None when
-        the new status shows the machine in cycle (or the connect is no
-        longer wanted). Waits for a deferred read in progress, then checks
-        again under the state lock. Never raises: a connect must not fail
-        over the INI file.
+        the machine is in cycle (or the connect is no longer wanted). Waits
+        for a deferred read in progress, then checks again under the state
+        lock. Never raises: a connect must not fail over the INI file.
+
+        If a deferred read ran while this connect waited, new_stat is no
+        longer the newest status the server has: the published one
+        (self._stat, polled by the watch or GetMachineConfig for that read,
+        or by any RPC since) may be newer. So then the read is also deferred
+        when that status shows the machine in cycle; and if the read it
+        waited behind installed settings for the same INI file that cover
+        every key new_stat needs, those are used instead of reading the file
+        a second time. That read ran while new_stat's LinuxCNC was running
+        (it ended after new_stat was polled), so it read the file that
+        LinuxCNC runs with, unless new_stat comes from a LinuxCNC that
+        started again (_status_is_from_a_restarted_linuxcnc with
+        read_before_the_new_channel): that read may have opened the file
+        before the restart (an INI file edited at the same path), so its
+        settings are not reused then and the file is read again.
+
+        The read count and the installed settings are sampled together, in
+        one hold of the state lock, and a deferred read counts itself in
+        the hold that installs its result: a read that completed during the
+        wait always shows as a changed count, with what it left.
         """
         machine_was_in_cycle = False
+        settings_reused = None
+        with self._lock:
+            ini_reads_before_the_wait = self._ini_reads_made
+            ini_settings_before_the_wait = self._ini_settings
+        restarted_linuxcnc = self._status_is_from_a_restarted_linuxcnc(
+            new_stat, read_before_the_new_channel
+        )
 
         def read_plan():
-            nonlocal machine_was_in_cycle
+            nonlocal machine_was_in_cycle, settings_reused
             if self._stop_requested.is_set() or self._linuxcnc_gone_reason is not None:
                 return None
             if expected_snapshot is not None and expected_snapshot != (
@@ -1528,7 +1594,30 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             if machine_is_in_cycle(new_stat):
                 machine_was_in_cycle = True
                 return None
-            return self._ini_values_to_read(new_stat)
+            planned_read = self._ini_values_to_read(new_stat)
+            if self._ini_reads_made == ini_reads_before_the_wait:
+                return planned_read
+            # A read ran while this connect waited for it.
+            cached_settings = self._ini_settings
+            planned_filename, planned_keys = planned_read
+            if (
+                not restarted_linuxcnc
+                and cached_settings is not None
+                and cached_settings is not ini_settings_before_the_wait
+                and cached_settings.readable
+                and cached_settings.ini_filename == planned_filename
+                and cached_settings.covers(planned_keys)
+            ):
+                settings_reused = cached_settings
+                return None
+            if (
+                self._connected
+                and self._stat is not None
+                and machine_is_in_cycle(self._stat)
+            ):
+                machine_was_in_cycle = True
+                return None
+            return planned_read
 
         try:
             ini_settings = self._admitted_ini_read(read_plan, wait_for_a_read_in_progress=True)
@@ -1536,6 +1625,12 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             # A status the key list cannot be made from, say.
             logger.warning(f"The INI file was not read at the connect: {type(e).__name__}: {e}")
             return None
+        if settings_reused is not None:
+            logger.info(
+                f"Using the INI values read from {settings_reused.ini_filename!r} while this "
+                "connect waited, instead of reading the file again"
+            )
+            return settings_reused
         if machine_was_in_cycle:
             self._log_ini_read_deferred()
         return ini_settings
@@ -1600,6 +1695,10 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             # The gone lock too: a holder of the turn sets the gone reason
             # under it alone, and nothing may be applied once it is set.
             with self._lock, self._gone_lock:
+                # First, in the hold that installs or drops the result: a
+                # connect that samples the count sees what this read left
+                # with it (see _read_ini_for_a_connect).
+                self._count_ini_read()
                 if (
                     self._stop_requested.is_set()
                     or self._linuxcnc_gone_reason is not None
@@ -2177,8 +2276,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
 
         A command that is not a stop and that a stop has overtaken since it
         arrived: refused, nothing handed over (the _command property makes
-        the same check earlier; this one closes the gap between that check
-        and the write). Not gone: through the current helper. Gone and the command only
+        the same check earlier; this one narrows the gap after that check
+        to the write itself, as the request line is built before it is asked). Not gone: through the current helper. Gone and the command only
         stops things: through a helper started after the transition (one
         that predates it may be attached to the LinuxCNC that is gone).
         Gone otherwise: refused, nothing handed over. The gone flag is set
@@ -2575,7 +2674,10 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         """
         Attempt to reconnect with exponential backoff.
 
-        Called by an RPC whose poll of LinuxCNC raised.
+        Called by an RPC whose poll of LinuxCNC raised. Attempts are
+        INITIAL_RECONNECT_INTERVAL apart, doubling, up to
+        MAX_RECONNECT_INTERVAL; there is no wait after the last one. The
+        waits are on the stop flag, so close() ends them at once.
 
         Args:
             failed_connection: _connection_snapshot() of the connection whose
@@ -2598,6 +2700,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         while interval <= MAX_RECONNECT_INTERVAL:
             if self._stop_requested.is_set() or self._linuxcnc_gone_reason is not None:
                 return False
+            is_last_attempt = interval * 2 > MAX_RECONNECT_INTERVAL
+            retry_text = "not retrying" if is_last_attempt else f"retrying in {interval}s"
             # Never try to connect from this process while LinuxCNC may be
             # down: one failed attempt breaks the linuxcnc module for good
             # (see _linuxcnc_is_reachable). Ask a child process first.
@@ -2615,10 +2719,15 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                         or self._linuxcnc_gone_reason is not None
                     )
                 except Exception as e:
-                    logger.warning(f"Reconnect failed, retrying in {interval}s: {e}")
+                    logger.warning(f"Reconnect failed, {retry_text}: {e}")
             else:
-                logger.warning(f"LinuxCNC is not reachable, retrying in {interval}s")
-            time.sleep(interval)
+                logger.warning(f"LinuxCNC is not reachable, {retry_text}")
+            if is_last_attempt:
+                break
+            # The stop flag, not time.sleep: close() sets it, so a shutdown
+            # does not wait out the backoff (up to 8 s) of an RPC in here.
+            if self._stop_requested.wait(interval):
+                return False
             interval *= 2
         logger.error("Failed to reconnect to LinuxCNC after max retries")
         return False
@@ -4477,7 +4586,7 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         what it left (RCS_EXEC at the timeout if the send outlasts it); a
         stop is such a command like any other. If there is no command
         (nothing sent since connecting) and no stop is held, it returns
-        RCS_DONE at once. A command sent during the
+        RCS_DONE at once, without reading the status. A command sent during the
         wait is not followed: once LinuxCNC has moved past the awaited one,
         the answer is RCS_DONE.
 
@@ -4579,6 +4688,23 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     awaited = self._resolve_wait_target(awaited)
                 if awaited[0] == "unknown":
                     return self._outcome_unknown_response(request, awaited[1])
+                if awaited == ("record", None):
+                    # Rule 1: no record, nothing being sent and no stop held
+                    # (_latest_command_to_wait_on gives an unknown outcome
+                    # for a missing record while the hold is active, and a
+                    # stop that was written leaves a record). There
+                    # is no command of ours to wait for, so the answer is
+                    # RCS_DONE without reading the status: a read that
+                    # fails, or a status that cannot be read, says nothing
+                    # about a command that does not exist. The gone flag is
+                    # checked again first, as before any answer made in the
+                    # loop: set after the check at the top of this pass (a
+                    # holder of the turn sets it without any lock this wait
+                    # takes), it means the outcome is not known, not done.
+                    if self._linuxcnc_gone_reason is not None:
+                        return self._linuxcnc_gone_during_wait_response(request)
+                    result = linuxcnc.RCS_DONE
+                    break
 
                 status_was_read = False
                 if awaited[0] == "record":
@@ -5095,8 +5221,16 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                         "Only regular files can be read"
                     )
                     return
-                nc_file.seek(request.offset)
-                content = nc_file.read(chunk_size)
+                if request.offset >= stat_before_read.st_size:
+                    # Nothing to read there. No seek either: a seek past
+                    # the largest offset the file system allows raises
+                    # EINVAL, which would be answered INTERNAL. The fstat
+                    # below and its comparison still run, so a file that
+                    # grew meanwhile is ABORTED as before.
+                    content = b""
+                else:
+                    nc_file.seek(request.offset)
+                    content = nc_file.read(chunk_size)
                 # Size and mtime are taken from the open file, after the
                 # read: they describe the file the content came from, and a
                 # file truncated just before the read reports its new size,
@@ -5284,8 +5418,25 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             # they were not (the machine was in cycle then), the first pass
             # polls, and the read is made between the passes if that poll
             # shows the machine not in cycle; the second pass answers from it
-            # or refuses.
-            for answer_pass in range(2):
+            # or refuses. If the first poll showed the machine in cycle and
+            # the second shows it idle, that idle poll gets the read too, and
+            # a third pass answers from it or refuses: one read admitted by
+            # an idle poll per call, at most three polls.
+            refresh_tried_on_an_idle_poll = False
+            # The NC files directory is resolved once, before any pass and
+            # with no lock held: Path.resolve() and os.stat() are file system
+            # calls, which can block on a slow or hung mount, and nothing may
+            # wait on I/O holding the state lock. A failure of any kind
+            # (ELOOP, say) is raised where the answer is built, as before, so
+            # a call found gone, unreadable or refused in cycle is still
+            # answered that way rather than INTERNAL.
+            try:
+                allowed_dir = self._resolved_nc_files_dir()
+                nc_files_dir_error = None
+            except Exception as resolve_error:
+                allowed_dir = None
+                nc_files_dir_error = resolve_error
+            for answer_pass in range(3):
                 with self._lock:
                     # In the lock hold of the poll (see GetStatus).
                     if self._linuxcnc_gone_reason is not None:
@@ -5294,7 +5445,8 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                     self._poll_status()
                     ini_settings = self._current_ini_settings()
                     if ini_settings is not None:
-                        allowed_dir = self._resolved_nc_files_dir()
+                        if nc_files_dir_error is not None:
+                            raise nc_files_dir_error
                         return build_machine_config(
                             self._stat,
                             self._ini_lookup_for_this_status(ini_settings),
@@ -5303,11 +5455,17 @@ class LinuxCNCServiceServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
                                 self._stat, version=self._version
                             )._map_kinematics_type(self._stat.kinematics_type),
                         )
-                if answer_pass == 0:
-                    # No lock held: the INI read stops the whole process
-                    # while it runs, and is made only if this poll shows the
-                    # machine not in cycle.
-                    self._refresh_ini_settings_if_due(wait_for_a_read_in_progress=True)
+                    polled_machine_in_cycle = machine_is_in_cycle(self._stat)
+                if answer_pass == 2 or refresh_tried_on_an_idle_poll:
+                    break
+                if answer_pass == 1 and polled_machine_in_cycle:
+                    break  # still in cycle: refused
+                if not polled_machine_in_cycle:
+                    refresh_tried_on_an_idle_poll = True
+                # No lock held: the INI read stops the whole process while
+                # it runs, and is made only if the newest status shows the
+                # machine not in cycle.
+                self._refresh_ini_settings_if_due(wait_for_a_read_in_progress=True)
             ini_not_read_in_cycle = True  # aborted below, outside the try
         except _LinuxCNCFoundGone:
             pass  # aborted below, outside the try

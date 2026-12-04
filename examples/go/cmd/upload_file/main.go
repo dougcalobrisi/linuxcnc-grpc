@@ -1,10 +1,12 @@
 // Upload File Example
 //
 // Uploads a G-code file to the LinuxCNC nc_files directory via gRPC,
-// lists files to confirm, and optionally cleans up.
+// lists files to confirm, and leaves the file there unless --cleanup is given.
 //
 // The upload never replaces a file: if the name is already taken the example
-// stops, and --cleanup only deletes a file this run created.
+// stops. --cleanup is off by default and deletes by name: if another client
+// replaced the file under the same name after this run uploaded it, that
+// client's file is the one deleted.
 //
 // Usage:
 //
@@ -29,6 +31,8 @@ import (
 
 // rpcTimeout is the deadline of every RPC.
 const rpcTimeout = 10 * time.Second
+
+const deleteByNameWarning = "Deletion is by name: if another client replaced the file under this name since the upload, that client's file is the one deleted."
 
 const sampleGCode = `(Sample G-code uploaded via gRPC)
 G21 (metric)
@@ -71,7 +75,8 @@ func listFiles(client pb.LinuxCNCServiceClient) error {
 }
 
 func deleteFile(client pb.LinuxCNCServiceClient, filename string) error {
-	fmt.Printf("\nDeleting '%s'...\n", filename)
+	fmt.Printf("\nDeleting '%s' (--cleanup)...\n", filename)
+	fmt.Printf("  %s\n", deleteByNameWarning)
 	ctx, cancel := rpcContext()
 	defer cancel()
 	deleteResponse, err := client.DeleteFile(ctx, &pb.DeleteFileRequest{Filename: filename})
@@ -111,12 +116,14 @@ func run(host string, port int, filename string, cleanup bool) error {
 	fmt.Printf("  Written to: %s\n", uploadResponse.GetPath())
 	fmt.Printf("  Size: %d bytes\n", len(sampleGCode))
 
-	// From here on this run has created the file, so --cleanup can delete it
-	// without ever deleting a file that was there before.
+	// From here on this run has created the file, so --cleanup never deletes
+	// a file that was there before the upload. It deletes by name, so a later
+	// replacement by another client is not protected.
 	listError := listFiles(client)
 	if cleanup {
 		return errors.Join(listError, deleteFile(client, filename))
 	}
+	fmt.Printf("\n'%s' was left on the machine. Delete it in the LinuxCNC GUI or the nc_files directory, or with the DeleteFile RPC, when you no longer need it.\n", filename)
 	return listError
 }
 
@@ -124,7 +131,7 @@ func main() {
 	host := flag.String("host", "localhost", "gRPC server host")
 	port := flag.Int("port", 50051, "gRPC server port")
 	filename := flag.String("filename", "grpc_example.ngc", "Name to upload as")
-	cleanup := flag.Bool("cleanup", false, "Delete the uploaded file afterwards")
+	cleanup := flag.Bool("cleanup", false, "Delete the uploaded file afterwards. Deletion is by name: a file another client put under the same name since the upload is deleted instead")
 	flag.Parse()
 
 	if err := run(*host, *port, *filename, *cleanup); err != nil {

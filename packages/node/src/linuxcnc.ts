@@ -1575,7 +1575,7 @@ export interface UploadFileRequest {
 export interface UploadFileResponse {
   /** Absolute path where file was written */
   path: string;
-  /** True if an existing file was replaced */
+  /** True if a file already existed at the name when the server checked (one stat before the write; not atomic with the replace) */
   overwritten: boolean;
 }
 
@@ -1809,7 +1809,8 @@ export interface ServerInfo {
   /**
    * True once the server has connected to LinuxCNC. False while it is waiting
    * for LinuxCNC to start; the RPCs that need LinuxCNC answer UNAVAILABLE then.
-   * It is what the server holds, not a check of LinuxCNC made for this call.
+   * It is the server's connection state, not a check of LinuxCNC made for this
+   * call, so it can lag a LinuxCNC that has exited until the server notices.
    */
   linuxcncConnected: boolean;
   /**
@@ -10869,9 +10870,13 @@ export const LinuxCNCServiceService = {
   },
   /**
    * Get the server's version and whether it is connected to LinuxCNC.
-   * Answers also while the server is waiting for LinuxCNC, and never waits
-   * behind a command. A 1.0 server does not have this RPC and answers
-   * UNIMPLEMENTED, which is how a client tells a 1.0 server from a later one.
+   * Answers also while the server is waiting for LinuxCNC, and takes no lock
+   * and never waits behind a command; it still needs a free worker thread of
+   * the server's general pool, and waits for one when all are busy. A 1.0
+   * server does not have this RPC and answers UNIMPLEMENTED. UNIMPLEMENTED or
+   * an answer says only whether the server has this RPC; server_version tells
+   * the rest only for published releases (a build from an unreleased commit
+   * can report an older or pre-release version).
    */
   getServerInfo: {
     path: "/linuxcnc.LinuxCNCService/GetServerInfo",
@@ -10921,9 +10926,13 @@ export interface LinuxCNCServiceServer extends UntypedServiceImplementation {
   getMachineConfig: handleUnaryCall<GetMachineConfigRequest, MachineConfig>;
   /**
    * Get the server's version and whether it is connected to LinuxCNC.
-   * Answers also while the server is waiting for LinuxCNC, and never waits
-   * behind a command. A 1.0 server does not have this RPC and answers
-   * UNIMPLEMENTED, which is how a client tells a 1.0 server from a later one.
+   * Answers also while the server is waiting for LinuxCNC, and takes no lock
+   * and never waits behind a command; it still needs a free worker thread of
+   * the server's general pool, and waits for one when all are busy. A 1.0
+   * server does not have this RPC and answers UNIMPLEMENTED. UNIMPLEMENTED or
+   * an answer says only whether the server has this RPC; server_version tells
+   * the rest only for published releases (a build from an unreleased commit
+   * can report an older or pre-release version).
    */
   getServerInfo: handleUnaryCall<GetServerInfoRequest, ServerInfo>;
 }
@@ -11101,9 +11110,13 @@ export interface LinuxCNCServiceClient extends Client {
   ): ClientUnaryCall;
   /**
    * Get the server's version and whether it is connected to LinuxCNC.
-   * Answers also while the server is waiting for LinuxCNC, and never waits
-   * behind a command. A 1.0 server does not have this RPC and answers
-   * UNIMPLEMENTED, which is how a client tells a 1.0 server from a later one.
+   * Answers also while the server is waiting for LinuxCNC, and takes no lock
+   * and never waits behind a command; it still needs a free worker thread of
+   * the server's general pool, and waits for one when all are busy. A 1.0
+   * server does not have this RPC and answers UNIMPLEMENTED. UNIMPLEMENTED or
+   * an answer says only whether the server has this RPC; server_version tells
+   * the rest only for published releases (a build from an unreleased commit
+   * can report an older or pre-release version).
    */
   getServerInfo(
     request: GetServerInfoRequest,

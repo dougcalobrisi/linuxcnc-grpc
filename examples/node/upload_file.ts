@@ -2,10 +2,12 @@
  * Upload File Example
  *
  * Uploads a G-code file to the LinuxCNC nc_files directory via gRPC,
- * lists files to confirm, and optionally cleans up.
+ * lists files to confirm, and leaves the file there unless --cleanup is given.
  *
  * The upload never replaces a file: if the name is already taken the example
- * stops, and --cleanup only deletes a file this run created.
+ * stops. --cleanup is off by default and deletes by name: if another client
+ * replaced the file under the same name after this run uploaded it, that
+ * client's file is the one deleted.
  *
  * Usage:
  *   npx tsx upload_file.ts [--host HOST] [--port PORT] [--filename NAME] [--cleanup]
@@ -30,7 +32,11 @@ program
   .option("--host <host>", "gRPC server host", "localhost")
   .option("--port <port>", "gRPC server port", "50051")
   .option("--filename <name>", "Name to upload as", "grpc_example.ngc")
-  .option("--cleanup", "Delete the uploaded file afterwards")
+  .option(
+    "--cleanup",
+    "Delete the uploaded file afterwards (off by default). Deletion is by name: a file another " +
+      "client put under the same name since the upload is deleted instead"
+  )
   .parse();
 
 const opts = program.opts();
@@ -38,6 +44,10 @@ const address = `${opts.host}:${opts.port}`;
 const filename: string = opts.filename;
 
 const RPC_TIMEOUT_MS = 10000; // Deadline of every RPC
+
+const DELETE_BY_NAME_WARNING =
+  "Deletion is by name: if another client replaced the file under this name since the upload, " +
+  "that client's file is the one deleted.";
 
 const sampleGCode = `(Sample G-code uploaded via gRPC)
 G21 (metric)
@@ -102,8 +112,9 @@ function errorText(err: unknown): string {
 }
 
 async function main(): Promise<void> {
-  // True only once this run has created the file, so that --cleanup can
-  // never delete a file that was there before.
+  // True only once this run has created the file, so that --cleanup never
+  // deletes a file that was there before the upload. It deletes by name, so a
+  // later replacement by another client is not protected.
   let fileWasCreated = false;
 
   try {
@@ -146,9 +157,15 @@ async function main(): Promise<void> {
   try {
     // Optionally clean up, but only the file this run created.
     if (opts.cleanup && fileWasCreated) {
-      console.log(`\nDeleting '${filename}'...`);
+      console.log(`\nDeleting '${filename}' (--cleanup)...`);
+      console.log(`  ${DELETE_BY_NAME_WARNING}`);
       const deleteResponse = await deleteFile(DeleteFileRequest.create({ filename }));
       console.log(`  Deleted: ${deleteResponse.path}`);
+    } else if (fileWasCreated) {
+      console.log(
+        `\n'${filename}' was left on the machine. Delete it in the LinuxCNC GUI or the nc_files ` +
+          "directory, or with the DeleteFile RPC, when you no longer need it."
+      );
     }
   } catch (err) {
     console.error(`Could not delete '${filename}': ${errorText(err)}`);

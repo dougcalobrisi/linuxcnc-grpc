@@ -50,6 +50,20 @@ Example Go clients demonstrating how to connect to and use the LinuxCNC gRPC ser
   part way; when it completed normally and the status shows the axis moved
   and is standing still, no stop is sent. If a stop fails, the example says
   the axis may still be moving and exits 1.
+- A dispatched stop (`RCS_DONE`) is not taken as a stopped axis. After a stop
+  sent on a failure or Ctrl+C, or when the wait after the normal stop fails,
+  `jog_axis` reads fresh status for up to 2 seconds (plus one `GetStatus`
+  deadline). If it cannot see the axis stopped (velocity zero on three
+  readings in a row with the machine on, or the machine in E-stop, E-stop
+  reset or off; an unspecified state or a status without the task or
+  trajectory shows nothing and is read again), it says the outcome is
+  unknown, that the axis may still be moving and to use the E-stop, keeps
+  the earlier error in the message, and exits 1, also after Ctrl+C. A still
+  reading counts only if it was made after LinuxCNC took the stop: the
+  status has the stop's `connection_id` and an `echo_serial_number` at or
+  past the stop's `linuxcnc_serial`. A frozen task keeps showing its old
+  idle reading, which proves nothing. Without those two fields in the stop's
+  answer (an older server) only E-stop, E-stop reset or off confirms.
 - `mdi_command` reports `Done.` only when the command finished. `RCS_DONE`
   from `WaitComplete` is not enough for that: the wait also ends when
   LinuxCNC takes a later command from any client, while the MDI move may
@@ -67,7 +81,11 @@ Example Go clients demonstrating how to connect to and use the LinuxCNC gRPC ser
   code at the end is non-zero if any command failed.
 
 `upload_file` never replaces a file: if the name is taken it stops (pick
-another with `--filename`), and `--cleanup` deletes only the file it uploaded.
+another with `--filename`). It leaves the uploaded file on the machine and
+says how to delete it. `--cleanup` (off by default) deletes it afterwards, by
+name: if another client replaced the file under that name after the upload,
+that client's file is the one deleted, and the example warns about this
+before it deletes.
 
 `stream_status` and `hal_query watch` exit 0 on Ctrl+C and non-zero when the
 stream fails or the server cancels it. `stream_status` also gives up, and
@@ -99,7 +117,7 @@ go run ./cmd/hal_query signals
 go run ./cmd/hal_query components
 go run ./cmd/hal_query watch spindle.0.speed-out axis.x.pos-cmd
 
-# Upload a sample G-code file, list files, then delete the upload
+# Upload a sample G-code file, list files, then delete it by name (see above)
 go run ./cmd/upload_file --cleanup
 ```
 
