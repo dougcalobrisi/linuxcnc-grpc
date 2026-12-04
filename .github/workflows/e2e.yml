@@ -121,7 +121,12 @@ jobs:
           # Copy config to /tmp so we don't modify the cached ~/linuxcnc directory.
           # Modifying files in-place causes the Post Cache step's tar to fail with
           # "file changed as we read it".
-          SIM_DIR=/tmp/linuxcnc-sim
+          # The copy keeps LinuxCNC's configs/sim/ layout: the e2e tests change
+          # the machine only when the server's INI path is in a configs/sim/
+          # (or sample-configs/sim/) directory (see "Simulator guard" in
+          # tests/test_e2e.py).
+          SIM_DIR=/tmp/linuxcnc-sim/configs/sim/axis
+          mkdir -p "$(dirname "$SIM_DIR")"
           cp -r "$(dirname "$SIM_INI_SRC")" "$SIM_DIR"
           SIM_INI="$SIM_DIR/$(basename "$SIM_INI_SRC")"
 
@@ -179,6 +184,11 @@ jobs:
           fi
 
       - name: Run e2e tests
+        env:
+          # Lets the tests change the machine (power on, home, jog, MDI,
+          # programs, files, freezing the task); they also check that the
+          # server's INI file is a simulator configuration.
+          LINUXCNC_GRPC_E2E_SIM: "1"
         run: |
           source ~/linuxcnc/scripts/rip-environment
           uv run python -m pytest tests/test_e2e.py -v -m e2e --tb=long -rs \

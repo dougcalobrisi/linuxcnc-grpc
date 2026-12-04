@@ -44,6 +44,57 @@ against LinuxCNC's fixed arrays, `LINUXCNC_JOINT_SLOT_COUNT`/`LINUXCNC_SPINDLE_S
 refuses a stop with a bad index like any refused command: `RCS_ERROR` with its
 `command_rejection_message` text, `not_sent` true.
 
+The mock also remembers only the last `MOCK_ISSUED_SERIALS_REMEMBERED` (4096) serials
+`SendCommand` issued, in a `deque` with that `maxlen`, like the real server's
+`ISSUED_SERIALS_REMEMBERED` (mirrored, since `linuxcnc_service.py` imports `linuxcnc`; keep the
+two equal). `MockServerFixture` sends the mock's stderr to a temporary file, not a pipe: the
+mock logs every RPC, and an unread pipe filled after about 64 KiB and blocked the mock in the
+middle of an RPC (measured: the 4097-command test in `test_integration.py` hung).
+
+**E2E simulator guard** (`tests/test_e2e.py`, "Simulator guard"): the suite talks to whatever
+answers on `localhost:50051`. Every test not marked `@reads_only` (a plain decorator setting
+`e2e_reads_only` on the test or class, not a pytest marker) changes the machine and runs only
+with `LINUXCNC_GRPC_E2E_SIM=1`; without it the `machine_on` fixture skips it, before any
+command. With it, the session fixture `simulator_guard_skip_reason` reads
+`status.task.ini_filename` (no command) and stops the whole run (`pytest.exit`) unless the path
+has a `sim` directory right below `configs` or `sample-configs`. The per-test `machine_on`
+fixture checks again on one fresh status read (`simulator_guard_check`) before it changes
+anything, so a server replaced on the same port during the run is not trusted from the
+session's first answer (checked against a stub that answered a sim INI and then a non-sim
+one: the second read stopped the run, no command sent). `task_of_this_linuxcnc`
+checks the same again before any process is frozen. The guard is a check against mistakes
+based on the INI path, not proof of a simulator: never point the e2e suite at a machine
+with hardware. CI's e2e job sets the variable and copies
+the sim config to `/tmp/linuxcnc-sim/configs/sim/axis/`; its "really ran" step must not
+tolerate the guard's skip reason. `test_get_status_task_state_is_on` and
+`test_stream_status_yields_updates` assert `STATE_ON`, so they are not read-only. Tests that
+start motion do it inside a `try` whose `finally` calls `stop_axis_jog_quietly` or
+`abort_quietly` (bounded by `CLEANUP_RPC_TIMEOUT`, logging instead of raising). The cleanup
+is skipped only after a fresh status showed the motion stopped, never because a stop or
+abort was sent: `test_wait_complete_timeout` sets `stop_verified` only after
+`wait_for_motion_stopped` (interpreter idle, in position, velocity below
+`MOTION_STOPPED_VELOCITY`) and clears it again before the return-to-origin move, so a failed
+normal abort and a failed return move both end in the cleanup abort. `test_jog_increment`
+sends no stop once the increment is seen complete (X within `JOG_INCREMENT_TOLERANCE` of
+its target and the axis velocity near zero): a stop during the increment would cut it
+short. `test_jog_continuous_and_stop` waits, bounded, for the axis velocity to drop after
+its stop. Motion RPCs in these tests have a deadline (`MOTION_RPC_TIMEOUT`).
+`test_program_step` sends steps one at a time, each asserted `RCS_DONE`, until X reaches the
+first line's target (`STEP_FIRST_TARGET_X`, within `STEP_POSITION_TOLERANCE`) from a start at
+least 1 unit away, at most `STEP_MAX_STEPS_TO_FIRST_TARGET` steps: measured on the 2.9.3
+simulator, from idle the first step only starts the program (paused), the second reads line 1
+and the third moves X. It then checks for `STEP_HOLD_SECONDS` that X stays there: refused or
+ignored steps and a step that runs on into the second line both fail. The frozen-task E-stop
+test waits, after the E-stop's echo, until the task's `state` is no longer `RCS_EXEC` before it
+checks `task_state`: the task echoes a command when it takes it, and a status with the E-stop's
+echo was measured still executing it (`task_state` `STATE_ESTOP_RESET`). `WatchValues` reads each name's
+first value without sending a batch and sends no headers before the first batch, so a client
+cannot see when that read happened; `test_watch_values_receives_updates` therefore watches
+`iocontrol.0.coolant-flood` next to `motion.in-position` and toggles flood (up to
+`WATCH_MAX_TOGGLES`, `WATCH_TOGGLE_WAIT_SECONDS` apart) until a batch shows it, and only
+then starts the move. Before this, a move that ended before the first read gave no batch and
+the test timed out. Its cleanup turns flood off.
+
 **Tests and helper processes**: an autouse fixture in `tests/conftest.py` (`helper_stand_in`)
 puts `tests/helper_stand_in/` first on `PYTHONPATH` for every test, so any helper a test starts
 imports the stand-in `linuxcnc` module, never a real one. The stand-in is steered through

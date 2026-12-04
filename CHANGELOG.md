@@ -29,6 +29,10 @@ All notable changes to linuxcnc-grpc (the server and the Python, Go, Node.js and
 - `scripts/wait-for-linuxcnc.py` refuses a NaN, infinite or negative `--timeout` or `--interval` (a NaN timeout used to wait forever).
 - `scripts/publish-all.sh` refuses `--allow-dirty` together with `--tag`, so a tree with uncommitted changes is never tagged as the published release.
 - `make docs-setup` clones hugo-book v0.16.0 and checks its commit, the theme the docs workflow uses (the workflow now runs `make docs-setup`). An existing `docs/themes/hugo-book` at another commit makes it fail; remove the folder and run it again. The docs workflow also runs when the workflow file or the `Makefile` changes.
+- **The e2e tests change the machine only with `LINUXCNC_GRPC_E2E_SIM=1` and against a LinuxCNC simulator configuration** (an INI file under `configs/sim/` or `sample-configs/sim/`). Without the variable only the read-only tests run; with it, against any other INI file, the run stops before sending a command. The INI path is checked again before every machine-changing test. The CI e2e job sets the variable and copies its simulator configuration under `configs/sim/`. The check guards against mistakes; it does not prove the machine is a simulator, so never run the e2e suite against a machine with hardware.
+- E2E tests that start motion stop it (a bounded jog stop or abort) unless a fresh status has shown it stopped, and the incremental jog test requires the full increment.
+- The e2e step test steps until X reaches the first line's target and checks it stays there, so refused or ignored steps fail. The HAL `WatchValues` e2e test toggles flood coolant until the stream reports it before starting the move, so it no longer times out when the move ends before the server's first read. The frozen-task E-stop test waits until the task has finished the E-stop, not only echoed it, before checking the machine state.
+- The mock server remembers only the last 4096 issued LinuxCNC serials for a targeted `WaitComplete`, like the server, and the integration tests no longer let it block on a full standard error pipe.
 
 ## 1.1.0-rc.1
 
