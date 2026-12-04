@@ -8,6 +8,7 @@ end-to-end functionality.
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -52,11 +53,15 @@ class MockServerFixture:
         self.process = None
 
     def __enter__(self):
-        # Start mock server
+        # The mock logs every RPC to stderr. A pipe nobody reads fills after
+        # about 64 KiB and then blocks the mock in the middle of an RPC, so
+        # its stderr goes to a file instead, read only to report a failed
+        # start.
+        self.stderr_file = tempfile.TemporaryFile(mode="w+")
         self.process = subprocess.Popen(
             [sys.executable, str(MOCK_SERVER_PATH), "--port", str(self.port), *self.extra_arguments],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self.stderr_file,
             text=True,
         )
 
@@ -68,7 +73,8 @@ class MockServerFixture:
                 self.port = int(line.strip().split(":", 1)[1])
                 break
             if self.process.poll() is not None:
-                raise RuntimeError(f"Mock server failed to start: {self.process.stderr.read()}")
+                self.stderr_file.seek(0)
+                raise RuntimeError(f"Mock server failed to start: {self.stderr_file.read()}")
             time.sleep(0.1)
         else:
             self.process.kill()
@@ -80,6 +86,7 @@ class MockServerFixture:
         if self.process:
             self.process.terminate()
             self.process.wait(timeout=5)
+        self.stderr_file.close()
 
     @property
     def address(self) -> str:
@@ -675,6 +682,37 @@ class TestLinuxCNCServiceIntegration:
         assert response.serial == 52
         assert response.status == linuxcnc_pb2.RCS_ERROR
         assert response.error_message
+
+    def test_wait_complete_forgets_serials_past_the_remembered_count(self, linuxcnc_client):
+        """
+        Like the real server, the mock remembers only the last 4096 issued serials.
+
+        The count is the real server's ISSUED_SERIALS_REMEMBERED, stated here
+        rather than imported (that module needs linuxcnc).
+        """
+        issued_serials_remembered = 4096
+
+        def send_one_command():
+            return linuxcnc_client.SendCommand(
+                linuxcnc_pb2.LinuxCNCCommand(
+                    feedrate=linuxcnc_pb2.FeedrateCommand(scale=1.0)
+                )
+            ).linuxcnc_serial
+
+        first_serial = send_one_command()
+        later_serials = [send_one_command() for _ in range(issued_serials_remembered)]
+        oldest_remembered_serial = later_serials[0]
+
+        def wait_on(linuxcnc_serial):
+            return linuxcnc_client.WaitComplete(
+                linuxcnc_pb2.WaitCompleteRequest(linuxcnc_serial=linuxcnc_serial, timeout=5.0)
+            )
+
+        forgotten = wait_on(first_serial)
+        assert forgotten.status == linuxcnc_pb2.RCS_ERROR
+        assert str(first_serial) in forgotten.error_message
+        assert wait_on(oldest_remembered_serial).status == linuxcnc_pb2.RCS_DONE
+        assert wait_on(later_serials[-1]).status == linuxcnc_pb2.RCS_DONE
 
     def test_stream_status(self, linuxcnc_client):
         """Test StreamStatus returns multiple updates."""

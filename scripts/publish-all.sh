@@ -6,7 +6,8 @@
 #   --tag          Create and push git tag for Go module (only if every
 #                  package was published)
 #   --allow-dirty  Publish even though the working tree has uncommitted
-#                  changes (Python and npm; cargo still refuses)
+#                  changes (Python and npm; cargo still refuses). Not with
+#                  --tag: a dirty tree must not be tagged as what was published
 
 set -euo pipefail
 
@@ -37,11 +38,21 @@ for arg in "$@"; do
             echo "  --tag          Create and push git tag for Go module (only if every"
             echo "                 package was published)"
             echo "  --allow-dirty  Publish even though the working tree has uncommitted"
-            echo "                 changes (Python and npm; cargo still refuses)"
+            echo "                 changes (Python and npm; cargo still refuses)."
+            echo "                 Not with --tag"
             exit 0
             ;;
     esac
 done
+
+# The tag says "this commit is what was published". With uncommitted changes
+# allowed, what was published may not be that commit, so the two do not mix,
+# even in a dry run (refused before anything else is done).
+if [ "$ALLOW_DIRTY" = true ] && [ "$CREATE_TAG" = true ]; then
+    error "--allow-dirty and --tag cannot be used together: a working tree with uncommitted changes must not be tagged as what was published"
+    echo "  Commit or remove the changes and publish with --tag, or publish with --allow-dirty and no --tag"
+    exit 1
+fi
 
 cd "$PROJECT_ROOT"
 

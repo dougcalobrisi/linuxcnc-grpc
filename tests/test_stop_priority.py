@@ -309,6 +309,10 @@ class TestStopsFirst:
                 unanswered, timeout=THREAD_WAIT_TIMEOUT, return_when=futures.FIRST_COMPLETED
             )
             assert len(answered) == 1
+            # Every answered call, the other axis's stop included: an
+            # exception in any of them fails the test here.
+            for send in answered:
+                assert send.result().status == linuxcnc_pb2.RCS_DONE
         assert not unanswered
         first, second = [send.result() for send in stops]
 
@@ -930,15 +934,30 @@ class BlockingInProcessCommand(InProcessCommand):
         self.block_method = None
         self.entered = threading.Event()
         self.go = threading.Event()
+        # Names of calls whose release never came. The servicer may turn the
+        # AssertionError raised for one into an RCS_ERROR answer, so tests
+        # also assert this list is empty.
+        self.release_timeouts = []
 
     def __getattr__(self, method_name):
         method = super().__getattr__(method_name)
         if method_name != self.block_method:
             return method
 
+        # Bound now, before the call signals that it entered: once it has,
+        # the test may call pass_the_block_to, which replaces self.entered
+        # and self.go, and this call must still wait on the event it was
+        # given, not on the next call's.
+        entered = self.entered
+        go = self.go
+
         def blocking_method(*arguments):
-            self.entered.set()
-            self.go.wait(THREAD_WAIT_TIMEOUT)
+            entered.set()
+            if not go.wait(THREAD_WAIT_TIMEOUT):
+                self.release_timeouts.append(method_name)
+                raise AssertionError(
+                    f"{method_name} was not released within {THREAD_WAIT_TIMEOUT} s"
+                )
             return method(*arguments)
 
         return blocking_method
@@ -946,9 +965,11 @@ class BlockingInProcessCommand(InProcessCommand):
     def pass_the_block_to(self, method_name):
         """Let the call waiting now go on; calls of method_name wait from now on."""
         waiting_call_go = self.go
-        self.block_method = method_name
+        # New events first, then the method name: a call of method_name that
+        # looks its method up in between already finds its own events.
         self.entered = threading.Event()
         self.go = threading.Event()
+        self.block_method = method_name
         waiting_call_go.set()
 
 
@@ -978,6 +999,7 @@ class TestInProcess:
         assert stop.result(timeout=THREAD_WAIT_TIMEOUT).acknowledged is True
         assert refused.error_message == STOP_OVERTOOK_COMMAND_MESSAGE
         assert [name for name, _ in command_object.calls] == ["mode", "state"]
+        assert command_object.release_timeouts == []
 
 
 class TestNotSentInProcess:

@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import posixpath
+from collections import deque
 from concurrent import futures
 from pathlib import Path
 
@@ -145,6 +146,14 @@ MOCK_HAL_COMPONENTS = [
 # The mock's stand-in for LinuxCNC's own command serial: deliberately far from
 # the server-side serial so tests can tell the two apart.
 MOCK_LINUXCNC_SERIAL_BASE = 1000
+
+# How many of the linuxcnc_serial values SendCommand returned the mock
+# remembers for a targeted WaitComplete: the real server's
+# ISSUED_SERIALS_REMEMBERED (src/linuxcnc_grpc/linuxcnc_service.py), mirrored
+# here because that module imports linuxcnc and the mock must run without it.
+# The eviction rule is the real one: a deque with this maxlen, the oldest
+# issued serial dropped first. Keep the two values equal.
+MOCK_ISSUED_SERIALS_REMEMBERED = 4096
 
 
 # What GetServerInfo reports. The server version is deliberately not a real
@@ -433,9 +442,11 @@ class MockLinuxCNCServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
     def __init__(self, linuxcnc_connected: bool = True):
         self._linuxcnc_connected = linuxcnc_connected
         self._command_serial = 0
-        # The linuxcnc_serial values SendCommand has returned. RPCs run on a
-        # thread pool, so the counter and this set are changed under a lock.
-        self._issued_linuxcnc_serials = set()
+        # The last MOCK_ISSUED_SERIALS_REMEMBERED linuxcnc_serial values
+        # SendCommand has returned, oldest first, as on the real server. RPCs
+        # run on a thread pool, so the counter and this deque are changed
+        # under a lock.
+        self._issued_linuxcnc_serials = deque(maxlen=MOCK_ISSUED_SERIALS_REMEMBERED)
         self._serial_lock = threading.Lock()
 
     def _abort_if_disconnected(self, context):
@@ -467,7 +478,7 @@ class MockLinuxCNCServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
             command_serial = self._command_serial
             linuxcnc_serial = MOCK_LINUXCNC_SERIAL_BASE + command_serial
             if rejection_message is None:
-                self._issued_linuxcnc_serials.add(linuxcnc_serial)
+                self._issued_linuxcnc_serials.append(linuxcnc_serial)
         serial = request.serial if request.serial else command_serial
         logger.info(f"Received command serial={serial}: {request.WhichOneof('command')}")
         if rejection_message is not None:
@@ -493,7 +504,9 @@ class MockLinuxCNCServicer(linuxcnc_pb2_grpc.LinuxCNCServiceServicer):
         Return immediate completion.
 
         As on the real server, a request that sets linuxcnc_serial (0
-        included) to a value SendCommand did not return gets RCS_ERROR.
+        included) to a value SendCommand did not return, or returned before
+        the last MOCK_ISSUED_SERIALS_REMEMBERED accepted commands, gets
+        RCS_ERROR.
         """
         self._abort_if_disconnected(context)
         if request.HasField("linuxcnc_serial"):

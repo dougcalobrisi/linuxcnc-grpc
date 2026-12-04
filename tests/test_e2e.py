@@ -4,16 +4,22 @@ End-to-end tests against a real LinuxCNC simulator instance.
 These tests require:
 - A running LinuxCNC simulator (e.g. sim/axis/axis.ini)
 - The real gRPC server connected to it on localhost:50051
+- LINUXCNC_GRPC_E2E_SIM=1 for every test that changes the machine (see
+  "Simulator guard" below); without it only the read-only tests run
 
-Run with: pytest tests/test_e2e.py -v -m e2e
+Run with: LINUXCNC_GRPC_E2E_SIM=1 pytest tests/test_e2e.py -v -m e2e
 """
 
+import collections
+import logging
+import math
 import os
+import queue
 import signal
 import sys
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import grpc
 import pytest
@@ -34,6 +40,162 @@ E2E_TARGET = f"localhost:{E2E_PORT}"
 # Timeout for waiting on state changes (seconds)
 STATE_TIMEOUT = 10.0
 STATE_POLL_INTERVAL = 0.25
+
+# Deadline of each command a test sends in its cleanup (a jog stop, an
+# abort), so a cleanup cannot hang on a server that does not answer.
+CLEANUP_RPC_TIMEOUT = 10.0
+
+# Deadline of each SendCommand or WaitComplete a test sends to start or
+# stop motion (a WaitComplete adds its own server-side timeout to this).
+MOTION_RPC_TIMEOUT = 10.0
+# The deadline every unary RPC in this suite gets when its call sets none
+# (DefaultDeadlineInterceptor), so a stalled answer cannot block a test, and
+# its cleanup, for ever. WaitComplete gets its own timeout plus
+# MOTION_RPC_TIMEOUT instead.
+DEFAULT_UNARY_RPC_TIMEOUT = 30.0
+# WaitComplete's own default when its request leaves timeout at 0.
+WAIT_COMPLETE_DEFAULT_TIMEOUT = 5.0
+
+# Velocity (machine units per second) below which motion counts as stopped
+# in the motion tests' checks (the same bound the jog tests use).
+MOTION_STOPPED_VELOCITY = 1e-3
+
+# How far from its target an incremental jog may end, in machine units.
+JOG_INCREMENT_TOLERANCE = 1e-3
+
+# test_program_step: the two lines' X targets, how close X must be to the
+# first one, and how long X is watched to stay there after the step.
+STEP_FIRST_TARGET_X = 5.0
+STEP_SECOND_TARGET_X = 50.0
+STEP_POSITION_TOLERANCE = 0.05
+STEP_HOLD_SECONDS = 1.5
+# Steps sent before X must reach the first line's target. Measured on the
+# LinuxCNC 2.9.3 simulator: from idle, the first step only starts the program
+# (paused), the second reads line 1, the third moves X to it.
+STEP_MAX_STEPS_TO_FIRST_TARGET = 4
+# How long X is watched for movement after each step before the next one.
+STEP_SETTLE_SECONDS = 2.0
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Simulator guard
+# ---------------------------------------------------------------------------
+#
+# The suite connects to whatever answers on localhost:50051, and most tests
+# take the machine out of E-stop, power it on, home, jog, run MDI and
+# programs, upload and delete files, or freeze LinuxCNC's task with SIGSTOP.
+# Those tests run only when both hold:
+# - the environment variable below is set to "1" (the CI e2e job sets it);
+#   without it they are skipped, and only the tests marked @reads_only run;
+# - the INI file the server's LinuxCNC runs (status.task.ini_filename) lies
+#   in a LinuxCNC simulator configuration directory: its path has a "sim"
+#   directory right below "configs" or "sample-configs" (LinuxCNC's own
+#   layout: configs/sim/axis/axis.ini in a source tree,
+#   /usr/share/doc/linuxcnc/examples/sample-configs/sim/axis/axis.ini from
+#   the Debian package). Opted in but pointed at any other INI file, the
+#   session stops with an error before a test sends anything.
+# The INI path is read once at the start of the session and again, on a
+# fresh status, before every machine-changing test (machine_on), so a server
+# replaced on the same port during the run is not trusted from the first
+# answer. The guard is a check against mistakes based on the INI path, not
+# proof that the machine is a simulator: never point the e2e suite at a
+# machine with hardware.
+
+E2E_SIM_OPT_IN_VARIABLE = "LINUXCNC_GRPC_E2E_SIM"
+SIMULATOR_CONFIG_PARENTS = ("configs", "sample-configs")
+
+
+def ini_looks_like_simulator(ini_filename):
+    """True if the INI file is in a directory configs/sim/... or sample-configs/sim/..."""
+    if not ini_filename:
+        return False
+    directories = PurePosixPath(ini_filename).parts[:-1]
+    # PurePosixPath keeps "..": configs/sim/../hardware/mill.ini is not in sim.
+    if ".." in directories:
+        return False
+    return any(
+        parent in SIMULATOR_CONFIG_PARENTS and child == "sim"
+        for parent, child in zip(directories, directories[1:])
+    )
+
+
+def simulator_guard_decision(opt_in_value, ini_filename):
+    """
+    ("run", None), ("skip", reason) or ("stop", reason) for a machine-changing test.
+
+    opt_in_value is the environment variable's value (None when unset);
+    ini_filename is read only when it is "1", so a caller may pass None
+    until then.
+    """
+    if opt_in_value != "1":
+        return (
+            "skip",
+            f"changes the machine; set {E2E_SIM_OPT_IN_VARIABLE}=1 to run it against "
+            "a LinuxCNC simulator",
+        )
+    if not ini_looks_like_simulator(ini_filename):
+        return (
+            "stop",
+            f"{E2E_SIM_OPT_IN_VARIABLE}=1 is set, but the LinuxCNC behind "
+            f"{E2E_TARGET} runs {ini_filename!r}, which is not in a simulator "
+            "configuration directory (configs/sim/... or sample-configs/sim/...). "
+            "Refusing to change that machine.",
+        )
+    return ("run", None)
+
+
+def reads_only(test_function_or_class):
+    """
+    Mark a test (or a whole test class) that changes nothing on the machine.
+
+    Such a test runs without the opt-in and without the machine_on fixture
+    powering the machine on first. Anything not marked counts as changing
+    the machine.
+    """
+    test_function_or_class.e2e_reads_only = True
+    return test_function_or_class
+
+
+def send_cleanup_command(stub, command, description):
+    """
+    Send a command from a test's cleanup, bounded and without raising.
+
+    Returns the response, or None if the RPC failed; a failure or an
+    RCS_ERROR answer is logged, so the test's own failure, if any, is the
+    one reported.
+    """
+    try:
+        response = stub.SendCommand(command, timeout=CLEANUP_RPC_TIMEOUT)
+    except Exception as cleanup_error:  # noqa: BLE001 - cleanup must not raise
+        logger.warning("cleanup %s failed: %r", description, cleanup_error)
+        return None
+    if response.status == linuxcnc_pb2.RCS_ERROR:
+        logger.warning("cleanup %s answered RCS_ERROR: %s", description, response.error_message)
+    return response
+
+
+def stop_axis_jog_quietly(stub, axis_index=0):
+    """Send a jog stop for an axis from a cleanup (see send_cleanup_command)."""
+    return send_cleanup_command(
+        stub,
+        linuxcnc_pb2.LinuxCNCCommand(
+            jog=linuxcnc_pb2.JogCommand(
+                type=linuxcnc_pb2.JOG_STOP, is_joint=False, index=axis_index
+            )
+        ),
+        f"jog stop of axis {axis_index}",
+    )
+
+
+def abort_quietly(stub):
+    """Send an abort from a cleanup: stops an MDI move, a dwell or a program."""
+    return send_cleanup_command(
+        stub,
+        linuxcnc_pb2.LinuxCNCCommand(program=linuxcnc_pb2.ProgramCommand(abort=True)),
+        "abort",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -60,9 +222,30 @@ def wait_for_condition(stub, predicate, timeout=STATE_TIMEOUT, description="cond
     )
 
 
+def wait_for_motion_stopped(stub, description, timeout=STATE_TIMEOUT):
+    """
+    Poll until the status shows motion stopped: interpreter idle, in position
+    and trajectory velocity below MOTION_STOPPED_VELOCITY. The interpreter state
+    alone is not enough: it can read idle during an MDI move.
+    """
+    return wait_for_condition(
+        stub,
+        lambda s: (
+            s.task.interp_state == linuxcnc_pb2.INTERP_IDLE
+            and s.trajectory.inpos
+            and abs(s.trajectory.current_vel) < MOTION_STOPPED_VELOCITY
+        ),
+        timeout=timeout,
+        description=description,
+    )
+
+
 def wait_complete(stub, timeout=5.0):
     """Call WaitComplete RPC and assert RCS_DONE."""
-    resp = stub.WaitComplete(linuxcnc_pb2.WaitCompleteRequest(timeout=timeout))
+    resp = stub.WaitComplete(
+        linuxcnc_pb2.WaitCompleteRequest(timeout=timeout),
+        timeout=timeout + MOTION_RPC_TIMEOUT,
+    )
     assert resp.status == linuxcnc_pb2.RCS_DONE, (
         f"WaitComplete returned {resp.status} (expected RCS_DONE): {resp.error_message}"
     )
@@ -108,12 +291,12 @@ def send_state_command(stub, state):
     return stub.SendCommand(cmd)
 
 
-def send_mode_command(stub, mode):
+def send_mode_command(stub, mode, timeout=None):
     """Send a mode command and return the response."""
     cmd = linuxcnc_pb2.LinuxCNCCommand(
         mode=linuxcnc_pb2.ModeCommand(mode=mode)
     )
-    return stub.SendCommand(cmd)
+    return stub.SendCommand(cmd, timeout=timeout)
 
 
 def ensure_machine_on(stub):
@@ -157,10 +340,53 @@ def ensure_machine_on(stub):
 # ---------------------------------------------------------------------------
 
 
+class _CallDetails(
+    collections.namedtuple(
+        "_CallDetails",
+        ("method", "timeout", "metadata", "credentials", "wait_for_ready", "compression"),
+    ),
+    grpc.ClientCallDetails,
+):
+    pass
+
+
+class DefaultDeadlineInterceptor(grpc.UnaryUnaryClientInterceptor):
+    """
+    Give every unary RPC without a deadline one: DEFAULT_UNARY_RPC_TIMEOUT,
+    or for WaitComplete its requested timeout plus MOTION_RPC_TIMEOUT (the
+    request's timeout is the server's; it does not bound the RPC).
+    """
+
+    def intercept_unary_unary(self, continuation, client_call_details, request):
+        if client_call_details.timeout is None:
+            deadline = DEFAULT_UNARY_RPC_TIMEOUT
+            if client_call_details.method.endswith("/WaitComplete"):
+                requested = request.timeout
+                if not (math.isfinite(requested) and requested > 0):
+                    requested = WAIT_COMPLETE_DEFAULT_TIMEOUT
+                deadline = requested + MOTION_RPC_TIMEOUT
+            client_call_details = _CallDetails(
+                client_call_details.method,
+                deadline,
+                client_call_details.metadata,
+                client_call_details.credentials,
+                client_call_details.wait_for_ready,
+                client_call_details.compression,
+            )
+        return continuation(client_call_details, request)
+
+
+def e2e_channel():
+    """A channel to the server whose unary RPCs always have a deadline."""
+    return grpc.intercept_channel(
+        grpc.insecure_channel(E2E_TARGET), DefaultDeadlineInterceptor()
+    )
+
+
 @pytest.fixture(scope="session")
 def grpc_channel():
     """Create a gRPC channel to the real server."""
-    channel = grpc.insecure_channel(E2E_TARGET)
+    channel = e2e_channel()
     # Verify the channel is connected
     try:
         grpc.channel_ready_future(channel).result(timeout=10)
@@ -182,9 +408,64 @@ def hal_stub(grpc_channel):
     return hal_pb2_grpc.HalServiceStub(grpc_channel)
 
 
+def simulator_guard_check(linuxcnc_stub):
+    """
+    None if machine-changing tests may run, else the reason to skip them.
+
+    Stops the whole session (pytest.exit) when opted in against a LinuxCNC
+    that is not a simulator. Reads the status once (when opted in); sends no
+    command.
+    """
+    opt_in_value = os.environ.get(E2E_SIM_OPT_IN_VARIABLE)
+    ini_filename = None
+    if opt_in_value == "1":
+        ini_filename = linuxcnc_stub.GetStatus(
+            linuxcnc_pb2.GetStatusRequest(), timeout=10.0
+        ).task.ini_filename
+    decision, reason = simulator_guard_decision(opt_in_value, ini_filename)
+    if decision == "stop":
+        pytest.exit(reason, returncode=pytest.ExitCode.TESTS_FAILED)
+    return reason
+
+
+@pytest.fixture(scope="session")
+def simulator_guard_skip_reason(linuxcnc_stub):
+    """
+    The guard's answer at the start of the session (see simulator_guard_check).
+
+    A run against a machine that is not a simulator stops here, before the
+    first test. machine_on checks again before every machine-changing test.
+    """
+    return simulator_guard_check(linuxcnc_stub)
+
+
+def is_marked_reads_only(request):
+    """True if the running test, or its class, is marked @reads_only."""
+    return bool(
+        getattr(request.function, "e2e_reads_only", False)
+        or getattr(request.cls, "e2e_reads_only", False)
+    )
+
+
 @pytest.fixture(autouse=True)
-def machine_on(linuxcnc_stub):
-    """Ensure machine is ON and in MANUAL mode before each test."""
+def machine_on(request, linuxcnc_stub, simulator_guard_skip_reason):
+    """
+    Ensure machine is ON and in MANUAL mode before each test.
+
+    A test marked @reads_only is left alone; any other test is skipped
+    unless the simulator guard lets it run. The guard is checked again here
+    on a fresh status read, not taken from the session's first answer: the
+    channel reconnects to whatever answers on the port, so a server replaced
+    during the run (another LinuxCNC behind it) is checked before this test
+    changes anything.
+    """
+    if is_marked_reads_only(request):
+        return
+    if simulator_guard_skip_reason is not None:
+        pytest.skip(simulator_guard_skip_reason)
+    skip_reason_now = simulator_guard_check(linuxcnc_stub)
+    if skip_reason_now is not None:
+        pytest.skip(skip_reason_now)
     ensure_machine_on(linuxcnc_stub)
 
 
@@ -197,18 +478,21 @@ def machine_on(linuxcnc_stub):
 class TestE2EStatus:
     """Verify GetStatus returns real LinuxCNC data."""
 
+    @reads_only
     def test_get_status_returns_real_version(self, linuxcnc_stub):
         status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
         # Real LinuxCNC reports a version like "2.9.3" -- mock uses "2.9.0-mock"
         assert status.version != ""
         assert "mock" not in status.version.lower()
 
+    @reads_only
     def test_get_status_has_joints(self, linuxcnc_stub):
         status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
         # The sim/axis config has 3 joints (X, Y, Z)
         # joints is a repeated JointStatus at the top level
         assert len(status.joints) >= 3
 
+    @reads_only
     def test_get_status_lists_only_the_machines_joints_and_spindles(self, linuxcnc_stub):
         status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
         # LinuxCNC's own status has 16 joint and 8 spindle entries whatever
@@ -323,11 +607,13 @@ class TestE2EStatus:
                 description="manual mode after the tool prepare",
             )
 
+    @reads_only
     def test_get_status_has_ini_filename(self, linuxcnc_stub):
         status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
         assert status.task.ini_filename != ""
         assert ".ini" in status.task.ini_filename
 
+    @reads_only
     def test_get_status_position_fields(self, linuxcnc_stub):
         status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
         # Position is at status.position.actual_position
@@ -441,13 +727,16 @@ class TestE2ECommands:
         cmd = linuxcnc_pb2.LinuxCNCCommand(
             mdi=linuxcnc_pb2.MdiCommand(command="G0 X1")
         )
-        resp = linuxcnc_stub.SendCommand(cmd)
-        assert resp.status != linuxcnc_pb2.RCS_ERROR, resp.error_message
+        try:
+            resp = linuxcnc_stub.SendCommand(cmd)
+            assert resp.status != linuxcnc_pb2.RCS_ERROR, resp.error_message
 
-        wait_complete(linuxcnc_stub, timeout=15.0)
+            wait_complete(linuxcnc_stub, timeout=15.0)
 
-        status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
-        assert abs(status.position.actual_position.x - 1.0) < 0.01
+            status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
+            assert abs(status.position.actual_position.x - 1.0) < 0.01
+        finally:
+            abort_quietly(linuxcnc_stub)
 
     def test_feedrate_override(self, linuxcnc_stub):
         # Set feedrate override to 50%
@@ -528,6 +817,7 @@ class TestE2EStreaming:
             stream.cancel()
         assert count >= 3
 
+    @reads_only
     def test_stream_errors_connects(self, linuxcnc_stub):
         """Verify StreamErrors doesn't immediately error.
 
@@ -733,6 +1023,7 @@ class TestE2EErrorChannelWithoutAGui:
 
 
 @pytest.mark.e2e
+@reads_only
 class TestE2EHal:
     """Verify real HAL data is accessible."""
 
@@ -828,6 +1119,7 @@ class TestE2EFiles:
         finally:
             delete_test_file(linuxcnc_stub, filename)
 
+    @reads_only
     def test_read_file_rejects_path_traversal(self, linuxcnc_stub):
         with pytest.raises(grpc.RpcError) as error_info:
             linuxcnc_stub.ReadFile(linuxcnc_pb2.ReadFileRequest(filename="../../etc/passwd"))
@@ -877,6 +1169,7 @@ class TestE2EFiles:
 
 
 @pytest.mark.e2e
+@reads_only
 class TestE2EServerInfo:
     """Verify GetServerInfo against the running server and simulator."""
 
@@ -895,6 +1188,7 @@ class TestE2EServerInfo:
 
 
 @pytest.mark.e2e
+@reads_only
 class TestE2EMachineConfig:
     """Verify GetMachineConfig against the sim's real INI file and status."""
 
@@ -972,11 +1266,14 @@ class TestE2EWaitComplete:
         cmd = linuxcnc_pb2.LinuxCNCCommand(
             mdi=linuxcnc_pb2.MdiCommand(command="G0 X5")
         )
-        linuxcnc_stub.SendCommand(cmd)
-        wait_complete(linuxcnc_stub, timeout=10.0)
+        try:
+            linuxcnc_stub.SendCommand(cmd)
+            wait_complete(linuxcnc_stub, timeout=10.0)
 
-        status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
-        assert abs(status.position.actual_position.x - 5.0) < 0.01
+            status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
+            assert abs(status.position.actual_position.x - 5.0) < 0.01
+        finally:
+            abort_quietly(linuxcnc_stub)
 
     def test_send_command_returns_linuxcnc_serial(self, linuxcnc_stub):
         """SendCommand's linuxcnc_serial is the serial LinuxCNC's task echoes."""
@@ -1063,52 +1360,72 @@ class TestE2EWaitComplete:
             description="MDI mode",
         )
 
-        # Send a slow, short move well within sim limits
+        # Send a slow, short move well within sim limits (about a minute
+        # long: it is aborted below). The cleanup abort in the finally runs
+        # unless a stopped status has been seen after the last motion this
+        # test started, so a failed normal abort or a failed return move
+        # still ends in an abort.
         cmd = linuxcnc_pb2.LinuxCNCCommand(
             mdi=linuxcnc_pb2.MdiCommand(command="G1 X5 F5")
         )
-        resp = linuxcnc_stub.SendCommand(cmd)
-        assert resp.status != linuxcnc_pb2.RCS_ERROR, (
-            f"MDI command failed: {resp.error_message}"
-        )
-
-        # Very short timeout — the WaitComplete RPC should return promptly
-        # rather than blocking indefinitely. We primarily expect RCS_EXEC
-        # (motion still running), but also accept RCS_DONE (motion completed
-        # very fast in CI) or RCS_ERROR (timeout mechanism returned an error).
-        # The key guarantee: the call respects the timeout and returns.
-        resp = linuxcnc_stub.WaitComplete(
-            linuxcnc_pb2.WaitCompleteRequest(timeout=0.05)
-        )
-        assert resp.status in (
-            linuxcnc_pb2.RCS_EXEC,
-            linuxcnc_pb2.RCS_DONE,
-            linuxcnc_pb2.RCS_ERROR,
-        )
-
-        # Abort and wait for idle
         abort_cmd = linuxcnc_pb2.LinuxCNCCommand(
             program=linuxcnc_pb2.ProgramCommand(abort=True)
         )
-        linuxcnc_stub.SendCommand(abort_cmd)
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: s.task.interp_state == linuxcnc_pb2.INTERP_IDLE,
-            description="interp idle after abort",
-        )
+        stop_verified = False
+        try:
+            resp = linuxcnc_stub.SendCommand(cmd, timeout=MOTION_RPC_TIMEOUT)
+            assert resp.status != linuxcnc_pb2.RCS_ERROR, (
+                f"MDI command failed: {resp.error_message}"
+            )
 
-        # Reset position to origin so later tests don't inherit a stale X
-        send_mode_command(linuxcnc_stub, linuxcnc_pb2.MODE_MDI)
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: s.task.task_mode == linuxcnc_pb2.MODE_MDI,
-            description="MDI mode for position reset",
-        )
-        reset_cmd = linuxcnc_pb2.LinuxCNCCommand(
-            mdi=linuxcnc_pb2.MdiCommand(command="G0 X0 Y0 Z0")
-        )
-        linuxcnc_stub.SendCommand(reset_cmd)
-        wait_complete(linuxcnc_stub, timeout=15.0)
+            # Very short timeout — the WaitComplete RPC should return promptly
+            # rather than blocking indefinitely. We primarily expect RCS_EXEC
+            # (motion still running), but also accept RCS_DONE (motion completed
+            # very fast in CI) or RCS_ERROR (timeout mechanism returned an error).
+            # The key guarantee: the call respects the timeout and returns.
+            resp = linuxcnc_stub.WaitComplete(
+                linuxcnc_pb2.WaitCompleteRequest(timeout=0.05),
+                timeout=MOTION_RPC_TIMEOUT,
+            )
+            assert resp.status in (
+                linuxcnc_pb2.RCS_EXEC,
+                linuxcnc_pb2.RCS_DONE,
+                linuxcnc_pb2.RCS_ERROR,
+            )
+
+            # Abort and wait for a stopped status.
+            abort_resp = linuxcnc_stub.SendCommand(abort_cmd, timeout=MOTION_RPC_TIMEOUT)
+            assert abort_resp.status != linuxcnc_pb2.RCS_ERROR, abort_resp.error_message
+            wait_for_motion_stopped(linuxcnc_stub, "motion stopped after abort")
+            stop_verified = True
+
+            # Reset position to origin so later tests don't inherit a stale X.
+            # This starts motion again, so the cleanup abort covers it too.
+            send_mode_command(linuxcnc_stub, linuxcnc_pb2.MODE_MDI)
+            wait_for_condition(
+                linuxcnc_stub,
+                lambda s: s.task.task_mode == linuxcnc_pb2.MODE_MDI,
+                description="MDI mode for position reset",
+            )
+            reset_cmd = linuxcnc_pb2.LinuxCNCCommand(
+                mdi=linuxcnc_pb2.MdiCommand(command="G0 X0 Y0 Z0")
+            )
+            stop_verified = False
+            reset_resp = linuxcnc_stub.SendCommand(reset_cmd, timeout=MOTION_RPC_TIMEOUT)
+            assert reset_resp.status != linuxcnc_pb2.RCS_ERROR, reset_resp.error_message
+            reset_wait = linuxcnc_stub.WaitComplete(
+                linuxcnc_pb2.WaitCompleteRequest(timeout=15.0),
+                timeout=15.0 + MOTION_RPC_TIMEOUT,
+            )
+            assert reset_wait.status == linuxcnc_pb2.RCS_DONE, (
+                f"WaitComplete returned {reset_wait.status} (expected RCS_DONE): "
+                f"{reset_wait.error_message}"
+            )
+            wait_for_motion_stopped(linuxcnc_stub, "motion stopped after the return to origin")
+            stop_verified = True
+        finally:
+            if not stop_verified:
+                abort_quietly(linuxcnc_stub)
 
 
 # ---------------------------------------------------------------------------
@@ -1146,26 +1463,28 @@ class TestE2EGcodeExecution:
         home_all(linuxcnc_stub)
 
         gcode = "G0 X10 Y5\nM2\n"
-        self._upload_and_open(linuxcnc_stub, self.PROGRAM_FILE, gcode)
+        try:
+            self._upload_and_open(linuxcnc_stub, self.PROGRAM_FILE, gcode)
 
-        run_cmd = linuxcnc_pb2.LinuxCNCCommand(
-            program=linuxcnc_pb2.ProgramCommand(run_from_line=0)
-        )
-        linuxcnc_stub.SendCommand(run_cmd)
+            run_cmd = linuxcnc_pb2.LinuxCNCCommand(
+                program=linuxcnc_pb2.ProgramCommand(run_from_line=0)
+            )
+            linuxcnc_stub.SendCommand(run_cmd)
 
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: s.task.interp_state == linuxcnc_pb2.INTERP_IDLE
-            and abs(s.position.actual_position.x - 10.0) < 0.1,
-            timeout=15.0,
-            description="program complete at X=10 Y=5",
-        )
+            wait_for_condition(
+                linuxcnc_stub,
+                lambda s: s.task.interp_state == linuxcnc_pb2.INTERP_IDLE
+                and abs(s.position.actual_position.x - 10.0) < 0.1,
+                timeout=15.0,
+                description="program complete at X=10 Y=5",
+            )
 
-        status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
-        assert abs(status.position.actual_position.x - 10.0) < 0.1
-        assert abs(status.position.actual_position.y - 5.0) < 0.1
-
-        delete_test_file(linuxcnc_stub, self.PROGRAM_FILE)
+            status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
+            assert abs(status.position.actual_position.x - 10.0) < 0.1
+            assert abs(status.position.actual_position.y - 5.0) < 0.1
+        finally:
+            abort_quietly(linuxcnc_stub)
+            delete_test_file(linuxcnc_stub, self.PROGRAM_FILE)
 
     def test_program_pause_resume(self, linuxcnc_stub):
         """Pause a running program, then resume and verify completion."""
@@ -1173,113 +1492,169 @@ class TestE2EGcodeExecution:
 
         # Use a dwell to create a reliable pause window
         gcode = "G0 X0 Y0\nG4 P2\nG0 X3\nM2\n"
-        self._upload_and_open(linuxcnc_stub, self.PROGRAM_FILE, gcode)
+        try:
+            self._upload_and_open(linuxcnc_stub, self.PROGRAM_FILE, gcode)
 
-        run_cmd = linuxcnc_pb2.LinuxCNCCommand(
-            program=linuxcnc_pb2.ProgramCommand(run_from_line=0)
-        )
-        linuxcnc_stub.SendCommand(run_cmd)
+            run_cmd = linuxcnc_pb2.LinuxCNCCommand(
+                program=linuxcnc_pb2.ProgramCommand(run_from_line=0)
+            )
+            linuxcnc_stub.SendCommand(run_cmd)
 
-        # Wait for the program to start executing
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: s.task.interp_state != linuxcnc_pb2.INTERP_IDLE,
-            timeout=5.0,
-            description="program started",
-        )
+            # Wait for the program to start executing
+            wait_for_condition(
+                linuxcnc_stub,
+                lambda s: s.task.interp_state != linuxcnc_pb2.INTERP_IDLE,
+                timeout=5.0,
+                description="program started",
+            )
 
-        # Pause
-        pause_cmd = linuxcnc_pb2.LinuxCNCCommand(
-            program=linuxcnc_pb2.ProgramCommand(pause=True)
-        )
-        linuxcnc_stub.SendCommand(pause_cmd)
+            # Pause
+            pause_cmd = linuxcnc_pb2.LinuxCNCCommand(
+                program=linuxcnc_pb2.ProgramCommand(pause=True)
+            )
+            linuxcnc_stub.SendCommand(pause_cmd)
 
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: s.trajectory.paused,
-            timeout=5.0,
-            description="program paused",
-        )
+            wait_for_condition(
+                linuxcnc_stub,
+                lambda s: s.trajectory.paused,
+                timeout=5.0,
+                description="program paused",
+            )
 
-        # Resume
-        resume_cmd = linuxcnc_pb2.LinuxCNCCommand(
-            program=linuxcnc_pb2.ProgramCommand(resume=True)
-        )
-        linuxcnc_stub.SendCommand(resume_cmd)
+            # Resume
+            resume_cmd = linuxcnc_pb2.LinuxCNCCommand(
+                program=linuxcnc_pb2.ProgramCommand(resume=True)
+            )
+            linuxcnc_stub.SendCommand(resume_cmd)
 
-        # Wait for completion
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: s.task.interp_state == linuxcnc_pb2.INTERP_IDLE
-            and abs(s.position.actual_position.x - 3.0) < 0.1,
-            timeout=15.0,
-            description="program complete at X=3 after resume",
-        )
-
-        delete_test_file(linuxcnc_stub, self.PROGRAM_FILE)
+            # Wait for completion
+            wait_for_condition(
+                linuxcnc_stub,
+                lambda s: s.task.interp_state == linuxcnc_pb2.INTERP_IDLE
+                and abs(s.position.actual_position.x - 3.0) < 0.1,
+                timeout=15.0,
+                description="program complete at X=3 after resume",
+            )
+        finally:
+            abort_quietly(linuxcnc_stub)
+            delete_test_file(linuxcnc_stub, self.PROGRAM_FILE)
 
     def test_program_abort(self, linuxcnc_stub):
         """Aborting a running program returns interp to IDLE."""
         home_all(linuxcnc_stub)
 
         gcode = "G4 P5\nG0 X20\nM2\n"
-        self._upload_and_open(linuxcnc_stub, self.PROGRAM_FILE, gcode)
+        try:
+            self._upload_and_open(linuxcnc_stub, self.PROGRAM_FILE, gcode)
 
-        run_cmd = linuxcnc_pb2.LinuxCNCCommand(
-            program=linuxcnc_pb2.ProgramCommand(run_from_line=0)
-        )
-        linuxcnc_stub.SendCommand(run_cmd)
+            run_cmd = linuxcnc_pb2.LinuxCNCCommand(
+                program=linuxcnc_pb2.ProgramCommand(run_from_line=0)
+            )
+            linuxcnc_stub.SendCommand(run_cmd)
 
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: s.task.interp_state != linuxcnc_pb2.INTERP_IDLE,
-            timeout=5.0,
-            description="program started for abort test",
-        )
+            wait_for_condition(
+                linuxcnc_stub,
+                lambda s: s.task.interp_state != linuxcnc_pb2.INTERP_IDLE,
+                timeout=5.0,
+                description="program started for abort test",
+            )
 
-        abort_cmd = linuxcnc_pb2.LinuxCNCCommand(
-            program=linuxcnc_pb2.ProgramCommand(abort=True)
-        )
-        linuxcnc_stub.SendCommand(abort_cmd)
+            abort_cmd = linuxcnc_pb2.LinuxCNCCommand(
+                program=linuxcnc_pb2.ProgramCommand(abort=True)
+            )
+            linuxcnc_stub.SendCommand(abort_cmd)
 
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: s.task.interp_state == linuxcnc_pb2.INTERP_IDLE,
-            timeout=10.0,
-            description="interp idle after abort",
-        )
-
-        delete_test_file(linuxcnc_stub, self.PROGRAM_FILE)
+            wait_for_condition(
+                linuxcnc_stub,
+                lambda s: s.task.interp_state == linuxcnc_pb2.INTERP_IDLE,
+                timeout=10.0,
+                description="interp idle after abort",
+            )
+        finally:
+            abort_quietly(linuxcnc_stub)
+            delete_test_file(linuxcnc_stub, self.PROGRAM_FILE)
 
     def test_program_step(self, linuxcnc_stub):
-        """Single-stepping executes one line at a time."""
+        """
+        Stepping runs the program one line at a time: X reaches 5 and stays.
+
+        From idle, LinuxCNC needs more than one step before the first line
+        moves (see STEP_MAX_STEPS_TO_FIRST_TARGET), so steps are sent one at
+        a time until X is at the first line's target. Every step must be
+        taken (RCS_DONE) and X must get there within the step limit, so
+        refused or ignored steps, with X still at its start, fail. X is then
+        watched for STEP_HOLD_SECONDS: a step that ran on into the second
+        line (X=50) fails too.
+        """
         home_all(linuxcnc_stub)
+        # home_all waits only for the homed flag; the homing move may still
+        # be finishing, and a step sent during it could be refused.
+        start_status = wait_for_motion_stopped(linuxcnc_stub, "motion stopped before the step")
+        start_x = start_status.position.actual_position.x
+        # Below the target: the steps are checked never to take X past it.
+        assert start_x < STEP_FIRST_TARGET_X - 1.0, (
+            f"X starts at {start_x}, not at least 1 below the first line's target "
+            f"{STEP_FIRST_TARGET_X}, so the steps could not be seen moving it there"
+        )
 
         # Use large gap between positions so read-ahead ambiguity doesn't matter
-        gcode = "G0 X5\nG0 X50\nM2\n"
-        self._upload_and_open(linuxcnc_stub, self.PROGRAM_FILE, gcode)
+        gcode = f"G0 X{STEP_FIRST_TARGET_X:g}\nG0 X{STEP_SECOND_TARGET_X:g}\nM2\n"
+        try:
+            self._upload_and_open(linuxcnc_stub, self.PROGRAM_FILE, gcode)
 
-        step_cmd = linuxcnc_pb2.LinuxCNCCommand(
-            program=linuxcnc_pb2.ProgramCommand(step=True)
-        )
-        linuxcnc_stub.SendCommand(step_cmd)
+            step_cmd = linuxcnc_pb2.LinuxCNCCommand(
+                program=linuxcnc_pb2.ProgramCommand(step=True)
+            )
+            def x_at_first_target(status):
+                return (
+                    abs(status.position.actual_position.x - STEP_FIRST_TARGET_X)
+                    < STEP_POSITION_TOLERANCE
+                )
 
-        # Wait for step to finish (paused before next line, or interp idle)
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: s.task.interp_state == linuxcnc_pb2.INTERP_IDLE
-            or s.trajectory.paused,
-            timeout=10.0,
-            description="step complete or paused",
-        )
+            steps_sent = 0
+            reached_first_target = False
+            while steps_sent < STEP_MAX_STEPS_TO_FIRST_TARGET and not reached_first_target:
+                step_response = linuxcnc_stub.SendCommand(step_cmd, timeout=MOTION_RPC_TIMEOUT)
+                steps_sent += 1
+                assert step_response.status == linuxcnc_pb2.RCS_DONE, (
+                    f"step {steps_sent} answered {step_response.status} (expected RCS_DONE): "
+                    f"{step_response.error_message}"
+                )
+                settle_deadline = time.monotonic() + STEP_SETTLE_SECONDS
+                while time.monotonic() < settle_deadline:
+                    status = linuxcnc_stub.GetStatus(
+                        linuxcnc_pb2.GetStatusRequest(), timeout=MOTION_RPC_TIMEOUT
+                    )
+                    stepped_x = status.position.actual_position.x
+                    assert stepped_x < STEP_FIRST_TARGET_X + STEP_POSITION_TOLERANCE, (
+                        f"X went past the first line's target to {stepped_x} "
+                        f"after {steps_sent} steps"
+                    )
+                    if x_at_first_target(status):
+                        reached_first_target = True
+                        break
+                    time.sleep(STATE_POLL_INTERVAL)
+            assert reached_first_target, (
+                f"X did not reach {STEP_FIRST_TARGET_X} after {steps_sent} steps "
+                f"(still at {stepped_x})"
+            )
 
-        status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
-        # After first step, X should NOT be at the second line's X=50
-        assert status.position.actual_position.x < 20.0, (
-            f"Expected X < 20 after first step, got X={status.position.actual_position.x}"
-        )
-
-        delete_test_file(linuxcnc_stub, self.PROGRAM_FILE)
+            # The step must stop there: X must not move on toward the
+            # second line's target.
+            hold_deadline = time.monotonic() + STEP_HOLD_SECONDS
+            while time.monotonic() < hold_deadline:
+                status = linuxcnc_stub.GetStatus(
+                    linuxcnc_pb2.GetStatusRequest(), timeout=MOTION_RPC_TIMEOUT
+                )
+                held_x = status.position.actual_position.x
+                assert abs(held_x - STEP_FIRST_TARGET_X) < STEP_POSITION_TOLERANCE, (
+                    f"X moved on to {held_x} after one step (expected it to stay at "
+                    f"{STEP_FIRST_TARGET_X}; the second line goes to {STEP_SECOND_TARGET_X})"
+                )
+                time.sleep(STATE_POLL_INTERVAL)
+        finally:
+            abort_quietly(linuxcnc_stub)
+            delete_test_file(linuxcnc_stub, self.PROGRAM_FILE)
 
 
 # ---------------------------------------------------------------------------
@@ -1425,15 +1800,33 @@ class TestE2EJog:
                 increment=1.0,
             )
         )
-        linuxcnc_stub.SendCommand(jog_cmd)
+        target_x = start_x + 1.0
+        increment_complete = False
+        try:
+            jog_resp = linuxcnc_stub.SendCommand(jog_cmd, timeout=MOTION_RPC_TIMEOUT)
+            assert jog_resp.status != linuxcnc_pb2.RCS_ERROR, jog_resp.error_message
 
-        # Wait for position to change by ~1.0
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: abs(s.position.actual_position.x - (start_x + 1.0)) < 0.5,
-            timeout=10.0,
-            description="X moved ~1.0 after jog increment",
-        )
+            # Wait for the whole increment: X at start + 1.0 within
+            # JOG_INCREMENT_TOLERANCE and the axis no longer moving.
+            final_status = wait_for_condition(
+                linuxcnc_stub,
+                lambda s: (
+                    abs(s.position.actual_position.x - target_x) < JOG_INCREMENT_TOLERANCE
+                    and len(s.axes) > 0
+                    and abs(s.axes[0].velocity) < MOTION_STOPPED_VELOCITY
+                ),
+                timeout=10.0,
+                description=f"X at {target_x} and stopped after jog increment",
+            )
+            increment_complete = True
+            assert abs(final_status.position.actual_position.x - target_x) < (
+                JOG_INCREMENT_TOLERANCE
+            )
+        finally:
+            # Only when the increment was not seen complete: a stop sent
+            # while it runs would cut a valid increment short.
+            if not increment_complete:
+                stop_axis_jog_quietly(linuxcnc_stub, 0)
 
     def test_jog_continuous_and_stop(self, linuxcnc_stub):
         """Continuous jog moves the axis, stop halts it."""
@@ -1457,12 +1850,6 @@ class TestE2EJog:
                 velocity=10.0,
             )
         )
-        linuxcnc_stub.SendCommand(jog_cmd)
-
-        # Brief delay to let it move
-        time.sleep(0.5)
-
-        # Stop jog
         stop_cmd = linuxcnc_pb2.LinuxCNCCommand(
             jog=linuxcnc_pb2.JogCommand(
                 type=linuxcnc_pb2.JOG_STOP,
@@ -1470,13 +1857,37 @@ class TestE2EJog:
                 index=0,
             )
         )
-        linuxcnc_stub.SendCommand(stop_cmd)
+        stop_verified = False
+        try:
+            jog_resp = linuxcnc_stub.SendCommand(jog_cmd, timeout=MOTION_RPC_TIMEOUT)
+            assert jog_resp.status != linuxcnc_pb2.RCS_ERROR, jog_resp.error_message
 
-        # Verify position changed
-        status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest())
-        assert abs(status.position.actual_position.x - start_x) > 0.1, (
-            "Position should have changed after continuous jog"
-        )
+            # Brief delay to let it move
+            time.sleep(0.5)
+
+            # Stop jog
+            stop_resp = linuxcnc_stub.SendCommand(stop_cmd, timeout=MOTION_RPC_TIMEOUT)
+            assert stop_resp.status != linuxcnc_pb2.RCS_ERROR, stop_resp.error_message
+
+            # The stop's RCS_DONE means dispatched: wait (bounded) for the
+            # axis velocity to come down before calling it stopped.
+            status = wait_for_condition(
+                linuxcnc_stub,
+                lambda s: len(s.axes) > 0 and abs(s.axes[0].velocity) < MOTION_STOPPED_VELOCITY,
+                timeout=5.0,
+                description="X axis velocity near zero after the jog stop",
+            )
+            stop_verified = True
+
+            # Verify position changed
+            assert abs(status.position.actual_position.x - start_x) > 0.1, (
+                "Position should have changed after continuous jog"
+            )
+        finally:
+            # Bounded and quiet, when the stop above was not sent or its
+            # effect was not seen (a second stop is harmless).
+            if not stop_verified:
+                stop_axis_jog_quietly(linuxcnc_stub, 0)
 
     def test_axis_jog_is_visible_in_velocity_not_inpos(self, linuxcnc_stub):
         """During an axis jog trajectory.inpos stays true; velocity is what shows motion."""
@@ -1490,12 +1901,12 @@ class TestE2EJog:
             description="teleop mode",
         )
 
-        linuxcnc_stub.SendCommand(linuxcnc_pb2.LinuxCNCCommand(
-            jog=linuxcnc_pb2.JogCommand(
-                type=linuxcnc_pb2.JOG_CONTINUOUS, is_joint=False, index=0, velocity=0.5
-            )
-        ))
         try:
+            linuxcnc_stub.SendCommand(linuxcnc_pb2.LinuxCNCCommand(
+                jog=linuxcnc_pb2.JogCommand(
+                    type=linuxcnc_pb2.JOG_CONTINUOUS, is_joint=False, index=0, velocity=0.5
+                )
+            ), timeout=MOTION_RPC_TIMEOUT)
             moving_status = wait_for_condition(
                 linuxcnc_stub,
                 lambda s: abs(s.axes[0].velocity) > 0.01,
@@ -1507,9 +1918,7 @@ class TestE2EJog:
             )
             assert moving_status.trajectory.current_vel > 0.01
         finally:
-            linuxcnc_stub.SendCommand(linuxcnc_pb2.LinuxCNCCommand(
-                jog=linuxcnc_pb2.JogCommand(type=linuxcnc_pb2.JOG_STOP, is_joint=False, index=0)
-            ))
+            stop_axis_jog_quietly(linuxcnc_stub, 0)
         wait_for_condition(
             linuxcnc_stub,
             lambda s: abs(s.axes[0].velocity) < 0.001,
@@ -1815,6 +2224,7 @@ class TestE2EProgramOptions:
 
 
 @pytest.mark.e2e
+@reads_only
 class TestE2EHalGetValue:
     """Verify HAL GetValue RPC."""
 
@@ -1837,6 +2247,7 @@ class TestE2EHalGetValue:
 
 
 @pytest.mark.e2e
+@reads_only
 class TestE2EHalQueryParams:
     """Verify HAL QueryParams RPC."""
 
@@ -1863,6 +2274,7 @@ class TestE2EHalQueryParams:
 
 
 @pytest.mark.e2e
+@reads_only
 class TestE2EHalStreamStatus:
     """Verify HAL StreamStatus RPC."""
 
@@ -1889,6 +2301,7 @@ class TestE2EHalStreamStatus:
 
 
 @pytest.mark.e2e
+@reads_only
 class TestE2EHalSendCommand:
     """Verify HAL SendCommand RPC for query commands.
 
@@ -1973,65 +2386,166 @@ class TestE2EHalSendCommand:
 # ---------------------------------------------------------------------------
 
 
+# The pin iocontrol drives from the flood coolant state: a value the test can
+# change on demand, used to see that a WatchValues stream is polling.
+FLOOD_PIN = "iocontrol.0.coolant-flood"
+IN_POSITION_PIN = "motion.in-position"
+# How long to wait for the batch of one flood toggle before toggling again,
+# and how many toggles to try before giving up.
+WATCH_TOGGLE_WAIT_SECONDS = 1.0
+WATCH_MAX_TOGGLES = 10
+# How long to wait for the move's batch once the stream is known to poll.
+WATCH_MOVE_BATCH_SECONDS = 15.0
+
+
+def send_flood(stub, flood_on, timeout=MOTION_RPC_TIMEOUT):
+    """Turn flood coolant on or off (mist off) and assert the command was taken."""
+    response = stub.SendCommand(
+        linuxcnc_pb2.LinuxCNCCommand(
+            coolant=linuxcnc_pb2.CoolantCommand(mist=False, flood=flood_on)
+        ),
+        timeout=timeout,
+    )
+    assert response.status == linuxcnc_pb2.RCS_DONE, (
+        f"flood {'on' if flood_on else 'off'} answered {response.status}: "
+        f"{response.error_message}"
+    )
+
+
+def next_batch_naming(batch_queue, name, timeout):
+    """
+    The next batch from a WatchValues collector that has a change of `name`,
+    or None if none came within `timeout`. Batches without it are dropped.
+    Fails if the stream ended.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            batch = batch_queue.get(timeout=remaining)
+        except queue.Empty:
+            return None
+        if isinstance(batch, BaseException):
+            pytest.fail(f"WatchValues stream ended: {batch!r}")
+        if any(change.name == name for change in batch.changes):
+            return batch
+
+
 @pytest.mark.e2e
 class TestE2EHalWatchValues:
     """Verify HAL WatchValues RPC."""
 
     def test_watch_values_receives_updates(self, hal_stub, linuxcnc_stub):
-        """WatchValues stream can be opened and delivers batches."""
-        import threading
+        """
+        A move is reported as a change of motion.in-position.
 
+        The server reads each watched name's first value without sending a
+        batch, and nothing tells the client when it has. A move started
+        before that read would be over before it, and no batch would come.
+        So the stream watches the flood coolant pin too, and the flood is
+        toggled until a batch shows its change: the first values (in-position
+        included, read in the same pass) were read by then. Only then does
+        the move start.
+        """
         home_all(linuxcnc_stub)
+        start_status = wait_for_motion_stopped(linuxcnc_stub, "motion stopped before the watch")
+        start_x = start_status.position.actual_position.x
+        # X=2 as before, or X=0 if X is already near 2: the move must be
+        # long enough for in-position to change.
+        target_x = 2.0 if abs(start_x - 2.0) > 1.0 else 0.0
+
+        send_flood(linuxcnc_stub, False)
+        wait_for_condition(
+            linuxcnc_stub,
+            lambda s: s.io.flood == linuxcnc_pb2.COOLANT_OFF,
+            description="flood off before the watch",
+        )
 
         request = hal_pb2.WatchRequest(
-            names=["motion.in-position"],
+            names=[FLOOD_PIN, IN_POSITION_PIN],
             interval_ms=100,
         )
         stream = hal_stub.WatchValues(request)
 
-        # Collect batches in a background thread with a hard timeout
-        batches = []
-        collect_done = threading.Event()
+        # Every batch goes into the queue; the end of the stream (an error,
+        # the cancel included) goes in as the exception, or as StopIteration.
+        batch_queue = queue.Queue()
 
         def collect():
             try:
                 for batch in stream:
-                    batches.append(batch)
-                    if len(batches) >= 2:
-                        break
-            except grpc.RpcError:
-                pass
-            finally:
-                collect_done.set()
+                    batch_queue.put(batch)
+                batch_queue.put(StopIteration("WatchValues stream ended"))
+            except grpc.RpcError as stream_error:
+                batch_queue.put(stream_error)
 
-        t = threading.Thread(target=collect, daemon=True)
-        t.start()
+        collector = threading.Thread(target=collect, daemon=True)
+        collector.start()
 
-        # Trigger motion to generate value changes
-        send_mode_command(linuxcnc_stub, linuxcnc_pb2.MODE_MDI)
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: s.task.task_mode == linuxcnc_pb2.MODE_MDI,
-            description="MDI mode for watch test",
-        )
-        cmd = linuxcnc_pb2.LinuxCNCCommand(
-            mdi=linuxcnc_pb2.MdiCommand(command="G1 X2 F100")
-        )
-        linuxcnc_stub.SendCommand(cmd)
+        motion_finished = False
+        try:
+            flood_on = False
+            flood_batch = None
+            for _ in range(WATCH_MAX_TOGGLES):
+                flood_on = not flood_on
+                send_flood(linuxcnc_stub, flood_on)
+                flood_batch = next_batch_naming(
+                    batch_queue, FLOOD_PIN, WATCH_TOGGLE_WAIT_SECONDS
+                )
+                if flood_batch is not None:
+                    break
+            assert flood_batch is not None, (
+                f"No batch with a change of {FLOOD_PIN} after {WATCH_MAX_TOGGLES} "
+                f"flood toggles {WATCH_TOGGLE_WAIT_SECONDS}s apart"
+            )
 
-        # Wait up to 15s for at least one batch, then cancel
-        collect_done.wait(timeout=15.0)
-        stream.cancel()
-        t.join(timeout=5.0)
+            # Trigger motion to generate value changes
+            send_mode_command(linuxcnc_stub, linuxcnc_pb2.MODE_MDI, timeout=MOTION_RPC_TIMEOUT)
+            wait_for_condition(
+                linuxcnc_stub,
+                lambda s: s.task.task_mode == linuxcnc_pb2.MODE_MDI,
+                description="MDI mode for watch test",
+            )
+            move_response = linuxcnc_stub.SendCommand(
+                linuxcnc_pb2.LinuxCNCCommand(
+                    mdi=linuxcnc_pb2.MdiCommand(command=f"G1 X{target_x:.4f} F100")
+                ),
+                timeout=MOTION_RPC_TIMEOUT,
+            )
+            assert move_response.status == linuxcnc_pb2.RCS_DONE, (
+                f"MDI move answered {move_response.status}: {move_response.error_message}"
+            )
 
-        assert len(batches) >= 1, "Expected at least one ValueChangeBatch"
+            move_batch = next_batch_naming(batch_queue, IN_POSITION_PIN, WATCH_MOVE_BATCH_SECONDS)
+            assert move_batch is not None, (
+                f"No batch with a change of {IN_POSITION_PIN} within "
+                f"{WATCH_MOVE_BATCH_SECONDS}s of the move to X={target_x:.4f}"
+            )
 
-        # Wait for motion to complete
-        wait_for_condition(
-            linuxcnc_stub,
-            lambda s: s.task.interp_state == linuxcnc_pb2.INTERP_IDLE,
-            description="interp idle after watch test",
-        )
+            wait_for_motion_stopped(linuxcnc_stub, "motion stopped after watch test")
+            motion_finished = True
+        finally:
+            stream.cancel()
+            collector.join(timeout=5.0)
+            if not motion_finished:
+                abort_quietly(linuxcnc_stub)
+            test_already_failing = sys.exc_info()[0] is not None
+            flood_off_response = send_cleanup_command(
+                linuxcnc_stub,
+                linuxcnc_pb2.LinuxCNCCommand(
+                    coolant=linuxcnc_pb2.CoolantCommand(mist=False, flood=False)
+                ),
+                "flood off",
+            )
+            # Only when nothing else failed, so the first failure stays the
+            # one reported: a test that leaves flood on does not pass.
+            if not test_already_failing:
+                assert (
+                    flood_off_response is not None
+                    and flood_off_response.status == linuxcnc_pb2.RCS_DONE
+                ), "flood coolant could not be turned off after the watch test"
 
 
 # ---------------------------------------------------------------------------
@@ -2140,7 +2654,17 @@ def task_of_this_linuxcnc(ini_filename):
     line must name the INI file the server's status reports. The check is
     made after the pidfd is opened, so it is about the process the pidfd
     will signal.
+
+    The simulator guard is checked again here, before any process is looked
+    at: freezing a task is the most drastic thing the suite does.
     """
+    decision, reason = simulator_guard_decision(
+        os.environ.get(E2E_SIM_OPT_IN_VARIABLE), ini_filename
+    )
+    if decision == "skip":
+        pytest.skip(reason)
+    if decision == "stop":
+        pytest.fail(reason)
     candidates = task_process_ids()
     if len(candidates) != 1:
         pytest.skip(
@@ -2635,6 +3159,20 @@ def frozen_stop_round(linuxcnc_stub, ini_filename):
                         break
                     assert time.monotonic() < deadline, "the E-stop was not taken after the thaw"
                     time.sleep(STATE_POLL_INTERVAL)
+                # Read again: when the loop ended on the count, the status it
+                # holds was read before the count and can predate the E-stop.
+                status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=10)
+                # The task echoes a command when it takes it, not when it has
+                # finished it: measured on the 2.9.3 simulator, a status with
+                # the E-stop's echo could still show the task executing it
+                # (task state RCS_EXEC, task_state not yet ESTOP). Wait until
+                # the task is done with it before judging the state.
+                while status.task.state == linuxcnc_pb2.RCS_EXEC:
+                    assert time.monotonic() < deadline, (
+                        "the task did not finish the E-stop after the thaw"
+                    )
+                    time.sleep(STATE_POLL_INTERVAL)
+                    status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=10)
             else:
                 status = linuxcnc_stub.GetStatus(linuxcnc_pb2.GetStatusRequest(), timeout=10)
             observed["status_after"] = status
@@ -2737,7 +3275,7 @@ class TestE2EStopsFirst:
             description="teleop mode",
         )
         streaming_stub = linuxcnc_pb2_grpc.LinuxCNCServiceStub(grpc_channel)
-        jogging_channel = grpc.insecure_channel(E2E_TARGET)
+        jogging_channel = e2e_channel()
         jogging_stub = linuxcnc_pb2_grpc.LinuxCNCServiceStub(jogging_channel)
         stop_streaming = threading.Event()
         streamed = []
@@ -2796,9 +3334,17 @@ class TestE2EStopsFirst:
                         break
                     time.sleep(0.02)
         finally:
+            # The final jog stop first, before the streaming thread is waited
+            # for; then every step on its own, none raising, so one that
+            # fails does not skip the others.
+            final_stop = stop_axis_jog_quietly(jogging_stub, 0)
             stop_streaming.set()
             streaming_thread.join(30)
-            final_stop = jogging_stub.SendCommand(jog_stop, timeout=10)
+            feed_restored = send_cleanup_command(
+                linuxcnc_stub,
+                linuxcnc_pb2.LinuxCNCCommand(feedrate=linuxcnc_pb2.FeedrateCommand(scale=1.0)),
+                "feed override back to 1.0",
+            )
             jogging_channel.close()
             final_status = wait_for_condition(
                 linuxcnc_stub,
@@ -2806,13 +3352,11 @@ class TestE2EStopsFirst:
                 timeout=SECONDS_FOR_A_JOG_TO_STOP,
                 description="the axis stopped after the final jog stop",
             )
-            feed_restored = linuxcnc_stub.SendCommand(
-                linuxcnc_pb2.LinuxCNCCommand(feedrate=linuxcnc_pb2.FeedrateCommand(scale=1.0)),
-                timeout=10,
-            )
 
+        assert final_stop is not None, "the final jog stop's RPC failed (see the log)"
         assert final_stop.status == linuxcnc_pb2.RCS_DONE, final_stop.error_message
         assert abs(final_status.axes[0].velocity) < STOPPED_VELOCITY
+        assert feed_restored is not None, "restoring the feed override failed (see the log)"
         assert feed_restored.status == linuxcnc_pb2.RCS_DONE, feed_restored.error_message
         assert not streaming_failures, f"the streaming client failed: {streaming_failures[0]!r}"
         assert not left_moving, f"the axis was left moving after a jog stop: {left_moving}"
