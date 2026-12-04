@@ -1034,6 +1034,12 @@ export interface ErrorMessage {
    * drop duplicates and notice gaps. It restarts when the server restarts.
    */
   sequence: number;
+  /**
+   * The server connection to LinuxCNC whose error channel this message was
+   * read from. See ServerInfo.connection_id for what equal and different
+   * values mean. Empty from a server older than this field.
+   */
+  connectionId: string;
 }
 
 export enum ErrorMessage_ErrorType {
@@ -1132,6 +1138,13 @@ export interface LinuxCNCStatus {
    * --error-channel option.
    */
   errors: ErrorMessage[];
+  /**
+   * The server connection to LinuxCNC this status was read through, taken
+   * in the same lock hold as the read. See ServerInfo.connection_id for what
+   * equal and different values mean. Empty from a server older than this
+   * field.
+   */
+  connectionId: string;
 }
 
 /** Set machine state (estop, on, off) */
@@ -1489,6 +1502,20 @@ export interface CommandResponse {
    * field never sets it.
    */
   notSent: boolean;
+  /**
+   * From SendCommand: the server connection to LinuxCNC that took the
+   * command, set only together with linuxcnc_serial and only when the server
+   * can tell. linuxcnc_serial is then comparable with the echo_serial_number
+   * of a status with the same connection_id, and only with that. Empty
+   * whenever linuxcnc_serial is unset; also empty when the server's status
+   * turned out to belong to another LinuxCNC than the one that took the
+   * command, and for a stop written by a command helper process started for
+   * it (after the server found LinuxCNC gone, or when the previous helper had
+   * ended): such a helper opens whatever LinuxCNC runs at that moment. See
+   * ServerInfo.connection_id for what equal and different values mean.
+   * Always empty from WaitComplete and from a server older than this field.
+   */
+  connectionId: string;
 }
 
 /** Empty - returns full status */
@@ -1814,6 +1841,40 @@ export interface ServerInfo {
    * again) clears it.
    */
   stopsNotTaken: number;
+  /**
+   * A random value made when the server starts (one per server object; the
+   * linuxcnc-grpc command runs one per process), the same for its whole
+   * life. A different value means a different server: what a client learnt
+   * from the old one (serials, error sequences, the stops hold) does not
+   * carry over. Opaque: compare it, do not parse it. Empty from a server
+   * older than this field.
+   */
+  serverInstance: string;
+  /**
+   * The server's current connection to LinuxCNC: server_instance plus a
+   * count of the connections this server has made. Empty while the server
+   * is not connected and once it has found LinuxCNC gone. It changes on
+   * every new connection, also on a reconnect to the same LinuxCNC. When
+   * LinuxCNC is restarted under a running server, the server normally finds
+   * it gone (the id becomes empty) and stops, and the next server process
+   * has a new server_instance; if the server reconnects instead, the new
+   * connection has a new id. It does not change when the server replaces a
+   * status or error channel it could not read (same LinuxCNC, same
+   * connection; the server checks LinuxCNC's shared memory before it uses
+   * the new channel).
+   *
+   * The same value is set on LinuxCNCStatus, ErrorMessage and
+   * CommandResponse. Two of them with equal, non-empty connection_id came
+   * through the same connection of the same server process, so LinuxCNC
+   * serials, echo serials and error sequences in them may be compared. Do
+   * not compare values carrying different or empty connection_ids: LinuxCNC
+   * counts serials from the start again after a restart. The id names the
+   * server's connection; it is not a check made on LinuxCNC itself, so it is
+   * only as good as the server's own detection of a restarted LinuxCNC
+   * (which makes the server stop, see the server guide). Opaque: compare it,
+   * do not parse it.
+   */
+  connectionId: string;
 }
 
 function createBasePosition(): Position {
@@ -4919,7 +4980,7 @@ export const LimitStatus: MessageFns<LimitStatus> = {
 };
 
 function createBaseErrorMessage(): ErrorMessage {
-  return { type: 0, message: "", timestamp: 0, sequence: 0 };
+  return { type: 0, message: "", timestamp: 0, sequence: 0, connectionId: "" };
 }
 
 export const ErrorMessage: MessageFns<ErrorMessage> = {
@@ -4935,6 +4996,9 @@ export const ErrorMessage: MessageFns<ErrorMessage> = {
     }
     if (message.sequence !== 0) {
       writer.uint32(32).int64(message.sequence);
+    }
+    if (message.connectionId !== "") {
+      writer.uint32(42).string(message.connectionId);
     }
     return writer;
   },
@@ -4978,6 +5042,14 @@ export const ErrorMessage: MessageFns<ErrorMessage> = {
           message.sequence = longToNumber(reader.int64());
           continue;
         }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.connectionId = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -4993,6 +5065,7 @@ export const ErrorMessage: MessageFns<ErrorMessage> = {
       message: isSet(object.message) ? globalThis.String(object.message) : "",
       timestamp: isSet(object.timestamp) ? globalThis.Number(object.timestamp) : 0,
       sequence: isSet(object.sequence) ? globalThis.Number(object.sequence) : 0,
+      connectionId: isSet(object.connectionId) ? globalThis.String(object.connectionId) : "",
     };
   },
 
@@ -5010,6 +5083,9 @@ export const ErrorMessage: MessageFns<ErrorMessage> = {
     if (message.sequence !== 0) {
       obj.sequence = Math.round(message.sequence);
     }
+    if (message.connectionId !== "") {
+      obj.connectionId = message.connectionId;
+    }
     return obj;
   },
 
@@ -5022,6 +5098,7 @@ export const ErrorMessage: MessageFns<ErrorMessage> = {
     message.message = object.message ?? "";
     message.timestamp = object.timestamp ?? 0;
     message.sequence = object.sequence ?? 0;
+    message.connectionId = object.connectionId ?? "";
     return message;
   },
 };
@@ -5042,6 +5119,7 @@ function createBaseLinuxCNCStatus(): LinuxCNCStatus {
     gcode: undefined,
     limits: undefined,
     errors: [],
+    connectionId: "",
   };
 }
 
@@ -5088,6 +5166,9 @@ export const LinuxCNCStatus: MessageFns<LinuxCNCStatus> = {
     }
     for (const v of message.errors) {
       ErrorMessage.encode(v!, writer.uint32(162).fork()).join();
+    }
+    if (message.connectionId !== "") {
+      writer.uint32(170).string(message.connectionId);
     }
     return writer;
   },
@@ -5211,6 +5292,14 @@ export const LinuxCNCStatus: MessageFns<LinuxCNCStatus> = {
           message.errors.push(ErrorMessage.decode(reader, reader.uint32()));
           continue;
         }
+        case 21: {
+          if (tag !== 170) {
+            break;
+          }
+
+          message.connectionId = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -5238,6 +5327,7 @@ export const LinuxCNCStatus: MessageFns<LinuxCNCStatus> = {
       gcode: isSet(object.gcode) ? GCodeStatus.fromJSON(object.gcode) : undefined,
       limits: isSet(object.limits) ? LimitStatus.fromJSON(object.limits) : undefined,
       errors: globalThis.Array.isArray(object?.errors) ? object.errors.map((e: any) => ErrorMessage.fromJSON(e)) : [],
+      connectionId: isSet(object.connectionId) ? globalThis.String(object.connectionId) : "",
     };
   },
 
@@ -5285,6 +5375,9 @@ export const LinuxCNCStatus: MessageFns<LinuxCNCStatus> = {
     if (message.errors?.length) {
       obj.errors = message.errors.map((e) => ErrorMessage.toJSON(e));
     }
+    if (message.connectionId !== "") {
+      obj.connectionId = message.connectionId;
+    }
     return obj;
   },
 
@@ -5319,6 +5412,7 @@ export const LinuxCNCStatus: MessageFns<LinuxCNCStatus> = {
       ? LimitStatus.fromPartial(object.limits)
       : undefined;
     message.errors = object.errors?.map((e) => ErrorMessage.fromPartial(e)) || [];
+    message.connectionId = object.connectionId ?? "";
     return message;
   },
 };
@@ -8114,7 +8208,15 @@ export const LinuxCNCCommand: MessageFns<LinuxCNCCommand> = {
 };
 
 function createBaseCommandResponse(): CommandResponse {
-  return { serial: 0, status: 0, errorMessage: "", linuxcncSerial: undefined, acknowledged: undefined, notSent: false };
+  return {
+    serial: 0,
+    status: 0,
+    errorMessage: "",
+    linuxcncSerial: undefined,
+    acknowledged: undefined,
+    notSent: false,
+    connectionId: "",
+  };
 }
 
 export const CommandResponse: MessageFns<CommandResponse> = {
@@ -8136,6 +8238,9 @@ export const CommandResponse: MessageFns<CommandResponse> = {
     }
     if (message.notSent !== false) {
       writer.uint32(48).bool(message.notSent);
+    }
+    if (message.connectionId !== "") {
+      writer.uint32(58).string(message.connectionId);
     }
     return writer;
   },
@@ -8195,6 +8300,14 @@ export const CommandResponse: MessageFns<CommandResponse> = {
           message.notSent = reader.bool();
           continue;
         }
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.connectionId = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -8212,6 +8325,7 @@ export const CommandResponse: MessageFns<CommandResponse> = {
       linuxcncSerial: isSet(object.linuxcncSerial) ? globalThis.Number(object.linuxcncSerial) : undefined,
       acknowledged: isSet(object.acknowledged) ? globalThis.Boolean(object.acknowledged) : undefined,
       notSent: isSet(object.notSent) ? globalThis.Boolean(object.notSent) : false,
+      connectionId: isSet(object.connectionId) ? globalThis.String(object.connectionId) : "",
     };
   },
 
@@ -8235,6 +8349,9 @@ export const CommandResponse: MessageFns<CommandResponse> = {
     if (message.notSent !== false) {
       obj.notSent = message.notSent;
     }
+    if (message.connectionId !== "") {
+      obj.connectionId = message.connectionId;
+    }
     return obj;
   },
 
@@ -8249,6 +8366,7 @@ export const CommandResponse: MessageFns<CommandResponse> = {
     message.linuxcncSerial = object.linuxcncSerial ?? undefined;
     message.acknowledged = object.acknowledged ?? undefined;
     message.notSent = object.notSent ?? false;
+    message.connectionId = object.connectionId ?? "";
     return message;
   },
 };
@@ -10461,7 +10579,15 @@ export const GetServerInfoRequest: MessageFns<GetServerInfoRequest> = {
 };
 
 function createBaseServerInfo(): ServerInfo {
-  return { serverVersion: "", linuxcncConnected: false, linuxcncVersion: "", errorChannelMode: "", stopsNotTaken: 0 };
+  return {
+    serverVersion: "",
+    linuxcncConnected: false,
+    linuxcncVersion: "",
+    errorChannelMode: "",
+    stopsNotTaken: 0,
+    serverInstance: "",
+    connectionId: "",
+  };
 }
 
 export const ServerInfo: MessageFns<ServerInfo> = {
@@ -10480,6 +10606,12 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     }
     if (message.stopsNotTaken !== 0) {
       writer.uint32(40).int32(message.stopsNotTaken);
+    }
+    if (message.serverInstance !== "") {
+      writer.uint32(50).string(message.serverInstance);
+    }
+    if (message.connectionId !== "") {
+      writer.uint32(58).string(message.connectionId);
     }
     return writer;
   },
@@ -10531,6 +10663,22 @@ export const ServerInfo: MessageFns<ServerInfo> = {
           message.stopsNotTaken = reader.int32();
           continue;
         }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.serverInstance = reader.string();
+          continue;
+        }
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.connectionId = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -10547,6 +10695,8 @@ export const ServerInfo: MessageFns<ServerInfo> = {
       linuxcncVersion: isSet(object.linuxcncVersion) ? globalThis.String(object.linuxcncVersion) : "",
       errorChannelMode: isSet(object.errorChannelMode) ? globalThis.String(object.errorChannelMode) : "",
       stopsNotTaken: isSet(object.stopsNotTaken) ? globalThis.Number(object.stopsNotTaken) : 0,
+      serverInstance: isSet(object.serverInstance) ? globalThis.String(object.serverInstance) : "",
+      connectionId: isSet(object.connectionId) ? globalThis.String(object.connectionId) : "",
     };
   },
 
@@ -10567,6 +10717,12 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     if (message.stopsNotTaken !== 0) {
       obj.stopsNotTaken = Math.round(message.stopsNotTaken);
     }
+    if (message.serverInstance !== "") {
+      obj.serverInstance = message.serverInstance;
+    }
+    if (message.connectionId !== "") {
+      obj.connectionId = message.connectionId;
+    }
     return obj;
   },
 
@@ -10580,6 +10736,8 @@ export const ServerInfo: MessageFns<ServerInfo> = {
     message.linuxcncVersion = object.linuxcncVersion ?? "";
     message.errorChannelMode = object.errorChannelMode ?? "";
     message.stopsNotTaken = object.stopsNotTaken ?? 0;
+    message.serverInstance = object.serverInstance ?? "";
+    message.connectionId = object.connectionId ?? "";
     return message;
   },
 };

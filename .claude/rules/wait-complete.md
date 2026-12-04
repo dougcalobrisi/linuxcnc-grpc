@@ -62,8 +62,9 @@ uses a `DispatchRecord` built from that value instead of `_latest_dispatch_recor
 `_connect()`); otherwise the wait returns `RCS_ERROR` at once. That is what stops a serial
 from before a reconnect being compared with a restarted LinuxCNC's counter. It is a check on
 the number only: if the new connection has itself issued the same number, an old request
-passes and follows the new command. A hard guarantee would need a connection token in the
-response and the request (additive; not done). A generation change during a targeted wait returns `RCS_ERROR` ("Reconnected
+passes and follows the new command. `CommandResponse.connection_id` now lets a client see
+that the connection changed; the request has no such field, so the server's check is still
+on the number only (adding one is additive; not done). A generation change during a targeted wait returns `RCS_ERROR` ("Reconnected
 to LinuxCNC during the wait…") instead of re-targeting, because a restarted LinuxCNC counts
 serials from the start again. This is the additive way to wait on one command's serial; the
 untargeted wait keeps the legacy semantics above.

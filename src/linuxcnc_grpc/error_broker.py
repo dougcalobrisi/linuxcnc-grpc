@@ -125,12 +125,30 @@ class BufferedError(NamedTuple):
         error_kind: The linuxcnc kind constant (linuxcnc.OPERATOR_ERROR, ...).
         message: The message text.
         timestamp_ns: When the server read it, unix time in nanoseconds.
+        connection_id: The servicer's id of the connection whose error
+            channel it was read from (ErrorMessage.connection_id); "" when
+            the poll function did not say.
     """
 
     sequence: int
     error_kind: int
     message: str
     timestamp_ns: int
+    connection_id: str = ""
+
+
+class StampedErrorRead(NamedTuple):
+    """
+    A message read from the error channel together with the servicer's id of
+    the connection it was read through. The servicer's poll function returns
+    one; a plain ``(kind, text)`` tuple (what LinuxCNC's binding returns) is
+    published with an empty id. A distinct type, so that no other tuple from
+    the binding is ever taken for an id.
+    """
+
+    error_kind: int
+    message: str
+    connection_id: str
 
 
 class ErrorSubscription:
@@ -190,7 +208,7 @@ class ErrorBroker:
 
     def __init__(
         self,
-        poll_error_channel: Callable[[], "tuple[int, str] | None"],
+        poll_error_channel: Callable[[], "tuple[int, str] | StampedErrorRead | None"],
         mode: str = ERROR_CHANNEL_ON_DEMAND,
         buffer_size: int = DEFAULT_ERROR_BUFFER_SIZE,
     ):
@@ -358,22 +376,29 @@ class ErrorBroker:
             polled = self._poll_error_channel()
             if not polled:
                 break
+            # (kind, text) as LinuxCNC returns it, or the servicer's
+            # StampedErrorRead with the connection id.
             try:
-                error_kind, message = polled
+                if isinstance(polled, StampedErrorRead):
+                    error_kind, message, connection_id = polled
+                else:
+                    error_kind, message = polled
+                    connection_id = ""
             except (TypeError, ValueError):
                 logger.error(f"Unexpected value from the error channel: {polled!r}")
                 break
-            self._publish(error_kind, str(message))
+            self._publish(error_kind, str(message), str(connection_id))
             messages_read += 1
         return messages_read
 
-    def _publish(self, error_kind: int, message: str) -> None:
+    def _publish(self, error_kind: int, message: str, connection_id: str = "") -> None:
         with self._condition:
             self._buffer.append(BufferedError(
                 sequence=self._next_sequence,
                 error_kind=error_kind,
                 message=message,
                 timestamp_ns=time.time_ns(),
+                connection_id=connection_id,
             ))
             self._next_sequence += 1
             self._condition.notify_all()

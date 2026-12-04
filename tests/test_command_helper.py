@@ -2271,6 +2271,46 @@ class TestMessagesTaken:
         channel.feedrate(0.5)
         assert channel.messages_taken == 0
 
+    def test_the_helper_that_answered_is_recorded_not_the_one_held_after(
+        self, make_channel, helper_stand_in
+    ):
+        """
+        A stop's own helper skips the status check, and a checked helper is
+        not confirmed until a shared memory check made after its start
+        passed, so a message either wrote is not claimed for the connection
+        (CommandResponse.connection_id). That is recorded from the process
+        that answered: a checked helper put on the channel afterwards
+        (restart_if_lost from another command's preparation) does not change
+        it.
+        """
+        channel = make_channel()
+        channel.begin_command()
+        channel.mode(3)
+        assert channel.last_message_taken_through_unverified_helper is True
+
+        channel.confirm_attachment(channel.helper_for_an_attachment_check())
+        channel.begin_command()
+        channel.mode(2)
+        assert channel.last_message_taken_through_unverified_helper is False
+
+        with channel._process_lock:
+            checked_helper, channel._process = channel._process, None
+        channel.begin_command(for_a_stop=True)
+        channel.abort()
+        assert channel.last_message_taken_through_unverified_helper is True
+
+        stop_helper = channel.detach_helper_started_for_a_stop()
+        assert stop_helper is not None
+        with channel._process_lock:
+            channel._process = checked_helper
+        assert channel.last_message_taken_through_unverified_helper is True
+        channel.reap_detached_helper(stop_helper)
+
+        channel.begin_command()
+        assert channel.last_message_taken_through_unverified_helper is False
+        channel.mode(1)
+        assert channel.last_message_taken_through_unverified_helper is False
+
     def test_serial_equal_to_the_previous_one_from_a_new_helper_is_taken(
         self, helper_service, helper_stand_in, mock_linuxcnc_stat
     ):
@@ -3125,7 +3165,8 @@ class TestAdmissionAtTheHandOver:
         its own: it reads the flag and goes through a helper started now,
         never through the old one.
         """
-        helper_service.SendCommand(mode_command(), active_context())
+        mode_response = helper_service.SendCommand(mode_command(), active_context())
+        assert mode_response.connection_id == helper_service._connection_identity != ""
         old_helper_process_id = helper_service._command_channel.process_id
         jog_stop = linuxcnc_pb2.LinuxCNCCommand(jog=linuxcnc_pb2.JogCommand(
             type=linuxcnc_pb2.JOG_STOP, is_joint=True, index=1
@@ -3155,6 +3196,9 @@ class TestAdmissionAtTheHandOver:
         assert stop_answered_while_the_lock_was_held
         segment_check.assert_not_called()
         assert response.status == linuxcnc_pb2.RCS_DONE, response.error_message
+        # It reached whatever LinuxCNC runs now: no connection can be named.
+        assert response.HasField("linuxcnc_serial")
+        assert response.connection_id == ""
         names_and_process_ids = list(zip(
             [name for name, _ in helper_stand_in.calls()], helper_stand_in.process_ids()
         ))

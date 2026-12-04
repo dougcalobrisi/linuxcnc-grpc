@@ -211,6 +211,7 @@ async fn test_send_command_reports_acknowledged() {
     assert_eq!(resp.status, RcsStatus::RcsDone as i32);
     assert_eq!(resp.acknowledged, Some(true));
     assert!(!resp.not_sent);
+    assert_eq!(resp.connection_id, "mock-instance-1");
 }
 
 #[tokio::test]
@@ -354,6 +355,8 @@ async fn test_get_server_info() {
     assert_eq!(server_info.linuxcnc_version, "2.9.0-mock");
     assert_eq!(server_info.error_channel_mode, "always");
     assert_eq!(server_info.stops_not_taken, 0);
+    assert_eq!(server_info.server_instance, "mock-instance");
+    assert_eq!(server_info.connection_id, "mock-instance-1");
 }
 
 #[tokio::test]

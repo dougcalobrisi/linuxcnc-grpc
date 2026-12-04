@@ -191,6 +191,12 @@ class _HelperProcess:
         # Started for a stop, without the status check: used for that stop
         # only, then taken off the channel (detach_helper_started_for_a_stop).
         self.started_without_status_check = False
+        # Set by the servicer (confirm_attachment) once a check of its shared
+        # memory segments passed after this helper had started: a LinuxCNC
+        # that started again before then would have removed them. Until then
+        # a message it writes is not claimed for the connection
+        # (CommandResponse.connection_id).
+        self.attachment_verified = False
         # command.serial in the helper after its latest call (None if the
         # bindings have none).
         self.command_serial: int | None = None
@@ -472,6 +478,13 @@ class HelperCommandChannel:
         self.requests_handed_over = 0
         self.messages_taken = 0
         self.helper_was_lost = False
+        # Whether the last message LinuxCNC took in this command was written
+        # by a helper whose attachment no check has confirmed: one started
+        # for a stop without the status check, or a checked one started
+        # (restart_if_lost) after the last check of the shared memory
+        # segments. Recorded from the process that answered, at its reply,
+        # so a helper another thread installs afterwards does not change it.
+        self.last_message_taken_through_unverified_helper = False
 
     @property
     def serial(self) -> int | None:
@@ -611,6 +624,7 @@ class HelperCommandChannel:
         self.requests_handed_over = 0
         self.messages_taken = 0
         self.helper_was_lost = False
+        self.last_message_taken_through_unverified_helper = False
         if self._closed or for_a_stop:
             # A stop's helper is chosen once, at its call, where the
             # admission gate decides which helper it may use (see
@@ -634,6 +648,32 @@ class HelperCommandChannel:
             and not process.started_without_status_check
             and process.is_running()
         )
+
+    def helper_for_an_attachment_check(self) -> "_HelperProcess | None":
+        """
+        The helper a check of the shared memory segments about to begin can
+        confirm (confirm_attachment): the running one that passed its status
+        check, or None. Taken before the check, so a helper installed during
+        it is not confirmed by it. Takes no lock (one attribute read).
+        """
+        process = self._process
+        if (
+            process is None
+            or process.started_without_status_check
+            or not process.is_running()
+        ):
+            return None
+        return process
+
+    @staticmethod
+    def confirm_attachment(process: "_HelperProcess | None") -> None:
+        """
+        Record that a check of the shared memory segments that began after
+        ``process`` had started found the LinuxCNC this server is attached
+        to still there, so the helper is attached to that LinuxCNC too.
+        """
+        if process is not None:
+            process.attachment_verified = True
 
     def restart_if_lost(self, raise_on_failure: bool = False) -> None:
         """
@@ -1056,6 +1096,9 @@ class HelperCommandChannel:
             # with the channel's value, which may come from another helper.
             self._serial = serial_after_call
             self.messages_taken += 1
+            self.last_message_taken_through_unverified_helper = (
+                process.started_without_status_check or not process.attachment_verified
+            )
         process.command_serial = serial_after_call
         with self._process_lock:
             self._call_in_flight = False

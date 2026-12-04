@@ -158,6 +158,62 @@ server is waiting for LinuxCNC.
   the hold's two lists on every read; GetServerInfo reads it once, without the scheduler's
   mutex or any other lock. The mock reports 0 (its LinuxCNC takes everything at once) and
   answers every stop like any command, `acknowledged` true.
+- **Identity** (fields 6 and 7): `server_instance` is `_process_instance`
+  (`secrets.token_hex(8)`, made once in the servicer constructor; per servicer on purpose:
+  each servicer counts its own generations, so two in one process need different
+  instances). `connection_id` is
+  `_connection_identity`, rebuilt by `_swap_in_connection` with the generation
+  (`_connection_id_for(generation)`: `<instance>-<generation>`, "" for generation 0), sent
+  only while `linuxcnc_connected` (so "" before the first connect and once gone). One
+  attribute read, no lock, like the rest of this RPC. The same id is stamped where each
+  answer is produced, never from "the current one" later:
+  - `LinuxCNCStatus.connection_id` (field 21) in `_poll_and_map_status`, whose caller holds
+    the state lock; a connect swaps `_stat` and the generation in one hold of that lock, so
+    the id is that of the channel just read (the GetStatus retry after `_reconnect` too).
+  - `ErrorMessage.connection_id` (field 5) in `_poll_error_channel`, read under the state
+    lock before the poll and returned as a `StampedErrorRead` (`_with_connection_id`, only
+    for a plain 2-tuple); `ErrorBroker` takes the id only from that type (a plain tuple of
+    any other shape is logged and dropped, as before) and keeps it in
+    `BufferedError.connection_id`.
+  - `CommandResponse.connection_id` (field 7) on the `RCS_DONE` path of
+    `_send_holding_the_turn`, from `dispatch_generation` (read with the turn held, which a
+    connect needs), and only when `_status_can_judge` was true and the message went through
+    a helper whose attachment a check confirmed (`_sent_through_an_unverified_helper`,
+    reading `HelperCommandChannel.last_message_taken_through_unverified_helper`, which
+    `_forward` records from the process that answered when a message is taken and
+    `begin_command` resets; not "the helper held now", which another command's
+    `restart_if_lost` may have replaced after the reply; no lock). A helper is confirmed
+    (`_HelperProcess.attachment_verified`) when a `_check_linuxcnc_instance()` that took it
+    before reading /proc (`helper_for_an_attachment_check`, the running checked helper)
+    passes (`confirm_attachment`): the connect's check, the one every command that is not a
+    stop makes with the turn held, the instance watch's. A check that cannot be made (no
+    `/proc`, a foreign IPC namespace) or finds only guessed keys removed confirms too, by
+    decision: otherwise no answer would ever carry an id there, and the id is documented as
+    only as good as the gone checks. A helper started for a stop without the status check is
+    never confirmed. Not covered (the PR's known limit, like `acknowledged` and the stop hold
+    for an unconfirmed helper): a command that is not a stop whose checked helper dies after
+    its check and is replaced by another RPC's `restart_if_lost` before its hand-over is
+    written through the replacement; its response then has no id. So empty for a stop after gone, for a stop whose
+    helper was started in its call (it opened whatever LinuxCNC runs now), for a stop
+    through a checked helper `restart_if_lost` started after the last check (after a
+    LinuxCNC restart nothing has noticed it can be attached to the new LinuxCNC), and for a
+    serial from another LinuxCNC's status. Empty whenever `linuxcnc_serial` is unset and
+    from WaitComplete.
+  - A status or error channel replaced after a stall keeps the id (same generation), so
+    `_replace_status_channel` runs `_check_linuxcnc_instance()` after the two polls and
+    before publishing (a restarted LinuxCNC removed the segments the pinned old channels
+    are attached to: gone, `StatusUnreadable`, not published; `_abort_status_unreadable`
+    answers `linuxcnc-gone` when the gone reason is set, so the detecting call says so, and
+    WaitComplete's `StatusUnreadable` handler answers its gone response). It also runs the
+    check when the new object's first poll raises `linuxcnc.error`, before that error takes
+    the reconnect path: a LinuxCNC that is starting again is then found gone
+    (`StatusUnreadable`) instead of reconnected to,
+    and `_replace_error_channel`
+    runs it before its first (destructive) poll. Linux only, like the check itself.
+    Every reconnect changes the id, also to the same LinuxCNC (the safe direction). The mock
+    reports `MOCK_SERVER_INSTANCE`/`MOCK_CONNECTION_ID` on all of them.
+  - Limit: the id names the server's connection. It is only as good as the gone checks
+    (`connection-lifecycle.md`); a restarted LinuxCNC that none of them catches keeps the id.
 
 
 **Status mapper (`linuxcnc_mapper.py`)**:

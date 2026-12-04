@@ -127,6 +127,7 @@ rpc GetStatus(GetStatusRequest) returns (LinuxCNCStatus)
 | `gcode` | GCodeStatus | Active G-codes and M-codes |
 | `limits` | LimitStatus | Limit switch states. `limit_flags` and `homed` have one entry for each joint the machine has. `misc_error` carries LinuxCNC's misc error inputs; its length is that of LinuxCNC's own array, not the joint count |
 | `errors` | ErrorMessage[] | The most recent messages the server has read from LinuxCNC's error channel (at most 20, oldest first). Filled all the time when the server reads in `always` mode (the default's choice on a machine without a listed GUI); with `on-demand` only with what was read while a `StreamErrors` client was connected; empty with `off`. See [StreamErrors](#streamerrors) and `GetServerInfo.error_channel_mode` |
+| `connection_id` | string | The server connection to LinuxCNC this status was read through. Compare `task.echo_serial_number` only with a `linuxcnc_serial` whose response carries the same value. See [Telling servers and connections apart](#telling-servers-and-connections-apart) |
 
 LinuxCNC's own status always has 16 joint entries and 8 spindle entries,
 whatever the machine has. The server reports only the real ones, so `joints`,
@@ -208,6 +209,7 @@ rpc SendCommand(LinuxCNCCommand) returns (CommandResponse)
 | `linuxcnc_serial` | optional int32 | LinuxCNC's own serial for the command. Set when the command was dispatched. It identifies the command LinuxCNC was given; it is not proof that the task received it or finished it. Pass it to [WaitComplete](#waitcomplete), or compare it with `task.echo_serial_number` in the status, to follow the command and confirm it (see [Command and Error Semantics](server.md#linuxcnc_serial-identifies-the-command-to-linuxcnc)). For a command sent as several LinuxCNC messages it is the serial of the last one LinuxCNC took. Unset whenever `status` is `RCS_ERROR` (also when part of the command was sent) |
 | `acknowledged` | optional bool | What a good status read made after the send returned showed. `true`: the task had echoed `linuxcnc_serial`. `false`: the command was written to LinuxCNC's command queue, but the task had not echoed it (LinuxCNC's own wait of about 5 seconds ran out), so the task is not answering; the command is not withdrawn and runs when the task runs again, unless that LinuxCNC is shut down or restarted meanwhile. Unset when nothing was dispatched, when no good status read was made after the send (the status could not be read), when the server reconnected to LinuxCNC between the send and the read, when the server's status turned out to belong to another LinuxCNC than the one that took the command (the server then stops, see [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)), and from a 1.0 server. It does not change `status`. For a command sent as several LinuxCNC messages it describes the last one. See [A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond) |
 | `not_sent` | bool | With `RCS_ERROR`: `true` when the server is certain nothing was written to LinuxCNC for this request (it rejected the request, dropped it while it waited its turn, refused it because of a stop or because too many commands were waiting, could not start its command helper, the connection or helper kept changing while it waited, or LinuxCNC took none of its messages), so sending it again cannot run it twice. `false` means the server cannot rule out that something was written (a failure during a send, a command of several messages that failed part-way or was cut short by a stop, the command helper lost with the command, or a reply from it without a usable serial), and is what a 1.0 server always sends |
+| `connection_id` | string | The server connection to LinuxCNC that took the command, set only together with `linuxcnc_serial` and only when the server can name it. Empty whenever `linuxcnc_serial` is unset; also empty when the server's status turned out to belong to another LinuxCNC than the one that took the command, and for a stop written by a command helper the server has not yet checked against its connection: one started for the stop (after the server found LinuxCNC gone, or when the previous helper had ended), or one started to replace a helper that ended, before the server's next check of LinuxCNC's shared memory. Such a helper opens whatever LinuxCNC runs at that moment. Always empty from `WaitComplete`. See [Telling servers and connections apart](#telling-servers-and-connections-apart) |
 
 **Example (Python):**
 
@@ -531,8 +533,16 @@ server reconnect.
 If LinuxCNC has already moved on to a later command, or the server has no
 command to wait for (nothing sent yet, or it reconnected to LinuxCNC), the
 result is `RCS_DONE` immediately. A wait that names a `linuxcnc_serial` is
-stricter in one respect: after a reconnect it returns `RCS_ERROR`, not
-`RCS_DONE`.
+stricter in one respect: a reconnect during the wait makes it return
+`RCS_ERROR`, not `RCS_DONE`. It checks only the number, though: a serial from
+an earlier connection is accepted again once the current connection has
+issued the same number (LinuxCNC counts from the start again after a
+restart), and the wait then follows that newer command. Before waiting on a
+serial, check that the command's `connection_id` is not empty and equals
+`ServerInfo.connection_id` (see
+[Telling servers and connections apart](#telling-servers-and-connections-apart)).
+That check is best effort: a reconnect between it and the start of the wait
+is not seen (reconnects are rare; one during the wait is).
 
 A wait with `linuxcnc_serial` follows LinuxCNC's own serial rule for that
 command. It is exact as long as nothing else is sent to LinuxCNC meanwhile.
@@ -659,6 +669,7 @@ rpc StreamErrors(StreamErrorsRequest) returns (stream ErrorMessage)
 | `message` | string | Error message text |
 | `timestamp` | int64 | When the server read the message, unix timestamp in nanoseconds |
 | `sequence` | int64 | Position in the order the server read messages, starting at 1. The same message has the same `sequence` here and in `LinuxCNCStatus.errors` |
+| `connection_id` | string | The server connection to LinuxCNC whose error channel the message was read from. It contains the server's instance, so it also tells a restarted server's messages apart (`sequence` restarts at 1 then). See [Telling servers and connections apart](#telling-servers-and-connections-apart) |
 
 - **Every subscriber receives every message the server reads, as long as it
   keeps up.** The server reads the channel in one place and fans the messages
@@ -1212,6 +1223,8 @@ rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfo)
 | `linuxcnc_version` | string | LinuxCNC's version as its Python module on the server's machine reports it, for example `2.9.4`; empty if the module does not say |
 | `error_channel_mode` | string | When the server reads LinuxCNC's error channel now: `on-demand` (only while a `StreamErrors` client is connected, so without one `status.errors` holds only what earlier streams read), `always` or `off`. A server started with `auto`, the default, reports `auto` until it has connected to LinuxCNC and then the mode it chose. If it connected while the machine was in cycle, it reports `always` (what it reads as meanwhile) until it has read the INI file once the machine is out of cycle, and then the mode it chose. See [Error messages and the GUI](server.md#error-messages-and-the-gui) |
 | `stops_not_taken` | int32 | How many stops the server wrote that no good status read has shown taken (their send returned with `acknowledged` false or unset), plus each stop lost with the command helper (counting 1 until a stop written after it has been taken). 0 when every one has been shown taken. While it is above 0, commands that are not stops are held and then refused (see [Stops](#stops)). A reconnect to the same LinuxCNC keeps it; should a reconnect (rare, see [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)) find an echo serial that went backwards (a LinuxCNC that started again), it is cleared |
+| `server_instance` | string | A random value made when the server starts (one per server object; the `linuxcnc-grpc` command runs one per process). A different value means a different server. Opaque: compare it, do not parse it |
+| `connection_id` | string | The server's current connection to LinuxCNC; empty while it is not connected and once it has found LinuxCNC gone. The same value is set on statuses, error messages and command responses. See [Telling servers and connections apart](#telling-servers-and-connections-apart) |
 
 **Behavior:**
 
@@ -1239,6 +1252,70 @@ rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfo)
   for this call. It is the same state the gRPC health service reports, and
   like it does not show a crashed LinuxCNC (see
   [What happens when LinuxCNC stops](server.md#what-happens-when-linuxcnc-stops)).
+
+#### Telling servers and connections apart
+
+LinuxCNC's command serials and the server's error `sequence` numbers start
+again from 1 after a restart, so a number alone cannot say which LinuxCNC or
+which server process it came from. Two values can:
+
+- `ServerInfo.server_instance` is random per server (one per server
+  process for the `linuxcnc-grpc` command). It changes whenever the server
+  is restarted.
+- `connection_id` (on `ServerInfo`, `LinuxCNCStatus`, `ErrorMessage` and
+  `CommandResponse`) names one connection of one server to LinuxCNC. It
+  changes on every new connection, also on a reconnect to the same
+  LinuxCNC. When LinuxCNC is restarted under a running server, the server
+  normally finds it gone (`connection_id` becomes empty) and stops, and the
+  next server process has a new `server_instance`; if the server reconnects
+  instead, the new connection has a new id. It does not change when the
+  server replaces a status or error channel it could not read (see
+  [A LinuxCNC task that does not respond](server.md#a-linuxcnc-task-that-does-not-respond));
+  on Linux the server checks LinuxCNC's shared memory before it uses such
+  a channel, and a LinuxCNC that started again is declared gone instead.
+
+The rule for clients: compare LinuxCNC serials, echo serials and error
+sequences only between messages with equal, non-empty `connection_id`. For
+example, a stop's `linuxcnc_serial` is confirmed by a status whose
+`connection_id` equals the stop's and whose `task.echo_serial_number` is at
+or past it. "At or past" is LinuxCNC's own comparison, the signed 32-bit
+difference: `(echo - serial)` wrapped to a signed 32-bit integer is 0 or
+more. A plain `echo >= serial` is wrong once the counter wraps from
+2147483647 to -2147483648. What this confirms is that LinuxCNC's task read
+the stop, not that its effect is complete: read the state the stop changes
+(`task.task_state`, `trajectory.current_vel`) for that. A different or
+empty `connection_id` means "not comparable", not "not taken".
+
+Two answers are not covered by `connection_id`:
+
+- A targeted [WaitComplete](#waitcomplete) takes only the serial (see
+  there); check that the command's `connection_id` is not empty and equals
+  `ServerInfo.connection_id` before waiting on it. That is best effort: a
+  reconnect between the check and the start of the wait is not seen.
+- `acknowledged` of a stop with an empty `connection_id` may have been
+  judged against the status of the LinuxCNC the server was connected to,
+  while the stop's helper opened one that had started again and that the
+  server had not yet noticed. Treat `acknowledged` as meaningful only when
+  the response carries a `connection_id`.
+
+Where the server cannot check LinuxCNC's shared memory (not Linux, `/proc`
+unreadable, or a container that does not share LinuxCNC's IPC namespace), a
+command helper counts as checked once it has started, so `connection_id` is
+then only as good as the server's other checks.
+
+Each value is stamped where it was produced: a status with the connection
+whose channel was read, in the same lock hold as the read; a command with
+the connection whose command channel took it; an error message with the
+connection whose error channel it came from. Both values are opaque
+strings; compare them, do not parse them. A server older than these fields
+sends them empty.
+
+The id names the server's connection, not something LinuxCNC reports about
+itself. It is as good as the server's own checks that the LinuxCNC it reads
+is the one it writes to (see
+[When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)):
+a server that finds its LinuxCNC gone stops, and a supervisor starts a new
+process, with a new `server_instance`.
 
 **Error codes:**
 

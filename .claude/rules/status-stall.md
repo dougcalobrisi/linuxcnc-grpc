@@ -110,6 +110,10 @@ change anything here without measuring again.
   reconnect path (the only way a replacement leads to a reconnect). Nothing else changes:
   dispatch records, issued serials, connection generation, the helper, health, the gone
   state; `_connect` resets the replacement state.
+  Before a new status channel is published, and before a new error channel's first poll,
+  the shared memory check runs (`_check_linuxcnc_instance`): the new channel keeps the
+  connection_id, so it must be the same LinuxCNC (see "GetServerInfo", Identity, in
+  `status-and-config.md`). It finds nothing on a stalled but running LinuxCNC.
 - **Rule 3: nothing read from a status that could not be read is served.** RPCs answer
   `UNAVAILABLE` with `status-unreadable` (GetStatus, GetMachineConfig, ResolveFile);
   StreamStatus stays open and sends nothing; WaitComplete keeps its command and polls on,

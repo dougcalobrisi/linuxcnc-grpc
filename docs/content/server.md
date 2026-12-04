@@ -307,6 +307,14 @@ holds:
 
 A crashed or frozen task is none of these: its shared memory stays in place.
 
+**How a client notices.** `GetServerInfo.server_instance` changes whenever the
+server process is restarted, and `connection_id` (on `ServerInfo`, statuses,
+error messages and command responses) whenever the server makes a new
+connection to LinuxCNC. LinuxCNC's serials and the server's error sequences
+start again from 1 after a restart, so compare them only between messages
+with the same, non-empty `connection_id` (see
+[Telling servers and connections apart](api-reference.md#telling-servers-and-connections-apart)).
+
 **The server leaves the restarted LinuxCNC intact.** LinuxCNC removes its
 shared memory when it shuts down, but not the semaphores of its channels, and
 the next LinuxCNC uses the same ones. A process still attached to the old

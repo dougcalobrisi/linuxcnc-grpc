@@ -2337,6 +2337,64 @@ class TestAStopsOwnHelper:
         assert first_helper != second_helper
 
 
+class TestAStopsConnectionId:
+    def test_a_stop_through_the_running_helper_names_the_connection(
+        self, make_service, bounds, task, helper_stand_in
+    ):
+        bounds()
+        service = make_service(command_helper=True)
+
+        response = service.SendCommand(estop_command(), active_context())
+
+        assert response.status == linuxcnc_pb2.RCS_DONE, response.error_message
+        assert response.connection_id == service._connection_identity != ""
+
+    def test_a_stop_through_a_helper_started_for_it_names_no_connection(
+        self, make_service, bounds, task, helper_stand_in
+    ):
+        """
+        The helper started for a stop skips the status check: it opened
+        whatever LinuxCNC runs now, which may be a restarted one nothing has
+        noticed yet. Its serial is not claimed for the connection.
+        """
+        bounds()
+        service = make_service(command_helper=True)
+        kill_the_helper(service)
+
+        response = service.SendCommand(estop_command(), active_context())
+
+        assert response.status == linuxcnc_pb2.RCS_DONE, response.error_message
+        assert response.HasField("linuxcnc_serial")
+        assert response.connection_id == ""
+
+
+    def test_a_stop_through_a_replacement_helper_no_check_has_confirmed_names_no_connection(
+        self, make_service, bounds, task, helper_stand_in
+    ):
+        """
+        A checked helper restart_if_lost started after the helper before it
+        ended may have opened a LinuxCNC that started again, if nothing has
+        noticed the restart yet. Until a shared memory check made after its
+        start has passed, a stop it writes names no connection.
+        """
+        bounds()
+        service = make_service(command_helper=True)
+        kill_the_helper(service)
+        service._command_channel.restart_if_lost(raise_on_failure=True)
+
+        before_the_check = service.SendCommand(estop_command(), active_context())
+
+        assert before_the_check.status == linuxcnc_pb2.RCS_DONE, before_the_check.error_message
+        assert before_the_check.HasField("linuxcnc_serial")
+        assert before_the_check.connection_id == ""
+
+        assert service._check_linuxcnc_instance() is True
+        after_the_check = service.SendCommand(estop_command(), active_context())
+
+        assert after_the_check.status == linuxcnc_pb2.RCS_DONE, after_the_check.error_message
+        assert after_the_check.connection_id == service._connection_identity != ""
+
+
 class TestAQueuedCommandHeldByAStopPublishedWhileItWaited:
     def test_it_reads_the_status_before_it_is_refused(
         self, make_service, bounds, task, helper_stand_in, worker_threads

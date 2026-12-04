@@ -2,6 +2,25 @@
 
 All notable changes to linuxcnc-grpc (the server and the Python, Go, Node.js and Rust clients) are listed here. Versions follow [semantic versioning](https://semver.org).
 
+## Unreleased
+
+### Highlights
+- **Server and connection identity:** clients can tell which server process and which connection to LinuxCNC a status, a command serial or an error message came from.
+
+### Added
+- **`ServerInfo.server_instance` and `connection_id`.** `server_instance` is random per server (one per process for the `linuxcnc-grpc` command). `connection_id` names the server's current connection to LinuxCNC: it changes on every new connection, also on a reconnect to the same LinuxCNC, not when the server replaces a status or error channel it could not read, and is empty while the server is not connected or has found LinuxCNC gone. A LinuxCNC restarted under a running server normally makes the server find it gone and stop, so the next server process has a new `server_instance`.
+  - The same `connection_id` is now set on `LinuxCNCStatus` (the connection whose status channel was read), `ErrorMessage` (the connection whose error channel the message came from, in `StreamErrors` and in `status.errors`) and `CommandResponse` from `SendCommand` (the connection whose command channel took the command, set together with `linuxcnc_serial`).
+  - Compare LinuxCNC serials, echo serials and error sequences only between messages with equal, non-empty `connection_id`. LinuxCNC counts serials from the start again after a restart, so a status from before a restart could otherwise seem to confirm a command sent after it.
+  - `CommandResponse.connection_id` is empty whenever `linuxcnc_serial` is unset, when the server's status turned out to belong to another LinuxCNC than the one that took the command, and for a stop written by a command helper the server has not yet checked against its connection (one started for the stop, after LinuxCNC was found gone or when the previous helper had ended, or one started to replace a helper that ended, before the server's next check of LinuxCNC's shared memory), which opens whatever LinuxCNC runs at that moment. It is always empty from `WaitComplete`.
+  - Not covered: a targeted `WaitComplete` checks only the serial, so check the command's `connection_id` against `ServerInfo.connection_id` before waiting on it; and a stop's `acknowledged` is meaningful only when its response carries a `connection_id`.
+  - Both values are opaque strings. A server older than these fields sends them empty.
+
+### Changed
+- **A status or error channel replaced after a stall is checked against LinuxCNC's shared memory first** (on Linux). If LinuxCNC was restarted meanwhile, the server declares it gone instead of reading the new LinuxCNC through the old connection. The check is also made when the new status channel cannot be opened at all, before the server would reconnect, and a `WaitComplete` that finds LinuxCNC gone this way answers that the outcome is not known instead of `RCS_EXEC`.
+
+### Documentation
+- The API reference explains how to tell servers and connections apart (`GetServerInfo`, "Telling servers and connections apart").
+
 ## 1.1.0-rc.1
 
 Everything in this release is additive on the wire: 1.0 clients work with a 1.1 server, and 1.1 clients work with a 1.0 server apart from the new RPCs and fields. The package version is the API version; the protos carry no version of their own and the `linuxcnc` and `hal` package names are unchanged.

@@ -618,6 +618,8 @@ class TestLinuxCNCServiceIntegration:
         assert server_info.linuxcnc_version == status.version == "2.9.0-mock"
         assert server_info.error_channel_mode == "always"
         assert server_info.stops_not_taken == 0
+        assert server_info.server_instance == "mock-instance"
+        assert server_info.connection_id == status.connection_id == "mock-instance-1"
 
     def test_stream_errors_replays_buffered_messages(self, linuxcnc_client):
         """StreamErrors with replay_buffered starts with the server's buffered messages."""
@@ -632,6 +634,7 @@ class TestLinuxCNCServiceIntegration:
         assert first_message.message == "mock buffered error"
         assert first_message.type == linuxcnc_pb2.ErrorMessage.OPERATOR_ERROR
         assert first_message.sequence == 1
+        assert first_message.connection_id == "mock-instance-1"
 
     def test_wait_complete(self, linuxcnc_client):
         """Test WaitComplete returns immediately in mock."""
