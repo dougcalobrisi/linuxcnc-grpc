@@ -18,6 +18,10 @@ All notable changes to linuxcnc-grpc (the server and the Python, Go, Node.js and
 ### Changed
 - **A status or error channel replaced after a stall is checked against LinuxCNC's shared memory first** (on Linux). If LinuxCNC was restarted meanwhile, the server declares it gone instead of reading the new LinuxCNC through the old connection. The check is also made when the new status channel cannot be opened at all, before the server would reconnect, and a `WaitComplete` that finds LinuxCNC gone this way answers that the outcome is not known instead of `RCS_EXEC`.
 
+### Upgrade notes
+- **Node.js:** the package requires `@grpc/grpc-js` `~1.13.7` (was `~1.13.6`); 1.13.7 completes the fix for an advisory about method handlers leaking error details.
+- **Rust:** the crate's and examples' lock files use `h2` 0.4.21, which fixes RUSTSEC-2026-0258 (unbounded empty DATA frames). A library's `Cargo.lock` does not reach your project: run `cargo update -p h2` in your own.
+
 ### Documentation
 - The API reference explains how to tell servers and connections apart (`GetServerInfo`, "Telling servers and connections apart").
 
