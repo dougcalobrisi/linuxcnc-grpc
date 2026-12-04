@@ -10,7 +10,9 @@ These tests require:
 Run with: LINUXCNC_GRPC_E2E_SIM=1 pytest tests/test_e2e.py -v -m e2e
 """
 
+import collections
 import logging
+import math
 import os
 import queue
 import signal
@@ -46,6 +48,13 @@ CLEANUP_RPC_TIMEOUT = 10.0
 # Deadline of each SendCommand or WaitComplete a test sends to start or
 # stop motion (a WaitComplete adds its own server-side timeout to this).
 MOTION_RPC_TIMEOUT = 10.0
+# The deadline every unary RPC in this suite gets when its call sets none
+# (DefaultDeadlineInterceptor), so a stalled answer cannot block a test, and
+# its cleanup, for ever. WaitComplete gets its own timeout plus
+# MOTION_RPC_TIMEOUT instead.
+DEFAULT_UNARY_RPC_TIMEOUT = 30.0
+# WaitComplete's own default when its request leaves timeout at 0.
+WAIT_COMPLETE_DEFAULT_TIMEOUT = 5.0
 
 # Velocity (machine units per second) below which motion counts as stopped
 # in the motion tests' checks (the same bound the jog tests use).
@@ -103,6 +112,9 @@ def ini_looks_like_simulator(ini_filename):
     if not ini_filename:
         return False
     directories = PurePosixPath(ini_filename).parts[:-1]
+    # PurePosixPath keeps "..": configs/sim/../hardware/mill.ini is not in sim.
+    if ".." in directories:
+        return False
     return any(
         parent in SIMULATOR_CONFIG_PARENTS and child == "sim"
         for parent, child in zip(directories, directories[1:])
@@ -230,7 +242,10 @@ def wait_for_motion_stopped(stub, description, timeout=STATE_TIMEOUT):
 
 def wait_complete(stub, timeout=5.0):
     """Call WaitComplete RPC and assert RCS_DONE."""
-    resp = stub.WaitComplete(linuxcnc_pb2.WaitCompleteRequest(timeout=timeout))
+    resp = stub.WaitComplete(
+        linuxcnc_pb2.WaitCompleteRequest(timeout=timeout),
+        timeout=timeout + MOTION_RPC_TIMEOUT,
+    )
     assert resp.status == linuxcnc_pb2.RCS_DONE, (
         f"WaitComplete returned {resp.status} (expected RCS_DONE): {resp.error_message}"
     )
@@ -325,10 +340,53 @@ def ensure_machine_on(stub):
 # ---------------------------------------------------------------------------
 
 
+class _CallDetails(
+    collections.namedtuple(
+        "_CallDetails",
+        ("method", "timeout", "metadata", "credentials", "wait_for_ready", "compression"),
+    ),
+    grpc.ClientCallDetails,
+):
+    pass
+
+
+class DefaultDeadlineInterceptor(grpc.UnaryUnaryClientInterceptor):
+    """
+    Give every unary RPC without a deadline one: DEFAULT_UNARY_RPC_TIMEOUT,
+    or for WaitComplete its requested timeout plus MOTION_RPC_TIMEOUT (the
+    request's timeout is the server's; it does not bound the RPC).
+    """
+
+    def intercept_unary_unary(self, continuation, client_call_details, request):
+        if client_call_details.timeout is None:
+            deadline = DEFAULT_UNARY_RPC_TIMEOUT
+            if client_call_details.method.endswith("/WaitComplete"):
+                requested = request.timeout
+                if not (math.isfinite(requested) and requested > 0):
+                    requested = WAIT_COMPLETE_DEFAULT_TIMEOUT
+                deadline = requested + MOTION_RPC_TIMEOUT
+            client_call_details = _CallDetails(
+                client_call_details.method,
+                deadline,
+                client_call_details.metadata,
+                client_call_details.credentials,
+                client_call_details.wait_for_ready,
+                client_call_details.compression,
+            )
+        return continuation(client_call_details, request)
+
+
+def e2e_channel():
+    """A channel to the server whose unary RPCs always have a deadline."""
+    return grpc.intercept_channel(
+        grpc.insecure_channel(E2E_TARGET), DefaultDeadlineInterceptor()
+    )
+
+
 @pytest.fixture(scope="session")
 def grpc_channel():
     """Create a gRPC channel to the real server."""
-    channel = grpc.insecure_channel(E2E_TARGET)
+    channel = e2e_channel()
     # Verify the channel is connected
     try:
         grpc.channel_ready_future(channel).result(timeout=10)
@@ -1848,7 +1906,7 @@ class TestE2EJog:
                 jog=linuxcnc_pb2.JogCommand(
                     type=linuxcnc_pb2.JOG_CONTINUOUS, is_joint=False, index=0, velocity=0.5
                 )
-            ))
+            ), timeout=MOTION_RPC_TIMEOUT)
             moving_status = wait_for_condition(
                 linuxcnc_stub,
                 lambda s: abs(s.axes[0].velocity) > 0.01,
@@ -3217,7 +3275,7 @@ class TestE2EStopsFirst:
             description="teleop mode",
         )
         streaming_stub = linuxcnc_pb2_grpc.LinuxCNCServiceStub(grpc_channel)
-        jogging_channel = grpc.insecure_channel(E2E_TARGET)
+        jogging_channel = e2e_channel()
         jogging_stub = linuxcnc_pb2_grpc.LinuxCNCServiceStub(jogging_channel)
         stop_streaming = threading.Event()
         streamed = []

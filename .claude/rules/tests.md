@@ -79,6 +79,8 @@ sends no stop once the increment is seen complete (X within `JOG_INCREMENT_TOLER
 its target and the axis velocity near zero): a stop during the increment would cut it
 short. `test_jog_continuous_and_stop` waits, bounded, for the axis velocity to drop after
 its stop. Motion RPCs in these tests have a deadline (`MOTION_RPC_TIMEOUT`).
+Every unary RPC in `test_e2e.py` has a deadline: the channels come from `e2e_channel()`, whose `DefaultDeadlineInterceptor` gives a call without one `DEFAULT_UNARY_RPC_TIMEOUT`, or for `WaitComplete` its requested timeout plus `MOTION_RPC_TIMEOUT`. The simulator check refuses an INI path with a `..` component.
+
 `test_program_step` sends steps one at a time, each asserted `RCS_DONE`, until X reaches the
 first line's target (`STEP_FIRST_TARGET_X`, within `STEP_POSITION_TOLERANCE`) from a start at
 least 1 unit away, at most `STEP_MAX_STEPS_TO_FIRST_TARGET` steps: measured on the 2.9.3
