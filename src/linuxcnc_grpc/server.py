@@ -204,14 +204,14 @@ def create_server(
     )
     command_pool = new_command_pool(budget.command_workers)
     general_pool = new_general_pool(max_workers)
-    # The router first: gRPC takes the executor from the handler the whole
-    # pipeline returns, so a refused SendCommand still runs in the command
-    # pool. The token check before the call budget, so a refused stream is
-    # never counted.
-    interceptors = [CommandPoolRouter(command_pool)]
-    if token:
-        interceptors.append(TokenInterceptor(token))
+    # gRPC takes the executor from the handler the whole pipeline returns.
+    # The token check comes first: an accepted call gets the router's
+    # handler unchanged (SendCommand in the command pool), and a refused one
+    # a handler of its own in the general pool, so it never takes a command
+    # pool thread a stop could need (auth.TokenInterceptor).
+    interceptors = [TokenInterceptor(token)] if token else []
     interceptors += [
+        CommandPoolRouter(command_pool),
         _RequestLoggingInterceptor(),
         LongLivedCallBudget(budget.long_lived_calls),
     ]
@@ -219,6 +219,10 @@ def create_server(
         general_pool,
         interceptors=interceptors,
         options=[
+            # No second process on the same port: with gRPC's default
+            # SO_REUSEPORT on Linux, a server started with a token could bind
+            # beside an old one without it, which would keep taking calls.
+            ('grpc.so_reuseport', 0),
             ('grpc.keepalive_time_ms', 30000),
             ('grpc.keepalive_timeout_ms', 10000),
             # Headroom above the 10 MB upload cap, so a too-large or near-limit upload reaches
@@ -695,10 +699,20 @@ def main():
 
     if (args.tls_cert is None) != (args.tls_key is None):
         parser.error("--tls-cert and --tls-key go together")
+    # An empty path is refused, never taken as "no TLS" or "no token".
+    for option_name, option_value in (
+        ("--tls-cert", args.tls_cert), ("--tls-key", args.tls_key),
+        ("--token-file", args.token_file),
+    ):
+        if option_value is not None and not option_value.strip():
+            parser.error(f"{option_name} needs a path; it was given an empty one")
     try:
         token = token_from_settings(args.token_file, os.environ)
+        # Not passed on to the command helper or any other child process.
+        os.environ.pop(TOKEN_ENVIRONMENT_VARIABLE, None)
         tls_credentials = (
-            server_credentials(args.tls_cert, args.tls_key) if args.tls_cert else None
+            server_credentials(args.tls_cert, args.tls_key)
+            if args.tls_cert is not None else None
         )
     except CredentialFileError as credential_error:
         # Exit status 2, as for a bad option: restarting will not help.

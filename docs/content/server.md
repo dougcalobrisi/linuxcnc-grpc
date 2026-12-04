@@ -1011,7 +1011,7 @@ On a healthy simulator: the medians of 100 commands, the previous release and th
   they came, and a command refused over the limit still takes a thread for the
   moment its refusal takes. A client that sends commands faster than they are
   refused queues them ahead of every stop. With a [token](#token), a client
-  without it is turned away before its request is read, so only clients that
+  without it is turned away without its request being waited for, so only clients that
   hold the token can do this; without one, bind the server to `127.0.0.1` or a
   trusted network (see [Security Considerations](#security-considerations)). If the installed gRPC
   ignored the pool a handler names, `SendCommand` would share the general pool;
@@ -1114,23 +1114,28 @@ linuxcnc-grpc --host 0.0.0.0 --token-file /etc/linuxcnc-grpc/token
   probes keep working) must carry the metadata
   `authorization: Bearer <token>`. Any other call is refused with
   `UNAUTHENTICATED` and the trailing metadata
-  `linuxcnc-grpc-reason: unauthenticated` before its request is read. The
+  `linuxcnc-grpc-reason: unauthenticated` without its request being waited for or parsed. The
   token is compared in constant time.
 - The file is read once, at startup. It must be a regular file owned by the
   server's user or root, with no access for group or others (`chmod 600`),
   at least 32 printable ASCII characters without spaces, and reached without
   a symbolic link through directories other users cannot change. Anything
-  else stops the server with exit status 2. To change the token, change the
+  else (also more than 1024 characters, or a token variable that is set but
+  empty) stops the server with exit status 2. To change the token, change the
   file and restart the server.
 - `LINUXCNC_GRPC_TOKEN_FILE` can name the file instead of the option.
 - `LINUXCNC_GRPC_TOKEN` can hold the token itself instead of a file, for a
-  container or a server started by hand (`export LINUXCNC_GRPC_TOKEN=...`).
-  A process's environment is readable only by its user and root. Use one or
+  container or a server started by hand. Don't type it on a command line,
+  where shell history keeps it: read it without echo
+  (`read -rs LINUXCNC_GRPC_TOKEN && export LINUXCNC_GRPC_TOKEN`) or set it in
+  the container's secret settings. A process's environment is readable only
+  by its user and root, and the server removes the variable from its own
+  environment once read, so its child processes do not get it. Use one or
   the other: both is an error. Don't put it in a systemd unit's
   `Environment=` line (unit files are world-readable); use the file there.
   There is no option that takes the token itself: command lines show in `ps`.
 - The token is never logged. Refused calls are logged at most once a minute
-  per client address.
+  per client address, and 20 times a minute in all.
 - **Without TLS, the token crosses the network in clear text**, like every
   command. Use TLS with it on any network you do not fully trust.
 - Stops: a call without the token is turned away by an interceptor before
@@ -1160,7 +1165,9 @@ linuxcnc-grpc --host 0.0.0.0 --token-file token --tls-cert server.pem --tls-key 
 - Clients trust `ca.pem` (copy it to them; it is not secret) and connect by
   a name or address in the certificate's `subjectAltName`.
 - `--tls-cert` and `--tls-key` go together. The key must be private like the
-  token file.
+  token file and unencrypted. A key that does not match the certificate, or
+  a file that holds no PEM certificate or key, stops the server with exit
+  status 2.
 - Client certificates (mutual TLS) are not supported.
 - `GetServerInfo.tls` is true on a server with TLS.
 

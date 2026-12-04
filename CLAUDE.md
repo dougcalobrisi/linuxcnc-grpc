@@ -203,10 +203,16 @@ Each is stated in full, with the measurements behind it, in the file named.
   and docs must keep saying so wherever they tell users how to bind it. The token is read
   once, from a private file (checked on descriptors, never through a symbolic link) or the
   environment; there is no option that takes its value, and it never appears in a log line, an error or an
-  answer. `TokenInterceptor` comes right after `CommandPoolRouter` (so a refused
-  `SendCommand` stays in the command pool) and before `LongLivedCallBudget` (so a refused
-  stream is never counted); it exempts only `grpc.health.v1`, compares in constant time,
-  reads nothing but the metadata and calls nothing, so it adds nothing to a stop's way. A
+  answer. `TokenInterceptor` is the **first** interceptor: an accepted call gets the
+  pipeline's handler unchanged (`CommandPoolRouter` still puts `SendCommand` in the command
+  pool), and a refused one a client-streaming handler of its own with no pool and no
+  deserializer, which gRPC starts without waiting for the body, so a tokenless call never
+  holds a command pool thread (or any thread while its body is missing); a refused stream
+  is never counted by `LongLivedCallBudget`. It exempts only `grpc.health.v1`, compares in
+  constant time, reads nothing but the metadata and calls nothing, so it adds nothing to a
+  stop's way. A token variable that is set but blank, an empty credential path, or a
+  key that does not match its certificate is an error (exit 2), never "no token" or "no
+  TLS". `grpc.so_reuseport` is 0, so a second server cannot share the port. A
   non-loopback bind without a token or without TLS is warned about at startup, never
   refused (the owner's decision). `tests/test_auth.py`.
 

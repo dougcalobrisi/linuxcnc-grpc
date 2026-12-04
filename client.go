@@ -546,6 +546,9 @@ func (b bearerToken) RequireTransportSecurity() bool {
 }
 
 // WithToken sends the server's token (linuxcnc-grpc --token-file) with every call.
+// It sets no transport: NewClient uses plain TCP only when given no options at all,
+// so pass a transport option with it (WithTLS, or insecure credentials), or use
+// DialOptions, which builds both.
 func WithToken(token string) grpc.DialOption {
 	return grpc.WithPerRPCCredentials(bearerToken{token: token})
 }

@@ -22,6 +22,8 @@ def test_receive_limit_leaves_headroom_above_upload_cap():
 
     assert receive_limit_bytes == server.MAX_RECEIVE_MESSAGE_BYTES
     assert receive_limit_bytes >= MAX_UPLOAD_SIZE + 64 * 1024
+    # A second server on the same port must fail to bind, not share it.
+    assert options_passed_to_grpc["grpc.so_reuseport"] == 0
 
 
 def test_status_read_timeout_option_values():

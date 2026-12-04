@@ -84,7 +84,7 @@ A 1.0 server sends no such entry.
 **On a server started with `--token-file`**, every call except the health
 service's that does not carry the metadata `authorization: Bearer <token>`
 (or carries a wrong token) fails with `UNAUTHENTICATED` and the entry
-`linuxcnc-grpc-reason: unauthenticated`, before the server reads the request
+`linuxcnc-grpc-reason: unauthenticated`, without the server waiting for or parsing the request
 (see [Security Considerations](server.md#security-considerations)). Nothing
 of such a call reaches LinuxCNC.
 
