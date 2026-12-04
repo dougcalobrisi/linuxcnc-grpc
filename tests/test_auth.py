@@ -476,6 +476,33 @@ class TestSecurityWarnings:
         assert serve.call_args.kwargs["token"] == GOOD_TOKEN
         assert serve.call_args.kwargs["tls_credentials"] is None
 
+    def test_main_takes_the_token_itself_from_the_environment(self, server_module):
+        with patch.object(sys, "argv", ["linuxcnc-grpc"]), \
+                patch.dict(os.environ, {auth.TOKEN_ENVIRONMENT_VARIABLE: GOOD_TOKEN}), \
+                patch.object(server_module, "serve") as serve:
+            server_module.main()
+        assert serve.call_args.kwargs["token"] == GOOD_TOKEN
+
+    def test_a_short_token_in_the_environment_stops_main(self, server_module, caplog):
+        with patch.object(sys, "argv", ["linuxcnc-grpc"]), \
+                patch.dict(os.environ, {auth.TOKEN_ENVIRONMENT_VARIABLE: "short-secret"}), \
+                patch.object(server_module, "serve") as serve:
+            with pytest.raises(SystemExit) as exit_status:
+                server_module.main()
+        assert exit_status.value.code == 2
+        serve.assert_not_called()
+        assert all("short-secret" not in record.getMessage() for record in caplog.records)
+
+    def test_a_token_file_and_a_token_together_stop_main(self, server_module, private_directory):
+        token_path = write_private_file(private_directory, "token", GOOD_TOKEN)
+        with patch.object(sys, "argv", ["linuxcnc-grpc", "--token-file", str(token_path)]), \
+                patch.dict(os.environ, {auth.TOKEN_ENVIRONMENT_VARIABLE: GOOD_TOKEN}), \
+                patch.object(server_module, "serve") as serve:
+            with pytest.raises(SystemExit) as exit_status:
+                server_module.main()
+        assert exit_status.value.code == 2
+        serve.assert_not_called()
+
     def test_tls_cert_without_key_is_a_usage_error(self, server_module):
         with patch.object(sys, "argv", ["linuxcnc-grpc", "--tls-cert", "/x.pem"]), \
                 patch.object(server_module, "serve") as serve:

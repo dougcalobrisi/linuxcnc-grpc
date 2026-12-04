@@ -34,12 +34,13 @@ from .call_budget import (
     worker_budget,
 )
 from .auth import (
+    TOKEN_ENVIRONMENT_VARIABLE,
     TOKEN_FILE_ENVIRONMENT_VARIABLE,
     CredentialFileError,
     TokenInterceptor,
     is_loopback_host,
-    read_token_file,
     server_credentials,
+    token_from_settings,
 )
 from .health_service import HealthServicer
 from .linuxcnc_service import MAX_UPLOAD_SIZE, LinuxCNCServiceServicer
@@ -663,8 +664,9 @@ def main():
             "Require every call (but health checks) to carry this file's token as "
             "'authorization: Bearer <token>' metadata. The file must belong to this user "
             "or root, be private (chmod 600), and hold at least 32 printable characters "
-            f"(e.g. `openssl rand -hex 32`). Default: ${TOKEN_FILE_ENVIRONMENT_VARIABLE}, "
-            "or no token"
+            f"(e.g. `openssl rand -hex 32`). Default: ${TOKEN_FILE_ENVIRONMENT_VARIABLE}; "
+            f"or give the token itself in ${TOKEN_ENVIRONMENT_VARIABLE} (not both); "
+            "otherwise no token"
         ),
     )
     parser.add_argument(
@@ -693,9 +695,8 @@ def main():
 
     if (args.tls_cert is None) != (args.tls_key is None):
         parser.error("--tls-cert and --tls-key go together")
-    token_file = args.token_file or os.environ.get(TOKEN_FILE_ENVIRONMENT_VARIABLE) or None
     try:
-        token = read_token_file(token_file) if token_file else None
+        token = token_from_settings(args.token_file, os.environ)
         tls_credentials = (
             server_credentials(args.tls_cert, args.tls_key) if args.tls_cert else None
         )

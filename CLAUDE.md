@@ -198,11 +198,11 @@ Each is stated in full, with the measurements behind it, in the file named.
   (`number`) of 64-bit fields (`proto-generation.md`).
 - **Dependencies:** never a full re-resolve; one package at a time (`release-and-ci.md`).
 - **Security (`auth.py`, `docs/content/server.md` "Security Considerations").** A token
-  (`--token-file` / `LINUXCNC_GRPC_TOKEN_FILE`) and TLS (`--tls-cert` with `--tls-key`) are
+  (`--token-file` / `LINUXCNC_GRPC_TOKEN_FILE`, or the value in `LINUXCNC_GRPC_TOKEN`, not both) and TLS (`--tls-cert` with `--tls-key`) are
   optional and independent; without them the server has no authentication or encryption,
   and docs must keep saying so wherever they tell users how to bind it. The token is read
-  once from a private file (checked on descriptors, never through a symbolic link); there
-  is no option that takes its value, and it never appears in a log line, an error or an
+  once, from a private file (checked on descriptors, never through a symbolic link) or the
+  environment; there is no option that takes its value, and it never appears in a log line, an error or an
   answer. `TokenInterceptor` comes right after `CommandPoolRouter` (so a refused
   `SendCommand` stays in the command pool) and before `LongLivedCallBudget` (so a refused
   stream is never counted); it exempts only `grpc.health.v1`, compares in constant time,

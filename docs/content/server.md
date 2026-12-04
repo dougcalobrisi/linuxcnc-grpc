@@ -78,7 +78,7 @@ python -m linuxcnc_grpc.server --host 0.0.0.0 --port 50051
 | `--require-linuxcnc` | off | Exit with an error if LinuxCNC is not running at startup, as versions up to 1.0 did. See [Starting before LinuxCNC](#starting-before-linuxcnc) |
 | `--status-read-timeout SECONDS\|off` | 0.1 | How long a read of LinuxCNC's status or error buffer waits for the buffer's lock: 0.01 to 3600 seconds, or `off`, which uses LinuxCNC's own NML file unchanged, as 1.0 did. See [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status) |
 | `--in-process-commands` | off | Send commands to LinuxCNC from the server's own process, as versions up to 1.0 did, instead of from its command helper process. See [A LinuxCNC task that does not respond](#a-linuxcnc-task-that-does-not-respond) |
-| `--token-file PATH` | `$LINUXCNC_GRPC_TOKEN_FILE`, else none | Require every call but the health service's to carry this file's token as `authorization: Bearer <token>` metadata. See [Token](#token) |
+| `--token-file PATH` | `$LINUXCNC_GRPC_TOKEN_FILE`, else none (or the token itself in `$LINUXCNC_GRPC_TOKEN`) | Require every call but the health service's to carry this file's token as `authorization: Bearer <token>` metadata. See [Token](#token) |
 | `--tls-cert PATH`, `--tls-key PATH` | none | Serve the port with TLS (PEM certificate chain and private key, given together). See [TLS](#tls) |
 | `--debug` | off | Enable debug logging |
 
@@ -1122,8 +1122,13 @@ linuxcnc-grpc --host 0.0.0.0 --token-file /etc/linuxcnc-grpc/token
   a symbolic link through directories other users cannot change. Anything
   else stops the server with exit status 2. To change the token, change the
   file and restart the server.
-- `LINUXCNC_GRPC_TOKEN_FILE` can name the file instead of the option. There
-  is no option that takes the token itself: command lines show in `ps`.
+- `LINUXCNC_GRPC_TOKEN_FILE` can name the file instead of the option.
+- `LINUXCNC_GRPC_TOKEN` can hold the token itself instead of a file, for a
+  container or a server started by hand (`export LINUXCNC_GRPC_TOKEN=...`).
+  A process's environment is readable only by its user and root. Use one or
+  the other: both is an error. Don't put it in a systemd unit's
+  `Environment=` line (unit files are world-readable); use the file there.
+  There is no option that takes the token itself: command lines show in `ps`.
 - The token is never logged. Refused calls are logged at most once a minute
   per client address.
 - **Without TLS, the token crosses the network in clear text**, like every

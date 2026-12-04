@@ -9,7 +9,9 @@ before it, never through a symbolic link, and checked on its descriptor
 itself must be a regular file of this user or root with no access for group
 or others. The token is the file's content without surrounding whitespace:
 at least MINIMUM_TOKEN_LENGTH printable ASCII characters without spaces.
-There is no option that takes the token itself (command lines show in ps).
+Or the token itself in ``LINUXCNC_GRPC_TOKEN`` (not both): a process's
+environment is readable only by its user and root. There is no option that
+takes the token itself (command lines show in ps).
 
 TokenInterceptor asks every call except the health service's for
 ``authorization: Bearer <token>`` and compares it in constant time. It runs
@@ -44,6 +46,10 @@ import grpc
 logger = logging.getLogger(__name__)
 
 TOKEN_FILE_ENVIRONMENT_VARIABLE = "LINUXCNC_GRPC_TOKEN_FILE"
+# The token itself, for containers and hand starts. Only the same user and
+# root can read a process's environment; a command line shows in ps, so
+# there is no option for the value.
+TOKEN_ENVIRONMENT_VARIABLE = "LINUXCNC_GRPC_TOKEN"
 MINIMUM_TOKEN_LENGTH = 32
 MAXIMUM_TOKEN_FILE_BYTES = 4096
 MAXIMUM_TLS_FILE_BYTES = 1024 * 1024
@@ -168,17 +174,41 @@ def read_token_file(token_path: str | os.PathLike) -> str:
         raise CredentialFileError(
             f"the token file {token_path} must be printable ASCII without spaces"
         ) from exc
+    return check_token(token, f"the token file {token_path}")
+
+
+def check_token(token: str, source: str) -> str:
+    """The token, if it is long enough and printable ASCII without spaces.
+    Raises CredentialFileError naming the source, never the token."""
     if len(token) < MINIMUM_TOKEN_LENGTH:
         raise CredentialFileError(
-            f"the token in {token_path} has {len(token)} characters; use at least "
+            f"the token in {source} has {len(token)} characters; use at least "
             f"{MINIMUM_TOKEN_LENGTH} (for example `openssl rand -hex 32`)"
         )
     if not _TOKEN_PATTERN.match(token):
         raise CredentialFileError(
-            f"the token in {token_path} must be printable ASCII without spaces "
+            f"the token in {source} must be printable ASCII without spaces "
             "(for example `openssl rand -hex 32`)"
         )
     return token
+
+
+def token_from_settings(token_file: str | None, environment) -> str | None:
+    """The server's token: --token-file (or LINUXCNC_GRPC_TOKEN_FILE), or the
+    token itself in LINUXCNC_GRPC_TOKEN, not both; None without either. An
+    empty variable counts as unset. Raises CredentialFileError."""
+    token_file = token_file or environment.get(TOKEN_FILE_ENVIRONMENT_VARIABLE) or None
+    token_value = (environment.get(TOKEN_ENVIRONMENT_VARIABLE) or "").strip() or None
+    if token_file and token_value:
+        raise CredentialFileError(
+            f"give the token by file (--token-file or {TOKEN_FILE_ENVIRONMENT_VARIABLE}) "
+            f"or in {TOKEN_ENVIRONMENT_VARIABLE}, not both"
+        )
+    if token_file:
+        return read_token_file(token_file)
+    if token_value:
+        return check_token(token_value, TOKEN_ENVIRONMENT_VARIABLE)
+    return None
 
 
 def read_certificate_file(certificate_path: str | os.PathLike) -> bytes:
