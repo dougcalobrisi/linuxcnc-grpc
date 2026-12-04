@@ -66,9 +66,13 @@ type LinuxCNCServiceClient interface {
 	// mapping, limits, velocities and units
 	GetMachineConfig(ctx context.Context, in *GetMachineConfigRequest, opts ...grpc.CallOption) (*MachineConfig, error)
 	// Get the server's version and whether it is connected to LinuxCNC.
-	// Answers also while the server is waiting for LinuxCNC, and never waits
-	// behind a command. A 1.0 server does not have this RPC and answers
-	// UNIMPLEMENTED, which is how a client tells a 1.0 server from a later one.
+	// Answers also while the server is waiting for LinuxCNC, and takes no lock
+	// and never waits behind a command; it still needs a free worker thread of
+	// the server's general pool, and waits for one when all are busy. A 1.0
+	// server does not have this RPC and answers UNIMPLEMENTED. UNIMPLEMENTED or
+	// an answer says only whether the server has this RPC; server_version tells
+	// the rest only for published releases (a build from an unreleased commit
+	// can report an older or pre-release version).
 	GetServerInfo(ctx context.Context, in *GetServerInfoRequest, opts ...grpc.CallOption) (*ServerInfo, error)
 }
 
@@ -251,9 +255,13 @@ type LinuxCNCServiceServer interface {
 	// mapping, limits, velocities and units
 	GetMachineConfig(context.Context, *GetMachineConfigRequest) (*MachineConfig, error)
 	// Get the server's version and whether it is connected to LinuxCNC.
-	// Answers also while the server is waiting for LinuxCNC, and never waits
-	// behind a command. A 1.0 server does not have this RPC and answers
-	// UNIMPLEMENTED, which is how a client tells a 1.0 server from a later one.
+	// Answers also while the server is waiting for LinuxCNC, and takes no lock
+	// and never waits behind a command; it still needs a free worker thread of
+	// the server's general pool, and waits for one when all are busy. A 1.0
+	// server does not have this RPC and answers UNIMPLEMENTED. UNIMPLEMENTED or
+	// an answer says only whether the server has this RPC; server_version tells
+	// the rest only for published releases (a build from an unreleased commit
+	// can report an older or pre-release version).
 	GetServerInfo(context.Context, *GetServerInfoRequest) (*ServerInfo, error)
 	mustEmbedUnimplementedLinuxCNCServiceServer()
 }

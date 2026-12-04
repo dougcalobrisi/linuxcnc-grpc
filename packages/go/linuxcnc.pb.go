@@ -5336,7 +5336,7 @@ func (x *UploadFileRequest) GetFailIfExists() bool {
 type UploadFileResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`                // Absolute path where file was written
-	Overwritten   bool                   `protobuf:"varint,2,opt,name=overwritten,proto3" json:"overwritten,omitempty"` // True if an existing file was replaced
+	Overwritten   bool                   `protobuf:"varint,2,opt,name=overwritten,proto3" json:"overwritten,omitempty"` // True if a file already existed at the name when the server checked (one stat before the write; not atomic with the replace)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6488,7 +6488,8 @@ type ServerInfo struct {
 	ServerVersion string `protobuf:"bytes,1,opt,name=server_version,json=serverVersion,proto3" json:"server_version,omitempty"`
 	// True once the server has connected to LinuxCNC. False while it is waiting
 	// for LinuxCNC to start; the RPCs that need LinuxCNC answer UNAVAILABLE then.
-	// It is what the server holds, not a check of LinuxCNC made for this call.
+	// It is the server's connection state, not a check of LinuxCNC made for this
+	// call, so it can lag a LinuxCNC that has exited until the server notices.
 	LinuxcncConnected bool `protobuf:"varint,2,opt,name=linuxcnc_connected,json=linuxcncConnected,proto3" json:"linuxcnc_connected,omitempty"`
 	// Version of LinuxCNC as its Python module on the server's machine reports
 	// it, e.g. "2.9.4"; empty if the module does not say. It comes from the

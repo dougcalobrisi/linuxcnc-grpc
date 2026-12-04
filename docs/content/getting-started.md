@@ -333,7 +333,7 @@ All gRPC calls can raise `grpc.RpcError`. Common status codes:
 
 | Code | Meaning |
 |------|---------|
-| `UNAVAILABLE` | Server not reachable, or the server is running but LinuxCNC is not (it connects by itself when LinuxCNC starts; `GetServerInfo` tells the two apart), LinuxCNC's status cannot be read right now, or the server is stopping after its LinuxCNC went away. The `linuxcnc-grpc-reason` trailing metadata says which (see the [API reference](api-reference.md#linuxcncservice)) |
+| `UNAVAILABLE` | Server not reachable, or the server is running but LinuxCNC is not (it connects by itself when LinuxCNC starts; `GetServerInfo` tells the two apart), LinuxCNC's status cannot be read right now, the server is stopping after its LinuxCNC went away, or LinuxCNC raised an error while the server read its status. The `linuxcnc-grpc-reason` trailing metadata may or may not be there. The server sets it for LinuxCNC not connected (`not-connected`), status not readable (`status-unreadable`) and LinuxCNC gone (`linuxcnc-gone`); see the [API reference](api-reference.md#linuxcncservice). A LinuxCNC error during a status read comes without it (message `LinuxCNC unavailable: ...`), and a failure of the connection itself (server down, network) never carries it, so a missing entry does not by itself mean the server was not reached |
 | `UNIMPLEMENTED` | The server is older than the RPC, for example `GetServerInfo` on a 1.0 server |
 | `INVALID_ARGUMENT` | A file RPC was given a bad argument: a file name outside the NC files directory, an empty name, empty or too large upload content |
 | `NOT_FOUND` | A file that does not exist |
