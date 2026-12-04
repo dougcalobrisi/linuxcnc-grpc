@@ -45,6 +45,11 @@ const WAIT_DEADLINE_MARGIN: Duration = Duration::from_secs(5); // WaitComplete's
 const MOTION_START_TIMEOUT: Duration = Duration::from_secs(2); // A jog that has not moved by now was refused
 const MOTION_TIMEOUT: Duration = Duration::from_secs(10); // A jog must be finished and stopped within this
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+// After a jog stop on a failure or an interrupt: how long fresh status reads
+// may take to show the axis standing still. Worst case is this plus one
+// GetStatus deadline (RPC_TIMEOUT).
+const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
+const STOP_CONFIRM_READINGS: u32 = 3; // Consecutive still readings that count as stopped
 
 // The demo moves. Jog velocity is in machine units per second.
 const AXIS_LETTERS: [char; 9] = ['X', 'Y', 'Z', 'A', 'B', 'C', 'U', 'V', 'W'];
@@ -477,11 +482,14 @@ async fn prepare_for_axis_jog(
     Ok(())
 }
 
-/// Send the jog stop and insist that it was dispatched.
-async fn stop_jog(client: &mut LinuxCncClient, axis: usize) -> ExampleResult<()> {
+/// Send the jog stop, insist that it was dispatched, and return its answer.
+///
+/// The answer's `linuxcnc_serial` and `connection_id` are what the stop
+/// confirmation needs to tell a reading made after LinuxCNC took the stop.
+async fn stop_jog(client: &mut LinuxCncClient, axis: usize) -> ExampleResult<CommandResponse> {
     let axis_letter = AXIS_LETTERS[axis];
     match client.jog_stop(axis).await {
-        Ok(sent) if was_dispatched(&sent) => Ok(()),
+        Ok(sent) if was_dispatched(&sent) => Ok(sent),
         Ok(sent) => Err(format!(
             "The jog stop for {axis_letter} was refused: {}. The axis may still be moving: \
              use the E-stop.",
@@ -542,6 +550,124 @@ async fn wait_for_motion_to_end(
     }
 }
 
+/// Whether the task state is one in which the stop confirmation takes "not on"
+/// as stopped (the velocity sticks after an E-stop). An unspecified state is
+/// not one.
+fn machine_is_explicitly_not_on(task_state: i32) -> bool {
+    task_state == TaskState::StateEstop as i32
+        || task_state == TaskState::StateEstopReset as i32
+        || task_state == TaskState::StateOff as i32
+}
+
+/// Whether this status was read after LinuxCNC took the jog stop.
+///
+/// That needs the stop's `linuxcnc_serial` and `connection_id`, a status with
+/// the same `connection_id`, and the task's echo serial at or past the stop's
+/// serial. Serials are int32 and wrap, so the difference is taken as int32. A
+/// task that has not taken the stop (frozen, say) keeps showing its old idle
+/// reading, which must not count as the axis stopped.
+fn status_is_after_stop(status: &LinuxCncStatus, stop_response: &CommandResponse) -> bool {
+    let Some(stop_serial) = stop_response.linuxcnc_serial else {
+        return false;
+    };
+    if stop_response.connection_id.is_empty() || status.connection_id != stop_response.connection_id
+    {
+        return false;
+    }
+    // (int32)(echo - serial) >= 0
+    status
+        .task
+        .as_ref()
+        .is_some_and(|task| task.echo_serial_number.wrapping_sub(stop_serial) >= 0)
+}
+
+/// After a dispatched jog stop, check on fresh status that motion has ended.
+///
+/// `RcsDone` on the stop means dispatched, not finished, so this reads the
+/// status for at most `STOP_CONFIRM_TIMEOUT` (plus one GetStatus deadline).
+/// The axis counts as stopped once `STOP_CONFIRM_READINGS` readings in a row,
+/// each made after LinuxCNC took the stop (`status_is_after_stop`), show the
+/// machine on and velocity below `STOPPED_VELOCITY`. If the stop's answer has
+/// no `linuxcnc_serial` or `connection_id` (an older server, for one), no
+/// reading can show that, and only the next rule can confirm. The axis also
+/// counts as stopped as soon as the machine is explicitly in E-stop, E-stop
+/// reset or off: an E-stop stops the axis, but the velocity in the status
+/// keeps its last value. An unspecified task state, a status without the task
+/// or trajectory, a reading from another `connection_id` or one whose echo
+/// serial has not reached the stop's counts as not confirmed, like a failed
+/// status read, and is retried until the time is up.
+///
+/// It sleeps with `tokio::time::sleep`, not `InterruptFlag::pause`: after
+/// Ctrl+C `pause` would return at once and the check would never run. The
+/// wait is bounded instead.
+async fn axis_is_confirmed_stopped(
+    client: &mut LinuxCncClient,
+    stop_response: &CommandResponse,
+) -> bool {
+    let deadline = Instant::now() + STOP_CONFIRM_TIMEOUT;
+    let mut still_readings = 0;
+    loop {
+        match client.get_status().await {
+            Ok(status) => {
+                let task_state = status
+                    .task
+                    .as_ref()
+                    .map_or(TaskState::Unspecified as i32, |task| task.task_state);
+                if machine_is_explicitly_not_on(task_state) {
+                    return true;
+                }
+                let still_velocity_reading = task_state == TaskState::StateOn as i32
+                    && status
+                        .trajectory
+                        .as_ref()
+                        .is_some_and(|trajectory| trajectory.current_vel.abs() < STOPPED_VELOCITY)
+                    && status_is_after_stop(&status, stop_response);
+                if still_velocity_reading {
+                    still_readings += 1;
+                    if still_readings >= STOP_CONFIRM_READINGS {
+                        return true;
+                    }
+                } else {
+                    // Moving, or a reading that shows nothing: an unspecified
+                    // or unknown task state, no trajectory, or a reading not
+                    // known to be from after LinuxCNC took the stop. Not
+                    // confirmed.
+                    still_readings = 0;
+                }
+            }
+            Err(_) => still_readings = 0,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Called after a jog stop was dispatched on a failure or an interrupt.
+///
+/// If fresh status shows the axis stopped, returns the earlier error
+/// unchanged, with its usual exit code. Otherwise the outcome is unknown, and
+/// it returns an error that says so (exit 1, even after Ctrl+C), with the
+/// earlier error kept as context.
+async fn error_unless_stop_confirmed(
+    client: &mut LinuxCncClient,
+    axis: usize,
+    stop_response: &CommandResponse,
+    earlier_error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    if axis_is_confirmed_stopped(client, stop_response).await {
+        return earlier_error;
+    }
+    let axis_letter = AXIS_LETTERS[axis];
+    format!(
+        "The jog stop for {axis_letter} was sent, but no fresh status showed {axis_letter} \
+         stopped within {STOP_CONFIRM_TIMEOUT:?}, so the outcome is unknown. The axis may still \
+         be moving: use the E-stop. Earlier error: {earlier_error}"
+    )
+    .into()
+}
+
 /// Send the incremental jog and wait until the axis has arrived.
 async fn send_increment_and_wait(
     client: &mut LinuxCncClient,
@@ -585,8 +711,12 @@ async fn demo_incremental_jog(
         Ok(Err(jog_error)) => {
             // Interrupted or failed part way (including a start whose answer
             // never came): do not leave the axis moving.
-            stop_jog(client, INCREMENT_AXIS).await?;
-            Err(jog_error)
+            let stop_response = stop_jog(client, INCREMENT_AXIS).await?;
+            // Dispatched is not stopped: confirm it on fresh status.
+            Err(
+                error_unless_stop_confirmed(client, INCREMENT_AXIS, &stop_response, jog_error)
+                    .await,
+            )
         }
         Err(panic_payload) => {
             // The resumed panic would lose a failed stop: report it first.
@@ -637,10 +767,20 @@ async fn demo_continuous_jog(
         .catch_unwind()
         .await;
     let stop_result = stop_jog(client, CONTINUOUS_AXIS).await;
-    match jog_outcome {
+    let stop_response = match jog_outcome {
         Ok(jog_result) => {
-            stop_result?;
-            jog_result?;
+            let stop_response = stop_result?;
+            if let Err(jog_error) = jog_result {
+                // Dispatched is not stopped: confirm it on fresh status.
+                return Err(error_unless_stop_confirmed(
+                    client,
+                    CONTINUOUS_AXIS,
+                    &stop_response,
+                    jog_error,
+                )
+                .await);
+            }
+            stop_response
         }
         Err(panic_payload) => {
             // The resumed panic would lose a failed stop: report it first.
@@ -649,11 +789,25 @@ async fn demo_continuous_jog(
             }
             resume_unwind(panic_payload)
         }
-    }
+    };
     say!("Jog stop sent.");
 
     let end_position =
-        wait_for_motion_to_end(client, interrupt, CONTINUOUS_AXIS, start_position).await?;
+        match wait_for_motion_to_end(client, interrupt, CONTINUOUS_AXIS, start_position).await {
+            Ok(end_position) => end_position,
+            Err(wait_error) => {
+                // The stop was dispatched but the wait did not see the axis
+                // stop (a failed status read, Ctrl+C, still moving): check
+                // once more.
+                return Err(error_unless_stop_confirmed(
+                    client,
+                    CONTINUOUS_AXIS,
+                    &stop_response,
+                    wait_error,
+                )
+                .await);
+            }
+        };
     say!("{axis_letter} moved from {start_position:.4} to {end_position:.4}");
     Ok(())
 }

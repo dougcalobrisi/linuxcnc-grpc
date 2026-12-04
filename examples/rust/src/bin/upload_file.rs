@@ -1,10 +1,12 @@
 //! Upload File Example
 //!
 //! Uploads a G-code file to the LinuxCNC nc_files directory via gRPC,
-//! lists files to confirm, and optionally cleans up.
+//! lists files to confirm, and leaves the file there unless `--cleanup` is given.
 //!
 //! The upload never replaces a file: if the name is already taken the example
-//! stops, and `--cleanup` only deletes a file this run created.
+//! stops. `--cleanup` is off by default and deletes by name: if another client
+//! replaced the file under the same name after this run uploaded it, that
+//! client's file is the one deleted.
 //!
 //! # Usage
 //!
@@ -34,13 +36,18 @@ struct Args {
     #[arg(long, default_value = "grpc_example.ngc")]
     filename: String,
 
-    /// Delete the uploaded file afterwards
+    /// Delete the uploaded file afterwards (off by default). Deletion is by
+    /// name: a file another client put under the same name since the upload is
+    /// deleted instead
     #[arg(long)]
     cleanup: bool,
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10); // Deadline of every RPC
+
+const DELETE_BY_NAME_WARNING: &str = "Deletion is by name: if another client replaced the file \
+     under this name since the upload, that client's file is the one deleted.";
 
 type FileClient = LinuxCncServiceClient<Channel>;
 
@@ -98,7 +105,8 @@ async fn delete_file(
     client: &mut FileClient,
     filename: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    println!("\nDeleting '{}'...", filename);
+    println!("\nDeleting '{}' (--cleanup)...", filename);
+    println!("  {DELETE_BY_NAME_WARNING}");
     let delete_response = client
         .delete_file(with_deadline(DeleteFileRequest {
             filename: filename.to_string(),
@@ -144,13 +152,26 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     println!("  Written to: {}", upload_response.path);
     println!("  Size: {} bytes", SAMPLE_GCODE.len());
 
-    // From here on this run has created the file, so --cleanup can delete it
-    // without ever deleting a file that was there before. The delete runs
-    // even when the listing failed.
+    // From here on this run has created the file, so --cleanup never deletes
+    // a file that was there before the upload. It deletes by name, so a later
+    // replacement by another client is not protected. The delete runs even
+    // when the listing failed, and when both fail both errors are reported.
     let list_result = list_files(&mut client).await;
     if args.cleanup {
-        delete_file(&mut client, &args.filename).await?;
+        let delete_result = delete_file(&mut client, &args.filename).await;
+        return match (list_result, delete_result) {
+            (Err(list_error), Err(delete_error)) => {
+                Err(format!("{list_error}\n{delete_error}").into())
+            }
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        };
     }
+    println!(
+        "\n'{}' was left on the machine. Delete it in the LinuxCNC GUI or the nc_files \
+         directory, or with the DeleteFile RPC, when you no longer need it.",
+        args.filename
+    );
     list_result
 }
 

@@ -43,14 +43,30 @@ Each language directory contains equivalent implementations of these examples:
   part way; when it completed normally and the status shows the axis moved
   and is standing still, no stop is sent. If a stop fails, the example says
   the axis may still be moving and exits 1.
-- `mdi_command` reports `Done.` only when the command finished. A wait that
-  runs out (`--wait-timeout`, 60 seconds by default) is reported as a timeout
-  and the program exits non-zero; the command itself keeps running. In
+- A dispatched stop (`RCS_DONE`) is not taken as a stopped axis. After a stop
+  sent on a failure or Ctrl+C, or when the wait after the normal stop fails,
+  `jog_axis` reads fresh status for up to 2 seconds (plus one `GetStatus`
+  deadline). If it cannot see the axis stopped (velocity zero on three
+  readings in a row with the machine on, or the machine in E-stop, E-stop
+  reset or off; an unspecified state or a status without the task or
+  trajectory shows nothing and is read again), it says the outcome is
+  unknown, that the axis may still be moving and to use the E-stop, keeps
+  the earlier error in the message, and exits 1, also after Ctrl+C.
+- `mdi_command` reports `Done.` only when the command finished, with one
+  known exception: an abort from another client also ends the wait and
+  leaves the machine on, idle and in position, so the example cannot tell it
+  from completion and reports `Done.` (exit 0). A wait that runs out
+  (`--wait-timeout`, 60 seconds by default) is reported as a timeout and the
+  program exits non-zero; the command itself keeps running. In
   interactive mode a failed command does not end the session, but the exit
   code at the end is non-zero if any command failed.
 
 `upload_file` never replaces a file: if the name is taken it stops (pick
-another with `--filename`), and `--cleanup` deletes only the file it uploaded.
+another with `--filename`). It leaves the uploaded file on the machine and
+says how to delete it. `--cleanup` (off by default) deletes it afterwards, by
+name: if another client replaced the file under that name after the upload,
+that client's file is the one deleted, and the example warns about this
+before it deletes.
 
 `stream_status` and `hal_query watch` exit 0 on Ctrl+C and non-zero when the
 stream fails or the server cancels it. `stream_status` also gives up, and

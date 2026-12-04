@@ -300,6 +300,25 @@ keyboard jog pendant.
   its last value until the machine is turned on again, so a wait on velocity
   alone would run into its timeout. The example stops waiting at once and
   exits with the "machine is not on" message.
+- Not treating a dispatched stop as a stopped axis. `RCS_DONE` on `JOG_STOP`
+  means LinuxCNC was sent the stop, not that the axis stopped. When a stop
+  goes out after a failure or Ctrl+C, or the wait after the normal stop fails
+  (a status read fails, Ctrl+C, the axis is still moving), the example reads
+  fresh status for up to 2 seconds (plus one `GetStatus` deadline). Three
+  readings in a row with the machine on and velocity zero confirm the stop,
+  but only readings made after LinuxCNC took it count: the status must carry
+  the stop's `connection_id` and an `echo_serial_number` at or past the
+  stop's `linuxcnc_serial`. A frozen task keeps showing its old idle reading
+  while the stop waits in its queue, and that reading proves nothing. A
+  machine in E-stop, E-stop reset or off confirms the stop at once. A reading
+  with an unspecified task state, without the task or trajectory, from
+  another connection or from before the stop confirms nothing, and the
+  example reads again. When the stop is confirmed, the original error and
+  exit code stand. Otherwise the example says the outcome is unknown, that
+  the axis may still be moving and to use the E-stop, keeps the earlier
+  error in the message, and exits 1. A server that does not return
+  `linuxcnc_serial` and `connection_id` with the stop (one older than 1.1,
+  for example) gives that answer unless the machine is in E-stop or off.
 
 Jog velocity is in machine units per second. The example uses 1 unit per
 second and a 1 unit increment; change the constants at the top of the file to
@@ -419,8 +438,9 @@ change_and_confirm(
     lambda new_status: new_status.trajectory.motion_mode == linuxcnc_pb2.TRAJ_MODE_TELEOP)
 ```
 
-The continuous jog. The stop is in a `finally`, and the interrupt handlers are
-installed before anything moves, so Ctrl+C leaves through the same code:
+The continuous jog. A stop is sent on the failure path and on the normal
+path, and the interrupt handlers are installed before anything moves, so
+Ctrl+C leaves through the same code:
 
 ```python
 def jog_continuous(self, axis, velocity):
@@ -440,7 +460,7 @@ def jog_stop(self, axis):
 
 
 def stop_jog(client, axis):
-    """Send the jog stop and insist that it was dispatched."""
+    """Send the jog stop, insist that it was dispatched, and return its answer."""
     axis_letter = AXIS_LETTERS[axis]    # AXIS_LETTERS = "XYZABCUVW"
     try:
         sent = client.jog_stop(axis)
@@ -452,6 +472,7 @@ def stop_jog(client, axis):
         raise ExampleError(
             f"The jog stop for {axis_letter} was refused: {sent.error_message}. "
             "The axis may still be moving: use the E-stop.")
+    return sent    # its linuxcnc_serial and connection_id confirm the stop below
 
 
 # The check is repeated here, on a fresh status, right before the start.
@@ -462,13 +483,76 @@ try:
     if sent.status != linuxcnc_pb2.RCS_DONE:
         raise ExampleError(f"Continuous jog was refused: {sent.error_message}")
     pause(CONTINUOUS_JOG_SECONDS)   # raises Interrupted on Ctrl+C
-finally:
-    stop_jog(client, CONTINUOUS_AXIS)
+except BaseException as jog_error:
+    stop_response = stop_jog(client, CONTINUOUS_AXIS)
+    # Dispatched is not stopped: confirm it on fresh status.
+    raise_unless_stop_confirmed(client, CONTINUOUS_AXIS, stop_response, jog_error)
+    raise
+stop_response = stop_jog(client, CONTINUOUS_AXIS)
 report("Jog stop sent.")            # a print that cannot raise
 
 # RCS_DONE does not prove the jog happened: confirm it in the status.
-end_position = wait_for_motion_to_end(client, CONTINUOUS_AXIS, start_position)
+try:
+    end_position = wait_for_motion_to_end(client, CONTINUOUS_AXIS, start_position)
+except BaseException as wait_error:
+    raise_unless_stop_confirmed(client, CONTINUOUS_AXIS, stop_response, wait_error)
+    raise
 ```
+
+`raise_unless_stop_confirmed` returns when
+`axis_is_confirmed_stopped(client, stop_response)` sees the axis stopped on
+fresh status, so the earlier error is re-raised as it was. Otherwise it raises
+the "outcome is unknown" error. A still reading counts only if
+`status_is_after_stop` shows it was made after LinuxCNC took the stop: same
+non-empty `connection_id` as the stop's answer, and the echo serial at or
+past the stop's serial, compared as int32 so a wrapped serial still compares
+right. The status check sleeps with `time.sleep`, not `pause`, because after
+Ctrl+C `pause` raises at once; its wait is bounded instead:
+
+```python
+STOP_CONFIRM_TIMEOUT = 2.0    # plus at most one GetStatus deadline
+STOP_CONFIRM_READINGS = 3     # consecutive still readings that count as stopped
+# An unspecified task state is not one of these: it confirms nothing.
+MACHINE_NOT_ON_STATES = (linuxcnc_pb2.STATE_ESTOP, linuxcnc_pb2.STATE_ESTOP_RESET,
+                         linuxcnc_pb2.STATE_OFF)
+
+def status_is_after_stop(status, stop_response):
+    if not stop_response.HasField("linuxcnc_serial") or not stop_response.connection_id:
+        return False    # no reading can show that LinuxCNC took the stop
+    if status.connection_id != stop_response.connection_id or not status.HasField("task"):
+        return False
+    serial_difference = (status.task.echo_serial_number - stop_response.linuxcnc_serial) & 0xFFFFFFFF
+    return serial_difference < 0x80000000  # (int32)(echo - serial) >= 0
+
+def axis_is_confirmed_stopped(client, stop_response):
+    deadline = time.monotonic() + STOP_CONFIRM_TIMEOUT
+    still_readings = 0
+    while True:
+        try:
+            status = client.get_status()
+        except grpc.RpcError:
+            status = None
+            still_readings = 0
+        if status is not None:
+            task_state = (status.task.task_state if status.HasField("task")
+                          else linuxcnc_pb2.TASK_STATE_UNSPECIFIED)
+            if task_state in MACHINE_NOT_ON_STATES:
+                return True     # E-stop, E-stop reset or off: the axis has stopped
+            if (task_state == linuxcnc_pb2.STATE_ON
+                    and status.HasField("trajectory")
+                    and abs(status.trajectory.current_vel) < STOPPED_VELOCITY
+                    and status_is_after_stop(status, stop_response)):
+                still_readings += 1
+                if still_readings >= STOP_CONFIRM_READINGS:
+                    return True
+            else:
+                still_readings = 0  # moving, shows nothing, or not after the stop
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_INTERVAL)
+```
+
+The incremental jog does the same after the stop on its failure path.
 
 The Go, Node.js and Rust versions do the same: the stop is sent with its own
 fresh deadline whatever happened before it. Nothing is printed between the
@@ -476,9 +560,14 @@ start of a jog and its stop; see
 [Stopping Motion on Ctrl+C](#stopping-motion-on-ctrlc) for why.
 
 The exit code is 0 after both jogs, 130 after Ctrl+C or SIGTERM once the stop
-went out, and 1 after any error. A jog stop that fails always gives 1, also
-when Ctrl+C was what led to it, with a message that says the axis may still
-be moving and to use the E-stop.
+went out and fresh status showed the axis stopped, and 1 after any error. A
+jog stop that fails, or one that was dispatched but that fresh status did not
+show taking effect, always gives 1, also when Ctrl+C was what led to it, with
+a message that says the axis may still be moving and to use the E-stop:
+
+```
+Error: The jog stop for Y was sent, but no fresh status showed Y stopped within 2 s, so the outcome is unknown. The axis may still be moving: use the E-stop. Earlier error: interrupted
+```
 
 ### Usage
 
@@ -842,7 +931,13 @@ Upload, list, and delete G-code files on the LinuxCNC machine.
 
 - Using `UploadFile` with `fail_if_exists`, so an existing file is never replaced
 - Using `ListFiles` to browse the nc_files directory
-- Using `DeleteFile` to clean up, and deleting only the file this run uploaded
+- Leaving the uploaded file on the machine by default, and saying how to
+  delete it
+- Using `DeleteFile` with `--cleanup` (off by default). `DeleteFile` deletes
+  by name: if another client replaced the file under the same name after the
+  upload, that client's file is the one deleted. The example prints this
+  warning before it deletes. It never deletes a file that was there before
+  its own upload, because the upload refuses an existing name.
 - File management error handling
 
 ### Key code (Python)
@@ -853,8 +948,9 @@ RPC_TIMEOUT = 10.0  # seconds, for every RPC in this example
 # filename and cleanup come from --filename and --cleanup; SAMPLE_GCODE is a
 # short program defined at the top of the file.
 
-# True only once this run has created the file, so that --cleanup can
-# never delete a file that was there before.
+# True only once this run has created the file, so that --cleanup never
+# deletes a file that was there before the upload. It deletes by name, so a
+# later replacement by another client is not protected.
 file_was_created = False
 
 # fail_if_exists makes the server refuse to replace an existing file.
@@ -880,9 +976,16 @@ list_response = stub.ListFiles(linuxcnc_pb2.ListFilesRequest(), timeout=RPC_TIME
 for file_info in list_response.files:
     print(f"{file_info.name}: {file_info.size_bytes} bytes")
 
-# Delete only what this run created
+# Delete only with --cleanup, and only after this run's own upload.
+# Deletion is by name: if another client replaced the file since the upload,
+# that client's file is the one deleted.
 if cleanup and file_was_created:
+    print(f"  {DELETE_BY_NAME_WARNING}")
     stub.DeleteFile(linuxcnc_pb2.DeleteFileRequest(filename=filename), timeout=RPC_TIMEOUT)
+elif file_was_created:
+    print(f"'{filename}' was left on the machine. Delete it in the LinuxCNC GUI "
+          "or the nc_files directory, or with the DeleteFile RPC, when you no "
+          "longer need it.")
 ```
 
 Two more file RPCs are not in the example programs yet. `ReadFile` downloads
@@ -914,12 +1017,14 @@ python upload_file.py --host localhost --port 50051
 # Upload under another name
 python upload_file.py --filename my_test.ngc
 
-# Upload and then delete (cleanup)
+# Upload and then delete by name (cleanup, off by default)
 python upload_file.py --cleanup
 ```
 
-A second run without `--cleanup` stops with "already exists": the first run's
-file is still there and is not overwritten.
+Without `--cleanup` the file stays on the machine and the example says so. A
+second run then stops with "already exists": the first run's file is still
+there and is not overwritten. Delete it in the LinuxCNC GUI or the nc_files
+directory, or with `DeleteFile`, or pick another name with `--filename`.
 
 ### Output
 
@@ -935,6 +1040,8 @@ Listing files...
   grpc_example.ngc                    141  FILE
   other_program.ngc                   523  FILE
   projects                           4096  DIR
+
+'grpc_example.ngc' was left on the machine. Delete it in the LinuxCNC GUI or the nc_files directory, or with the DeleteFile RPC, when you no longer need it.
 ```
 
 ---
