@@ -98,11 +98,12 @@ class TestGetStatus:
         with patch.dict(sys.modules, {"linuxcnc": mock_linuxcnc_module}):
             # Force reimport to use updated mock
             sys.modules.pop("linuxcnc_grpc.linuxcnc_service", None)
-            with patch("linuxcnc_grpc.linuxcnc_service.time.sleep"):
-                from linuxcnc_grpc.linuxcnc_service import LinuxCNCServiceServicer
-                from linuxcnc_pb import linuxcnc_pb2
+            from linuxcnc_grpc.linuxcnc_service import LinuxCNCServiceServicer
+            from linuxcnc_pb import linuxcnc_pb2
 
-                service = LinuxCNCServiceServicer()
+            service = LinuxCNCServiceServicer()
+            # The reconnect's backoff waits on the stop flag; skip the waits.
+            with patch.object(service._stop_requested, "wait", return_value=False):
                 mock_linuxcnc_stat.poll.side_effect = mock_linuxcnc_module.error(
                     "Connection lost"
                 )
@@ -1270,10 +1271,98 @@ class TestWaitComplete:
 
         assert response.status == linuxcnc_pb2.RCS_DONE
         assert response.error_message == ""
-        # At once: decided on the first read (two polls, see _poll_status),
-        # without ever sleeping.
+        # At once (rule 1): without reading the status and without sleeping.
         sleep_between_polls.assert_not_called()
-        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait + 2
+        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait
+
+    def test_nothing_sent_reports_done_when_the_status_read_fails(
+        self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
+    ):
+        """Rule 1 comes before any read: a read that would fail is never made."""
+        import time
+        from linuxcnc_pb import linuxcnc_pb2
+
+        service = self._make_service(
+            mock_linuxcnc_module, mock_linuxcnc_stat, serial_counting_command()
+        )
+        mock_linuxcnc_stat.poll.side_effect = mock_linuxcnc_module.error("NML gone")
+        polls_before_wait = mock_linuxcnc_stat.poll.call_count
+
+        with patch.object(time, "sleep") as sleep_between_polls:
+            response = service.WaitComplete(
+                linuxcnc_pb2.WaitCompleteRequest(timeout=30.0), mock_grpc_context
+            )
+
+        assert response.status == linuxcnc_pb2.RCS_DONE
+        assert response.error_message == ""
+        sleep_between_polls.assert_not_called()
+        assert mock_linuxcnc_stat.poll.call_count == polls_before_wait
+
+    def test_nothing_sent_reports_done_while_the_status_is_unreadable(
+        self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
+    ):
+        """
+        A status that cannot be read (StatusUnreadable) or a state lock held
+        by another RPC does not turn rule 1 into RCS_EXEC at the timeout.
+        """
+        import time
+        from linuxcnc_pb import linuxcnc_pb2
+
+        service = self._make_service(
+            mock_linuxcnc_module, mock_linuxcnc_stat, serial_counting_command()
+        )
+        # The module _make_service imported is no longer in sys.modules.
+        StatusUnreadable = type(service).WaitComplete.__globals__["StatusUnreadable"]
+        release_lock, lock_holder = self._hold_service_lock(service)
+        try:
+            with patch.object(
+                service, "_poll_status", side_effect=StatusUnreadable("held buffer")
+            ) as poll_status, patch.object(time, "sleep") as sleep_between_polls:
+                response = service.WaitComplete(
+                    linuxcnc_pb2.WaitCompleteRequest(timeout=30.0), mock_grpc_context
+                )
+        finally:
+            release_lock.set()
+            lock_holder.join(timeout=5)
+
+        assert response.status == linuxcnc_pb2.RCS_DONE
+        assert response.error_message == ""
+        poll_status.assert_not_called()
+        sleep_between_polls.assert_not_called()
+
+    def test_nothing_sent_and_found_gone_after_the_loops_check_is_not_done(
+        self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
+    ):
+        """
+        The gone flag set after the check at the top of the pass, while the
+        target resolves to "no record" (a holder of the turn sets it without
+        any lock the wait takes): the answer is the gone one, not rule 1's
+        RCS_DONE.
+        """
+        from linuxcnc_pb import linuxcnc_pb2
+
+        service = self._make_service(
+            mock_linuxcnc_module, mock_linuxcnc_stat, serial_counting_command()
+        )
+        resolve_wait_target = service._resolve_wait_target
+
+        def resolve_while_linuxcnc_is_found_gone(awaited):
+            resolved = resolve_wait_target(awaited)
+            assert resolved == ("record", None)
+            service._set_gone_reason("test: found gone during the wait")
+            return resolved
+
+        with patch.object(
+            service, "_resolve_wait_target", side_effect=resolve_while_linuxcnc_is_found_gone
+        ):
+            response = service.WaitComplete(
+                linuxcnc_pb2.WaitCompleteRequest(serial=7, timeout=30.0), mock_grpc_context
+            )
+
+        assert response.status == linuxcnc_pb2.RCS_ERROR
+        assert response.serial == 7
+        assert "the outcome of the awaited command is unknown" in response.error_message
+        mock_grpc_context.abort.assert_not_called()
 
     def test_linuxcnc_error_reported_as_rcs_error(
         self, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context
@@ -1281,9 +1370,11 @@ class TestWaitComplete:
         """A linuxcnc.error while polling is returned as RCS_ERROR with its text."""
         from linuxcnc_pb import linuxcnc_pb2
 
-        service = self._make_service(
-            mock_linuxcnc_module, mock_linuxcnc_stat, serial_counting_command()
-        )
+        command = FakeLinuxCNCCommand(mock_linuxcnc_stat)
+        service = self._make_service(mock_linuxcnc_module, mock_linuxcnc_stat, command)
+        # A command to wait for: with nothing sent the answer is RCS_DONE
+        # without a read (rule 1).
+        service.SendCommand(self._mdi_request("G0 X1"), mock_grpc_context)
         mock_linuxcnc_stat.poll.side_effect = mock_linuxcnc_module.error("NML gone")
 
         request = linuxcnc_pb2.WaitCompleteRequest(serial=1, timeout=5.0)
@@ -4256,6 +4347,10 @@ class TestUnexpectedPollErrors:
         from linuxcnc_pb import linuxcnc_pb2
 
         context = context_whose_abort_raises()
+        # A command to wait for: with nothing sent the answer is RCS_DONE
+        # without a read (rule 1), so the poll would not be reached.
+        dispatch_record_type = type(service).WaitComplete.__globals__["DispatchRecord"]
+        service._latest_dispatch_record = dispatch_record_type(linuxcnc_serial=1)
         mock_linuxcnc_stat.poll.side_effect = SystemError(NULL_WITHOUT_EXCEPTION)
 
         response = service.WaitComplete(

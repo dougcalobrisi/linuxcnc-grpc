@@ -339,7 +339,6 @@ class TestShortReaderTimeouts:
         "# P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n",
         " P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n",
         "\tP xemc emcStatus LOCAL localhost R 0 10.0 0 10\n",
-        "P xemc emcStatus LOCAL localhost R 0 10.0 0 10" + " " * 260 + "\n",
     ])
     def test_lines_linuxcnc_skips_are_left_alone(self, nml_file_module, skipped_line):
         text = skipped_line + "P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n"
@@ -489,6 +488,536 @@ class TestFallbackProcessLines:
         assert private_path is not None
         assert any("emcError buffer keeps LinuxCNC's own read timeout" in record.getMessage()
                    for record in caplog.records)
+
+
+def padded_line(line_start: str, line_length: int) -> str:
+    """``line_start``, a padding word and a line feed, ``line_length`` characters in all."""
+    padding_length = line_length - len(line_start) - len(" \n")
+    assert padding_length > 0
+    return f"{line_start} {'p' * padding_length}\n"
+
+
+class TestLinesLinuxCNCWouldReadInPieces:
+    """
+    LinuxCNC reads its NML file with fgets(line, 255, fp) (cms_cfg.cc,
+    LINELEN 255), so one read returns at most 254 bytes, line ending
+    included. A longer line is read in pieces of 254 bytes, each a line of
+    its own, so a changed or added line must fit in 254 bytes. The timeout
+    "1" becomes "0.1", two characters longer. These lines are ASCII, one
+    byte a character; TestLineLengthsAreCountedInBytes has multibyte ones.
+    """
+
+    ERROR_LINE = "P xemc emcError LOCAL localhost R 0 10.0 0 10\n"
+    STATUS_LINE = "P xemc emcStatus LOCAL localhost R 0 10.0 0 10\n"
+
+    def test_read_pieces_splits_a_long_line_into_pieces_of_254_bytes(self, nml_file_module):
+        long_line = padded_line("P xemc emcStatus LOCAL localhost R 0 1 0 10", 600)
+
+        pieces = nml_file_module.read_pieces(long_line)
+
+        assert [len(piece) for piece in pieces] == [254, 254, 92]
+        assert "".join(pieces) == long_line
+        assert nml_file_module.read_pieces(self.STATUS_LINE) == [self.STATUS_LINE]
+
+    def test_a_piece_boundary_inside_a_multibyte_character_round_trips(self, nml_file_module):
+        """Byte 254 is the first of the two bytes of an "é": the pieces split it."""
+        long_line = "# " + "c" * 251 + "é" * 10 + "\n"
+
+        pieces = nml_file_module.read_pieces(long_line)
+
+        piece_bytes = [piece.encode("utf-8", "surrogateescape") for piece in pieces]
+        assert [len(one_piece) for one_piece in piece_bytes] == [254, 20]
+        assert piece_bytes[0].endswith(b"\xc3")
+        assert b"".join(piece_bytes) == long_line.encode("utf-8")
+
+    @pytest.mark.parametrize("line_length, read_whole", [(254, True), (255, False)])
+    def test_config_lines_marks_the_pieces_of_a_long_line(
+        self, nml_file_module, line_length, read_whole
+    ):
+        status_line = padded_line("P xemc emcStatus LOCAL localhost R 0 1 0 10", line_length)
+
+        found_line = nml_file_module.process_line(status_line, "xemc", "emcStatus")
+
+        assert found_line.whole_line is read_whole
+        assert found_line.position == 0
+        assert len(found_line.text) == min(line_length, 254)
+
+    def test_a_p_line_in_the_second_piece_of_a_long_comment_is_a_line(self, nml_file_module):
+        """
+        The comment's first 254 bytes are one read; the rest, starting with
+        "P", is the next, and LinuxCNC uses it as a P line.
+        """
+        comment_start = "# " + "c" * 252
+        assert len(comment_start) == 254
+        text = BUFFER_LINES + comment_start + self.STATUS_LINE
+
+        found_line = nml_file_module.process_line(text, "xemc", "emcStatus")
+
+        assert found_line.text == self.STATUS_LINE
+        assert found_line.whole_line is False
+        with pytest.raises(ValueError, match="in pieces"):
+            nml_file_module.with_short_reader_timeouts(text)
+
+    def test_a_long_own_status_line_is_read_in_pieces_not_skipped(self, nml_file_module):
+        """
+        Its first piece is still xemc's first emcStatus line, so LinuxCNC
+        uses it and not the shorter line after it; it is never rewritten.
+        """
+        long_status_line = "P xemc emcStatus LOCAL localhost R 0 10.0 0 10" + " " * 260 + "\n"
+        text = BUFFER_LINES + long_status_line + self.STATUS_LINE + self.ERROR_LINE
+
+        with pytest.raises(ValueError, match="reads it in pieces"):
+            nml_file_module.with_short_reader_timeouts(text)
+
+    def test_a_long_own_status_line_is_not_protected_through_the_fallback(self, nml_file_module):
+        """
+        Skipping the long line would make LinuxCNC fall back to ``P xemc
+        default`` and the copy add an own line for it. LinuxCNC does not
+        skip it: it reads its first piece as xemc's emcStatus line, ahead of
+        any added line, so the status buffer cannot be protected.
+        """
+        long_status_line = padded_line("P xemc emcStatus LOCAL localhost R 0 7 0 10", 300)
+        text = (
+            BUFFER_LINES + long_status_line
+            + "P xemc default LOCAL localhost RW 0 10.0 0 10\n"
+        )
+        found_line, is_own_line = nml_file_module.resolved_process_line(text, "xemc", "emcStatus")
+        assert is_own_line and found_line.whole_line is False
+
+        with pytest.raises(ValueError, match="reads it in pieces"):
+            nml_file_module.with_short_reader_timeouts(text)
+
+    def test_a_long_own_error_line_is_reported_unprotected(self, nml_file_module):
+        long_error_line = padded_line("P xemc emcError LOCAL localhost R 0 1 0 10", 300)
+        text = BUFFER_LINES + self.STATUS_LINE + long_error_line
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert "reads it in pieces" in shortened.unprotected["emcError"]
+        assert long_error_line in shortened.text
+        assert resolved_timeout(nml_file_module, shortened.text, "emcStatus") == ("0.1", True, "LOCAL")
+
+    def test_a_piece_ending_in_a_backslash_means_no_copy(self, nml_file_module):
+        """
+        LinuxCNC joins a read that ends in a backslash with the next one;
+        what it makes of a long line's pieces then is not modelled.
+        """
+        comment_start = "# " + "c" * 251 + "\\"
+        assert len(comment_start) == 254
+        text = BUFFER_LINES + comment_start + " more\n" + self.STATUS_LINE
+
+        assert nml_file_module.has_a_piece_linuxcnc_joins(text)
+        with pytest.raises(ValueError, match="backslash"):
+            nml_file_module.with_short_reader_timeouts(text)
+
+    def test_a_backslash_in_the_last_piece_is_not_joined(self, nml_file_module):
+        """fgets keeps the line feed, so the last piece does not end in the backslash."""
+        long_comment = "# " + "c" * 300 + "\\\n"
+        text = BUFFER_LINES + long_comment + self.STATUS_LINE + self.ERROR_LINE
+
+        assert not nml_file_module.has_a_piece_linuxcnc_joins(text)
+        assert nml_file_module.with_short_reader_timeouts(text).unprotected == {}
+
+    def test_an_own_line_of_254_bytes_after_the_change_is_changed_in_place(
+        self, nml_file_module
+    ):
+        status_line = padded_line("P xemc emcStatus LOCAL localhost R 0 1 0 10", 252)
+        text = BUFFER_LINES + status_line + self.ERROR_LINE
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert shortened.unprotected == {}
+        changed_line = nml_file_module.process_line(shortened.text, "xemc", "emcStatus")
+        assert len(changed_line.text) == 254
+        assert changed_line.whole_line
+        assert changed_line.text == status_line.replace(" 1 0 10 ", " 0.1 0 10 ")
+
+    def test_an_own_line_that_would_be_too_long_loses_its_extra_white_space(
+        self, nml_file_module
+    ):
+        status_line = padded_line("P  xemc  emcStatus LOCAL localhost R 0 1 0 10", 254)
+        text = BUFFER_LINES + status_line + self.ERROR_LINE
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert shortened.unprotected == {}
+        changed_line = nml_file_module.process_line(shortened.text, "xemc", "emcStatus")
+        assert len(changed_line.text) == 254
+        original_words = nml_file_module._WORD_PATTERN.findall(status_line)
+        assert changed_line.words == original_words[:7] + ["0.1"] + original_words[8:]
+
+    def test_an_own_line_of_255_bytes_after_the_change_means_no_copy(self, nml_file_module):
+        status_line = padded_line("P xemc emcStatus LOCAL localhost R 0 1 0 10", 253)
+        text = BUFFER_LINES + status_line + self.ERROR_LINE
+
+        with pytest.raises(ValueError, match="longer than the 254 bytes LinuxCNC reads at once"):
+            nml_file_module.with_short_reader_timeouts(text)
+
+    def test_an_error_line_that_cannot_be_made_to_fit_is_reported_unprotected(
+        self, nml_file_module
+    ):
+        error_line = padded_line("P xemc emcError LOCAL localhost R 0 1 0 10", 253)
+        text = BUFFER_LINES + self.STATUS_LINE + error_line
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert "longer than the 254 bytes" in shortened.unprotected["emcError"]
+        # Unchanged, so LinuxCNC still reads it and uses it, with its own timeout.
+        assert error_line in shortened.text
+        assert resolved_timeout(nml_file_module, shortened.text, "emcError") == ("1", True, "LOCAL")
+        assert resolved_timeout(nml_file_module, shortened.text, "emcStatus") == ("0.1", True, "LOCAL")
+
+    @pytest.mark.parametrize("added_line_length, fits", [(254, True), (255, False)])
+    def test_a_line_added_for_a_fallback_must_fit(
+        self, nml_file_module, added_line_length, fits
+    ):
+        # "P xemc default ... 1 ..." gives "P xemc emcError ... 0.1 ...",
+        # three characters longer.
+        fallback_line = padded_line(
+            "P xemc default LOCAL localhost RW 0 1 0 10", added_line_length - 3
+        )
+        text = BUFFER_LINES + self.STATUS_LINE + fallback_line
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert fallback_line in shortened.text
+        if fits:
+            assert shortened.unprotected == {}
+            added_line = nml_file_module.process_line(shortened.text, "xemc", "emcError")
+            assert len(added_line.text) == 254
+            assert resolved_timeout(nml_file_module, shortened.text, "emcError") == ("0.1", True, "LOCAL")
+        else:
+            assert "longer than the 254 bytes" in shortened.unprotected["emcError"]
+            assert "emcError" not in shortened.text.replace("B emcError", "")
+            assert resolved_timeout(nml_file_module, shortened.text, "emcError") == ("1", False, "LOCAL")
+
+    def test_a_last_line_without_a_line_ending_is_not_made_longer(self, nml_file_module):
+        """Lines are added before it, not after a line feed that would make it 255."""
+        last_status_line = padded_line(
+            "P xemc emcStatus LOCAL localhost R 0 1 0 10", 253
+        ).rstrip("\n")
+        text = (
+            BUFFER_LINES + "P xemc default LOCAL localhost RW 0 10.0 0 10\n" + last_status_line
+        )
+        assert len(last_status_line.replace(" 1 0 10 ", " 0.1 0 10 ")) == 254
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert shortened.unprotected == {}
+        assert not shortened.text.endswith("\n")
+        assert all(
+            len(line_text) <= 254 for line_text in shortened.text.splitlines(keepends=True)
+        )
+        for buffer_name in ("emcStatus", "emcError"):
+            assert resolved_timeout(nml_file_module, shortened.text, buffer_name) == ("0.1", True, "LOCAL")
+
+    def test_a_status_line_added_for_a_fallback_that_would_not_fit_means_no_copy(
+        self, nml_file_module
+    ):
+        # "P default default ... 1 ..." gives "P xemc emcStatus ... 0.1 ...",
+        # one character longer (the error line made from it fits).
+        fallback_line = padded_line("P default default LOCAL localhost RW 0 1 0 10", 254)
+        text = BUFFER_LINES + fallback_line
+
+        with pytest.raises(ValueError, match="longer than the 254 bytes"):
+            nml_file_module.with_short_reader_timeouts(text)
+
+    def test_a_too_long_error_line_is_logged(self, nml_file_module, tmp_path, caplog):
+        nml_path = tmp_path / "long-error-line.nml"
+        nml_path.write_text(
+            BUFFER_LINES + self.STATUS_LINE
+            + padded_line("P xemc emcError LOCAL localhost R 0 1 0 10", 253)
+        )
+
+        with caplog.at_level(logging.WARNING, logger="linuxcnc_grpc.nml_file"):
+            private_path = nml_file_module.use_private_nml_file(SimpleNamespace(nmlfile=str(nml_path)))
+
+        assert private_path is not None
+        assert any(
+            "emcError buffer keeps LinuxCNC's own read timeout" in record.getMessage()
+            and "longer than" in record.getMessage()
+            for record in caplog.records
+        )
+
+
+def padded_multibyte_line(line_start: str, line_length_in_bytes: int) -> str:
+    """
+    ``line_start``, a padding word of "é" (two bytes each in UTF-8, one
+    character; led by one "p" for an odd count) and a line feed,
+    ``line_length_in_bytes`` bytes in all.
+    """
+    padding_bytes = line_length_in_bytes - len(line_start.encode()) - len(" \n")
+    assert padding_bytes > 1
+    padding_word = "p" * (padding_bytes % 2) + "é" * (padding_bytes // 2)
+    return f"{line_start} {padding_word}\n"
+
+
+class TestLineLengthsAreCountedInBytes:
+    """
+    LinuxCNC's limits are byte counts (fgets reads at most 254 bytes at
+    once, and cms_cfg.cc measures a line with strlen), so a line is
+    measured in the bytes of the file, not in characters: "é" counts two. The copy is written UTF-8
+    (surrogateescape), as the source is read.
+    """
+
+    ERROR_LINE = TestLinesLinuxCNCWouldReadInPieces.ERROR_LINE
+    STATUS_LINE = TestLinesLinuxCNCWouldReadInPieces.STATUS_LINE
+
+    def test_the_padding_counts_twice_in_bytes(self):
+        line = padded_multibyte_line("P xemc emcStatus LOCAL localhost R 0 1 0 10", 254)
+        assert len(line.encode("utf-8")) == 254
+        assert len(line) < 160
+
+    @pytest.mark.parametrize("line_length_in_bytes, fits", [(253, False), (252, True)])
+    def test_a_multibyte_status_line_at_the_boundary(
+        self, nml_file_module, line_length_in_bytes, fits
+    ):
+        """
+        253 bytes (far fewer characters) plus the two the new timeout adds is
+        255: LinuxCNC would read the changed line in pieces, so no copy is
+        made. 252 bytes becomes 254 and is changed in place.
+        """
+        status_line = padded_multibyte_line(
+            "P xemc emcStatus LOCAL localhost R 0 1 0 10", line_length_in_bytes
+        )
+        text = BUFFER_LINES + status_line + self.ERROR_LINE
+
+        if not fits:
+            with pytest.raises(ValueError, match="longer than the 254 bytes"):
+                nml_file_module.with_short_reader_timeouts(text)
+            return
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+        assert shortened.unprotected == {}
+        changed_line = nml_file_module.process_line(shortened.text, "xemc", "emcStatus")
+        assert nml_file_module.encoded_length(changed_line.text) == line_length_in_bytes + 2
+        assert changed_line.text == status_line.replace(" 1 0 10 ", " 0.1 0 10 ")
+
+    def test_a_multibyte_error_line_that_would_not_fit_is_left_unprotected(
+        self, nml_file_module
+    ):
+        error_line = padded_multibyte_line("P xemc emcError LOCAL localhost R 0 1 0 10", 253)
+        text = BUFFER_LINES + self.STATUS_LINE + error_line
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert "longer than the 254 bytes" in shortened.unprotected["emcError"]
+        assert error_line in shortened.text
+        assert resolved_timeout(nml_file_module, shortened.text, "emcError") == ("1", True, "LOCAL")
+
+    @pytest.mark.parametrize("added_line_length_in_bytes, fits", [(254, True), (255, False)])
+    def test_a_line_added_for_a_multibyte_fallback_must_fit(
+        self, nml_file_module, added_line_length_in_bytes, fits
+    ):
+        # The added line is three bytes longer than the fallback line.
+        fallback_line = padded_multibyte_line(
+            "P xemc default LOCAL localhost RW 0 1 0 10", added_line_length_in_bytes - 3
+        )
+        text = BUFFER_LINES + self.STATUS_LINE + fallback_line
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        if fits:
+            assert shortened.unprotected == {}
+            added_line = nml_file_module.process_line(shortened.text, "xemc", "emcError")
+            assert nml_file_module.encoded_length(added_line.text) == added_line_length_in_bytes
+        else:
+            assert "longer than the 254 bytes" in shortened.unprotected["emcError"]
+            assert resolved_timeout(nml_file_module, shortened.text, "emcError") == (
+                "1", False, "LOCAL"
+            )
+
+    def test_a_source_line_over_254_bytes_is_read_in_pieces_not_skipped(
+        self, nml_file_module
+    ):
+        """
+        The read-back sees what LinuxCNC sees: an own line of 255 bytes (but
+        far fewer characters) is read in pieces, and its first piece is
+        still xemc's emcStatus line, so ``P xemc default`` is not used and an
+        added line would change nothing. No copy is made.
+        """
+        long_status_line = padded_multibyte_line(
+            "P xemc emcStatus LOCAL localhost R 0 7 0 10", 255
+        )
+        assert len(long_status_line) <= 254
+        text = (
+            BUFFER_LINES + long_status_line
+            + "P xemc default LOCAL localhost RW 0 10.0 0 10\n"
+        )
+        found_line = nml_file_module.process_line(text, "xemc", "emcStatus")
+        assert found_line.whole_line is False
+        assert found_line.words[7] == "7"
+
+        with pytest.raises(ValueError, match="reads it in pieces"):
+            nml_file_module.with_short_reader_timeouts(text)
+
+    def test_the_copy_on_disk_keeps_every_line_within_254_bytes(
+        self, nml_file_module, tmp_path
+    ):
+        nml_path = tmp_path / "multibyte.nml"
+        nml_path.write_text(
+            BUFFER_LINES
+            + padded_multibyte_line("P xemc emcStatus LOCAL localhost R 0 1 0 10", 252)
+            + padded_multibyte_line("P xemc default LOCAL localhost RW 0 1 0 10", 250),
+            encoding="utf-8",
+        )
+
+        private_path = nml_file_module.use_private_nml_file(SimpleNamespace(nmlfile=str(nml_path)))
+
+        copy_bytes = Path(private_path).read_bytes()
+        assert copy_bytes.decode("utf-8").count("é") > 0
+        assert all(len(line) <= 254 for line in copy_bytes.splitlines(keepends=True))
+
+
+# Characters str.splitlines breaks a line at and LinuxCNC's fgets does not:
+# a carriage return, vertical tab, form feed, the file, group and record
+# separators, U+0085 (NEL), U+2028 and U+2029 (two and three bytes in UTF-8).
+NOT_LINE_BREAKS_FOR_LINUXCNC = [
+    "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029",
+]
+
+
+class TestLinesEndAtLineFeedsOnly:
+    """
+    LinuxCNC reads its NML file with fgets (cms_cfg.cc), which ends a line
+    at a line feed only and keeps a carriage return in the line. The
+    module must count, rewrite and length-check the same lines, or it can
+    change a line LinuxCNC never uses and report the buffer protected.
+    """
+
+    STATUS_LINE = TestLinesLinuxCNCWouldReadInPieces.STATUS_LINE
+    ERROR_LINE = TestLinesLinuxCNCWouldReadInPieces.ERROR_LINE
+    DEFAULT_LINE = "P xemc default LOCAL localhost RW 0 10.0 0 10\n"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "",
+            "a\n",
+            "a",
+            "a\r\nb\r\n",
+            "a\rb\x0cc\x85d\u2028e\n\nf",
+            "a\udc85b\r",
+        ],
+    )
+    def test_file_lines_split_at_line_feeds_only_and_give_the_text_back(
+        self, nml_file_module, text
+    ):
+        lines = nml_file_module.file_lines(text)
+
+        assert "".join(lines) == text
+        assert len(lines) == text.count("\n") + (0 if text.endswith("\n") or not text else 1)
+        assert all("\n" not in line[:-1] for line in lines)
+
+    @pytest.mark.parametrize("separator", NOT_LINE_BREAKS_FOR_LINUXCNC)
+    def test_a_p_line_after_such_a_character_in_a_comment_is_part_of_the_comment(
+        self, nml_file_module, separator
+    ):
+        """LinuxCNC sees one comment line; there is no xemc emcStatus line."""
+        text = BUFFER_LINES + f"# note{separator}" + self.STATUS_LINE
+
+        assert list(nml_file_module.config_lines(text))[2:] == []
+        assert nml_file_module.process_line(text, "xemc", "emcStatus") is None
+
+    @pytest.mark.parametrize("separator", NOT_LINE_BREAKS_FOR_LINUXCNC)
+    def test_the_copy_protects_the_line_linuxcnc_uses_not_one_hidden_in_a_comment(
+        self, nml_file_module, separator
+    ):
+        """
+        Split at the character, the hidden line would be changed in place and
+        the read-back would agree, while LinuxCNC kept reading ``P xemc
+        default`` with 10 s. Read as LinuxCNC reads it, the comment is left
+        alone and xemc gets its own lines for both buffers.
+        """
+        hidden_comment_line = f"# note{separator}" + self.STATUS_LINE
+        text = BUFFER_LINES + hidden_comment_line + self.DEFAULT_LINE
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert shortened.unprotected == {}
+        assert hidden_comment_line in shortened.text
+        for buffer_name in ("emcStatus", "emcError"):
+            assert resolved_timeout(nml_file_module, shortened.text, buffer_name) == (
+                "0.1", True, "LOCAL"
+            )
+        # The source's four lines, the comment for the added ones, two added.
+        assert len(nml_file_module.file_lines(shortened.text)) == 4 + 3
+
+    @pytest.mark.parametrize("separator", NOT_LINE_BREAKS_FOR_LINUXCNC)
+    @pytest.mark.parametrize("line_length_in_bytes, fits", [(253, False), (252, True)])
+    def test_the_length_check_measures_the_whole_line(
+        self, nml_file_module, separator, line_length_in_bytes, fits
+    ):
+        """
+        The character sits in the middle of the line, so each half alone
+        would fit easily; LinuxCNC measures the whole line (bytes up to the
+        line feed), and 253 bytes plus the two the new timeout adds is more
+        than the 254 it reads at once. The line keeps the character either way.
+        """
+        line_start = "P xemc emcStatus LOCAL localhost R 0 1 0 10 "
+        padding_length = line_length_in_bytes - nml_file_module.encoded_length(
+            line_start + separator + "\n"
+        )
+        status_line = line_start + "p" * (padding_length // 2) + separator + (
+            "q" * (padding_length - padding_length // 2)
+        ) + "\n"
+        assert nml_file_module.encoded_length(status_line) == line_length_in_bytes
+        text = BUFFER_LINES + status_line + self.ERROR_LINE
+
+        if not fits:
+            with pytest.raises(ValueError, match="longer than the 254 bytes"):
+                nml_file_module.with_short_reader_timeouts(text)
+            return
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+        assert shortened.unprotected == {}
+        changed_line = nml_file_module.process_line(shortened.text, "xemc", "emcStatus")
+        assert changed_line.text == status_line.replace(" 1 0 10 ", " 0.1 0 10 ")
+        assert nml_file_module.encoded_length(changed_line.text) == 254
+
+    def test_added_lines_go_before_a_last_line_that_ends_in_a_lone_carriage_return(
+        self, nml_file_module
+    ):
+        """fgets reads "B x y z\\r" as the last line; anything after it would join it."""
+        text = BUFFER_LINES + self.DEFAULT_LINE + "B x y z\r"
+
+        shortened = nml_file_module.with_short_reader_timeouts(text)
+
+        assert shortened.text.endswith("\nB x y z\r")
+        assert resolved_timeout(nml_file_module, shortened.text, "emcStatus") == (
+            "0.1", True, "LOCAL"
+        )
+
+    def test_a_crlf_file_with_such_characters_round_trips_byte_for_byte(
+        self, nml_file_module, tmp_path
+    ):
+        """
+        On disk, in UTF-8 with surrogateescape as the module reads and writes:
+        only the two timeout words change. No line ending is translated, a
+        byte that is not UTF-8 (0x85 alone) survives, and the file keeps
+        having no line ending at its end.
+        """
+        source_bytes = (
+            b"B emcStatus SHMEM localhost 20480 0 0 2 16 1002 TCP=5005 xdr\r\n"
+            b"B emcError SHMEM localhost 8192 0 0 3 16 1003 TCP=5005 xdr queue\r\n"
+            b"# lone\rcarriage return, \x0bvt \x0cff \xc2\x85nel \xe2\x80\xa8ls "
+            b"\x85raw\r\n"
+            b"P xemc emcStatus LOCAL localhost R 0 10.0 0 10\r\n"
+            b"P xemc emcError LOCAL localhost R 0 10.0 0 10\r\n"
+            b"P emcsvr emcStatus LOCAL localhost W 0 10.0 0 10\r\n"
+            b"P emcsvr emcError LOCAL localhost W 0 10.0 0 10"
+        )
+        nml_path = tmp_path / "crlf.nml"
+        nml_path.write_bytes(source_bytes)
+
+        private_path = nml_file_module.use_private_nml_file(SimpleNamespace(nmlfile=str(nml_path)))
+
+        copy_bytes = Path(private_path).read_bytes()
+        assert copy_bytes == source_bytes.replace(
+            b"P xemc emcStatus LOCAL localhost R 0 10.0 0 10\r\n",
+            b"P xemc emcStatus LOCAL localhost R 0 0.1 0 10\r\n",
+        ).replace(
+            b"P xemc emcError LOCAL localhost R 0 10.0 0 10\r\n",
+            b"P xemc emcError LOCAL localhost R 0 0.1 0 10\r\n",
+        )
 
 
 class TestIniFileFromLinuxCNCsEnvironment:

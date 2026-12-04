@@ -393,6 +393,48 @@ class TestConnectInCycle:
         )
         assert ini_reader.open_count == 0
 
+    def test_a_cycle_that_ends_between_the_two_polls_is_read_and_answered(
+        self, service_in_cycle, ini_reader, mock_linuxcnc_module, mock_linuxcnc_stat,
+        mock_grpc_context,
+    ):
+        """
+        The first pass's poll shows the machine in cycle, the second pass's
+        shows it idle: that idle poll admits the read, and a third pass
+        answers from it instead of refusing.
+        """
+        polls_before_the_call = mock_linuxcnc_stat.poll.call_count
+        statuses_read = []
+
+        def poll_that_ends_the_cycle_after_the_first_read():
+            statuses_read.append(True)
+            # _poll_status polls twice per read: the cycle ends during the
+            # second pass's read (after the read between the passes was
+            # declined).
+            if len(statuses_read) == 3:
+                make_idle(mock_linuxcnc_stat, mock_linuxcnc_module)
+
+        mock_linuxcnc_stat.poll.side_effect = poll_that_ends_the_cycle_after_the_first_read
+
+        config = get_machine_config(service_in_cycle, mock_grpc_context)
+
+        mock_grpc_context.abort.assert_not_called()
+        assert config.ini_readable is True
+        assert ini_reader.open_count == 1
+        assert mock_linuxcnc_stat.poll.call_count - polls_before_the_call == 6
+
+    def test_still_in_cycle_at_the_second_poll_is_refused_after_two_passes(
+        self, service_in_cycle, ini_reader, mock_linuxcnc_stat, mock_grpc_context
+    ):
+        """A refusal in cycle keeps its two passes (two status reads)."""
+        mock_grpc_context.abort.side_effect = Exception("aborted")
+        polls_before_the_call = mock_linuxcnc_stat.poll.call_count
+
+        with pytest.raises(Exception, match="aborted"):
+            get_machine_config(service_in_cycle, mock_grpc_context)
+
+        assert ini_reader.open_count == 0
+        assert mock_linuxcnc_stat.poll.call_count - polls_before_the_call == 4
+
     def test_first_status_read_out_of_cycle_reads_once_and_decides(
         self, service_in_cycle, ini_reader, mock_linuxcnc_module, mock_linuxcnc_stat,
         mock_grpc_context, caplog,
@@ -551,6 +593,35 @@ class BlockingIniReader(CountingIniReader):
                 self._in_progress -= 1
 
 
+class WaiterRecordingLock:
+    """
+    Stands in for the servicer's _ini_read_serializer and records the
+    threads that have started a blocking acquire, so a test can release a
+    read only once a given caller waits for it.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._condition = threading.Condition()
+        self._waiting_threads = set()
+
+    def acquire(self, blocking=True):
+        if blocking:
+            with self._condition:
+                self._waiting_threads.add(threading.current_thread())
+                self._condition.notify_all()
+        return self._lock.acquire(blocking)
+
+    def release(self):
+        self._lock.release()
+
+    def wait_until_waiting(self, thread, timeout):
+        with self._condition:
+            return self._condition.wait_for(
+                lambda: thread in self._waiting_threads, timeout
+            )
+
+
 class TestOneAdmissionPath:
     """Connect, reconnect, the watch and GetMachineConfig read through one path."""
 
@@ -578,6 +649,8 @@ class TestOneAdmissionPath:
 
     def test_at_most_one_read_at_a_time(self, deferred_service, mock_grpc_context):
         service, reader, start = deferred_service
+        serializer = WaiterRecordingLock()
+        service._ini_read_serializer = serializer
         start(service._refresh_ini_settings_if_due)
         assert reader.open_entered.acquire(timeout=THREAD_WAIT_TIMEOUT)
 
@@ -589,6 +662,9 @@ class TestOneAdmissionPath:
         )
         connect_results = []
         connect_thread = start(lambda: connect_results.append(service._connect()))
+        # The reconnect counts the reads made before it waits; release the
+        # read only once it waits, or it may not see the read at all.
+        assert serializer.wait_until_waiting(connect_thread, THREAD_WAIT_TIMEOUT)
         assert reader.open_count == 1
 
         reader.block_opens = False
@@ -597,11 +673,15 @@ class TestOneAdmissionPath:
         connect_thread.join(THREAD_WAIT_TIMEOUT)
 
         assert reader.most_at_once == 1
-        # GetMachineConfig answered from the read it waited for; the
-        # reconnect made its own read for its new connection.
+        # GetMachineConfig answered from the read it waited for, and so did
+        # the reconnect: that read was of the same file, made after the
+        # reconnect polled its new status, and covers every key it needs,
+        # so the file is not read a second time.
         assert config_results[0].ini_readable is True
         assert connect_results == [True]
-        assert reader.open_count == 2
+        assert reader.open_count == 1
+        assert service._ini_settings is not None
+        assert service._ini_settings.readable
 
     @pytest.mark.parametrize("what_changes", ["closed", "gone", "snapshot"])
     def test_a_queued_reconnect_checks_again_before_reading(
@@ -657,6 +737,223 @@ class TestOneAdmissionPath:
         assert reader.open_count == 1
         assert service._ini_settings is None
         assert service._error_broker.effective_mode == ERROR_CHANNEL_ALWAYS
+
+
+class TestConnectAfterWaitingForARead:
+    """
+    A connect that waited behind another INI read decides again from what
+    that read left: the newest status the server has, and its settings.
+    """
+
+    class _SerializerThatSignals:
+        """
+        The INI read serializer, signalling when a caller starts to wait.
+
+        The test's own acquisition (hold_for_the_test) does not signal, so
+        someone_waits means the connect has reached the serializer, which it
+        does after it sampled the read count: the test changes the count
+        only after that, and each test exercises its branch every time.
+        """
+
+        def __init__(self):
+            self._real_lock = threading.Lock()
+            self.someone_waits = threading.Event()
+
+        def hold_for_the_test(self):
+            assert self._real_lock.acquire(blocking=False)
+
+        def acquire(self, blocking=True):
+            self.someone_waits.set()
+            return self._real_lock.acquire(blocking)
+
+        def release(self):
+            self._real_lock.release()
+
+    @pytest.mark.parametrize(
+        "published_status, opens_expected",
+        [("in cycle", 0), ("idle", 1)],
+    )
+    def test_the_newest_status_in_cycle_defers_the_read(
+        self, make_service, ini_reader, mock_linuxcnc_module, mock_linuxcnc_stat,
+        published_status, opens_expected,
+    ):
+        from types import SimpleNamespace
+
+        put_in_cycle(mock_linuxcnc_stat, mock_linuxcnc_module)
+        service = make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        assert ini_reader.open_count == 0
+        # The connect's own status shows the machine idle.
+        make_idle(mock_linuxcnc_stat, mock_linuxcnc_module)
+        serializer = self._SerializerThatSignals()
+        service._ini_read_serializer = serializer
+        serializer.hold_for_the_test()
+        connect_results = []
+        connect_thread = threading.Thread(
+            target=lambda: connect_results.append(service._connect()), daemon=True
+        )
+        connect_thread.start()
+        try:
+            assert serializer.someone_waits.wait(THREAD_WAIT_TIMEOUT)
+            # Meanwhile a deferred read ran (its result is not reusable:
+            # nothing was installed), and an RPC published a newer status.
+            service._ini_reads_made += 1
+            if published_status == "in cycle":
+                newer_status_in_cycle = SimpleNamespace()
+                put_in_cycle(newer_status_in_cycle, mock_linuxcnc_module)
+                with service._lock:
+                    service._stat = newer_status_in_cycle
+        finally:
+            serializer.release()
+        connect_thread.join(THREAD_WAIT_TIMEOUT)
+
+        assert connect_results == [True]
+        assert ini_reader.open_count == opens_expected
+        assert (service._ini_settings is not None) == (opens_expected == 1)
+
+    def test_no_read_meanwhile_means_the_published_status_is_not_consulted(
+        self, make_service, ini_reader, mock_linuxcnc_module, mock_linuxcnc_stat
+    ):
+        """Without a read during the wait, the connect's own status is the newest."""
+        from types import SimpleNamespace
+
+        put_in_cycle(mock_linuxcnc_stat, mock_linuxcnc_module)
+        service = make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        make_idle(mock_linuxcnc_stat, mock_linuxcnc_module)
+        older_status_in_cycle = SimpleNamespace()
+        put_in_cycle(older_status_in_cycle, mock_linuxcnc_module)
+        with service._lock:
+            service._stat = older_status_in_cycle
+
+        assert service._connect() is True
+
+        assert ini_reader.open_count == 1
+
+    def test_settings_for_another_file_are_not_reused(
+        self, make_service, ini_reader, mock_linuxcnc_module, mock_linuxcnc_stat
+    ):
+        """A read of another INI file during the wait does not stand in for this one."""
+        put_in_cycle(mock_linuxcnc_stat, mock_linuxcnc_module)
+        service = make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        make_idle(mock_linuxcnc_stat, mock_linuxcnc_module)
+        ini_settings_type = service_globals(service)["IniSettings"]
+        serializer = self._SerializerThatSignals()
+        service._ini_read_serializer = serializer
+        serializer.hold_for_the_test()
+        connect_thread = threading.Thread(target=service._connect, daemon=True)
+        connect_thread.start()
+        try:
+            assert serializer.someone_waits.wait(THREAD_WAIT_TIMEOUT)
+            service._ini_reads_made += 1
+            with service._lock:
+                service._ini_settings = ini_settings_type(
+                    "/configs/another.ini", {}, None, frozenset()
+                )
+        finally:
+            serializer.release()
+        connect_thread.join(THREAD_WAIT_TIMEOUT)
+
+        assert ini_reader.open_count == 1
+        assert service._ini_settings.ini_filename == mock_linuxcnc_stat.ini_filename
+
+    @pytest.mark.parametrize("linuxcnc_restarted", [False, True])
+    def test_settings_read_meanwhile_are_not_reused_after_a_restart(
+        self, make_service, ini_reader, mock_linuxcnc_module, mock_linuxcnc_stat,
+        linuxcnc_restarted,
+    ):
+        """
+        Settings of the same file, read during the wait and covering every
+        key, are reused, unless the connect's status comes from a LinuxCNC
+        that started again (its echo serial is behind the newest one read
+        before): that read may have opened the file before the restart.
+        """
+        put_in_cycle(mock_linuxcnc_stat, mock_linuxcnc_module)
+        service = make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        make_idle(mock_linuxcnc_stat, mock_linuxcnc_module)
+        assert ini_reader.open_count == 0
+        ini_settings_type = service_globals(service)["IniSettings"]
+        ini_filename, keys_to_read = service._ini_values_to_read(mock_linuxcnc_stat)
+        settings_read_meanwhile = ini_settings_type(
+            ini_filename, {**MILL_INI_VALUES, ("DISPLAY", "DISPLAY"): GUI_DISPLAY},
+            None, keys_to_read,
+        )
+        if linuxcnc_restarted:
+            # The newest good read was further on than the new status: the
+            # echo serial went backwards, a LinuxCNC that started again.
+            service._newest_good_read = mock_linuxcnc_stat.echo_serial_number + 100
+        serializer = self._SerializerThatSignals()
+        service._ini_read_serializer = serializer
+        serializer.hold_for_the_test()
+        connect_results = []
+        connect_thread = threading.Thread(
+            target=lambda: connect_results.append(service._connect()), daemon=True
+        )
+        connect_thread.start()
+        try:
+            assert serializer.someone_waits.wait(THREAD_WAIT_TIMEOUT)
+            # A deferred read installs its result and counts itself in one
+            # hold of the state lock.
+            with service._lock:
+                service._ini_settings = settings_read_meanwhile
+                service._ini_reads_made += 1
+        finally:
+            serializer.release()
+        connect_thread.join(THREAD_WAIT_TIMEOUT)
+
+        assert connect_results == [True]
+        if linuxcnc_restarted:
+            assert ini_reader.open_count == 1
+            assert service._ini_settings is not settings_read_meanwhile
+            assert service._ini_settings.readable
+        else:
+            assert ini_reader.open_count == 0
+            assert service._ini_settings is settings_read_meanwhile
+
+    def test_a_read_is_counted_in_the_lock_hold_that_installs_it(
+        self, make_service, ini_reader, mock_linuxcnc_module, mock_linuxcnc_stat
+    ):
+        """
+        A connect samples the read count and the settings in one hold of the
+        state lock. A deferred read must count itself in the hold that
+        installs its result: a count seen without the result would make a
+        connect that waited behind that read take it for an earlier one, and
+        skip both the reuse and the newer-status check. Another thread tries
+        the state lock while the result is being applied and must never see
+        the count changed without the settings.
+        """
+        put_in_cycle(mock_linuxcnc_stat, mock_linuxcnc_module)
+        service = make_service(FakeErrorChannel(), error_channel_mode=ERROR_CHANNEL_AUTO)
+        make_idle(mock_linuxcnc_stat, mock_linuxcnc_module)
+        reads_before = service._ini_reads_made
+        assert service._ini_settings is None
+        decide_mode = service_globals(service)["auto_mode_for_display"]
+        observed = []
+
+        def sample_without_waiting():
+            if service._lock.acquire(blocking=False):
+                try:
+                    observed.append((service._ini_reads_made, service._ini_settings))
+                finally:
+                    service._lock.release()
+
+        def decide_mode_while_another_thread_samples(display_value):
+            # Called by the reading thread on its way to installing the result.
+            sampler = threading.Thread(target=sample_without_waiting)
+            sampler.start()
+            sampler.join(THREAD_WAIT_TIMEOUT)
+            return decide_mode(display_value)
+
+        with patch.dict(
+            service_globals(service),
+            {"auto_mode_for_display": decide_mode_while_another_thread_samples},
+        ):
+            service._refresh_ini_settings_if_due()
+
+        assert ini_reader.open_count == 1
+        assert service._ini_reads_made == reads_before + 1
+        assert service._ini_settings is not None
+        # The sampler got the lock between the read and the install: it must
+        # have seen neither the count nor the settings yet.
+        assert observed == [(reads_before, None)]
 
 
 class TestIncompleteCache:

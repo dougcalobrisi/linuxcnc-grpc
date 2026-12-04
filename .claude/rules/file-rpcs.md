@@ -3,6 +3,8 @@ paths:
   - "src/linuxcnc_grpc/linuxcnc_service.py"
   - "tests/test_file_read_resolve.py"
   - "tests/test_linuxcnc_service.py"
+  - "tests/test_e2e.py"
+  - "proto/linuxcnc.proto"
   - "docs/content/api-reference.md"
 ---
 
@@ -64,7 +66,10 @@ returned. A second `fstat` taken before the read is compared with it: if size or
 offset 0) rather than pair bytes of one version with the size and mtime of another. The
 Node client delivers `modified_timestamp` in milliseconds (see "Node.js 64-bit integers" in `proto-generation.md`),
 so a Node client comparing it between chunks misses a same-size
-rewrite within one millisecond; the server's own check is unaffected. Ancestor
+rewrite within one millisecond; the server's own check is unaffected. An `offset` at or
+past the size from the first `fstat` answers empty `content` with `end_of_file` true
+without seeking (a seek past the file system's largest offset raises `EINVAL`, which used to
+answer `INTERNAL`); the second `fstat` and its comparison still run. Ancestor
 directories are not protected against a hostile local user (see File Management RPCs for
 what each RPC does and does not guard).
 No lock, no LinuxCNC access. There is no total size cap, since only one chunk is read.

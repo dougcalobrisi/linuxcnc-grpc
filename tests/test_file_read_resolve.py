@@ -143,6 +143,124 @@ class TestReadFile:
         assert response.end_of_file is True
         assert response.total_size_bytes == 3
 
+    @staticmethod
+    def _files_whose_seek_fails_past(largest_offset):
+        """
+        An os.fdopen whose file raises EINVAL on a seek past largest_offset,
+        as a seek past the file system's largest offset does. Returns the
+        stand-in and the offsets seeked to.
+        """
+        real_fdopen = os.fdopen
+        offsets_seeked_to = []
+
+        class FileWithLimitedSeek:
+            def __init__(self, real_file):
+                self._real_file = real_file
+
+            def seek(self, offset, *args):
+                offsets_seeked_to.append(offset)
+                if offset > largest_offset:
+                    raise OSError(errno.EINVAL, "Invalid argument")
+                return self._real_file.seek(offset, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._real_file, name)
+
+            def __enter__(self):
+                self._real_file.__enter__()
+                return self
+
+            def __exit__(self, *exception_details):
+                return self._real_file.__exit__(*exception_details)
+
+        def fdopen_with_limited_seek(*args, **kwargs):
+            return FileWithLimitedSeek(real_fdopen(*args, **kwargs))
+
+        return fdopen_with_limited_seek, offsets_seeked_to
+
+    def test_offset_past_the_largest_seek_offset_is_end_of_file(
+        self, file_service, nc_files_dir, mock_grpc_context
+    ):
+        """
+        An offset the file system cannot seek to is past the end like any
+        other: empty content and end_of_file, not INTERNAL from EINVAL.
+        """
+        from linuxcnc_pb import linuxcnc_pb2
+
+        (nc_files_dir / "part.ngc").write_bytes(b"abc")
+        huge_offset = 2**63 - 1
+        fdopen_with_limited_seek, offsets_seeked_to = self._files_whose_seek_fails_past(2**40)
+
+        with patch(
+            "linuxcnc_grpc.linuxcnc_service.os.fdopen", side_effect=fdopen_with_limited_seek
+        ):
+            response = file_service.ReadFile(
+                linuxcnc_pb2.ReadFileRequest(filename="part.ngc", offset=huge_offset),
+                mock_grpc_context,
+            )
+
+        mock_grpc_context.abort.assert_not_called()
+        assert offsets_seeked_to == []
+        assert response.content == b""
+        assert response.end_of_file is True
+        assert response.offset == huge_offset
+        assert response.total_size_bytes == 3
+
+    def test_offset_at_the_size_does_not_seek(
+        self, file_service, nc_files_dir, mock_grpc_context
+    ):
+        """At exactly the size there is nothing to read, so there is no seek."""
+        from linuxcnc_pb import linuxcnc_pb2
+
+        (nc_files_dir / "part.ngc").write_bytes(b"abc")
+        fdopen_with_limited_seek, offsets_seeked_to = self._files_whose_seek_fails_past(2**40)
+
+        with patch(
+            "linuxcnc_grpc.linuxcnc_service.os.fdopen", side_effect=fdopen_with_limited_seek
+        ):
+            at_the_size = file_service.ReadFile(
+                linuxcnc_pb2.ReadFileRequest(filename="part.ngc", offset=3), mock_grpc_context
+            )
+            before_the_size = file_service.ReadFile(
+                linuxcnc_pb2.ReadFileRequest(filename="part.ngc", offset=2), mock_grpc_context
+            )
+
+        mock_grpc_context.abort.assert_not_called()
+        assert at_the_size.content == b""
+        assert at_the_size.end_of_file is True
+        assert before_the_size.content == b"c"
+        assert offsets_seeked_to == [2]
+
+    def test_a_file_that_grows_past_an_offset_beyond_its_end_is_aborted(
+        self, file_service, nc_files_dir, mock_grpc_context
+    ):
+        """
+        No read past the first size, but the second fstat is still compared:
+        a file that grew meanwhile is ABORTED, as for any other offset.
+        """
+        from linuxcnc_pb import linuxcnc_pb2
+
+        program = nc_files_dir / "part.ngc"
+        program.write_bytes(b"abc")
+        real_fstat = os.fstat
+        fstat_calls = []
+
+        def fstat_then_append(file_descriptor):
+            stat_result = real_fstat(file_descriptor)
+            fstat_calls.append(file_descriptor)
+            if len(fstat_calls) == 1:
+                with open(program, "ab") as growing_file:
+                    growing_file.write(b"more")
+            return stat_result
+
+        with patch("linuxcnc_grpc.linuxcnc_service.os.fstat", side_effect=fstat_then_append):
+            file_service.ReadFile(
+                linuxcnc_pb2.ReadFileRequest(filename="part.ngc", offset=5), mock_grpc_context
+            )
+
+        assert len(fstat_calls) == 2
+        assert _aborted_with(mock_grpc_context) == grpc.StatusCode.ABORTED
+
     def test_empty_file(self, file_service, nc_files_dir, mock_grpc_context):
         """An empty file reads as empty content at end_of_file."""
         from linuxcnc_pb import linuxcnc_pb2

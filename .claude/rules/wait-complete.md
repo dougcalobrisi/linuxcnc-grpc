@@ -3,7 +3,10 @@ paths:
   - "src/linuxcnc_grpc/linuxcnc_service.py"
   - "tests/test_linuxcnc_service.py"
   - "tests/test_command_helper.py"
+  - "tests/test_e2e.py"
+  - "proto/linuxcnc.proto"
   - "examples/**/mdi_command*"
+  - "examples/**/mdi_command/**"
   - "docs/content/api-reference.md"
 ---
 
@@ -13,7 +16,8 @@ make it target a specific serial: that changes results for existing clients (aft
 send B, a wait on A's serial must report B).
 It does not call `linuxcnc.command().wait_complete()` and holds no lock while waiting. It
 takes its target once, under the dispatch lock (`_latest_command_to_wait_on`, which never
-waits for a status read), then loops: resolve the target under the dispatch lock, take the
+waits for a status read), then loops: resolve the target under the dispatch lock (rule 1
+answers here, before any lock is taken for a read), take the
 state lock (bounded by the deadline, `_acquire_lock_until`), `stat.poll()`, read
 `echo_serial_number` and `state`, release, decide in `_completion_state`, sleep
 `WAIT_COMPLETE_POLL_INTERVAL` (50 ms). An estop sent meanwhile is not blocked.
@@ -41,7 +45,20 @@ server means there is nothing of ours to wait for.
    `WAIT_CONNECTION_CHANGED_MESSAGE` ("The connection to LinuxCNC changed; the latest
    command's outcome is not known"), not rule 1.
 1. No record at all, nothing outstanding and no hold active (nothing sent since connecting,
-   or a reconnect reset it): `RCS_DONE` immediately, whatever `state` is.
+   or a reconnect reset it): `RCS_DONE` immediately, whatever `state` is. Decided in the loop
+   as soon as the resolved target is `("record", None)`, before the state lock is taken and
+   before any poll, so a read that fails (`linuxcnc.error`), a status that cannot be read
+   (`StatusUnreadable`) or a state lock held by another RPC cannot turn it into `RCS_ERROR` or
+   a timeout. The gone check and the generation check at the top of each pass still come
+   first, and the gone flag is checked once more right before the `RCS_DONE`: a holder of
+   the turn sets it without any lock the wait takes, so it can be set after the check at the
+   top and before the target resolves to no record; then the answer is the gone one
+   (`_linuxcnc_gone_during_wait_response`), not `RCS_DONE`
+   (`test_nothing_sent_and_found_gone_after_the_loops_check_is_not_done`). Set after that
+   last check, it is the residual any answer has. "Nothing outstanding" is what `_latest_command_to_wait_on` already sorts out: a
+   command being sent is a `dispatch` target, an unknown outcome is answered, and a missing
+   record while the hold is active is the unknown `WAIT_CONNECTION_CHANGED_MESSAGE`.
+   `_completion_state` keeps its own `None` branch.
 2. Record with a LinuxCNC serial, echo serial **past** it: `RCS_DONE` immediately, whatever
    `state` is. `state` now belongs to a later command, so it says nothing about the awaited
    one, which may still be executing or may have failed.
@@ -97,9 +114,9 @@ Other behaviour:
   gives up its worker thread even while another RPC holds the lock. The slices also keep the
   timeout below `threading.TIMEOUT_MAX`, above which `Lock.acquire` raises `OverflowError`
   (an infinite deadline used to surface as gRPC `UNKNOWN`).
-- Every lock acquisition in WaitComplete goes through `_acquire_lock_until`: the connection
-  check at the top (the same test as `_abort_if_disconnected`, done inline for this reason),
-  taking the record, and each poll. If another RPC holds the lock past the deadline, or until
+- Every lock acquisition in WaitComplete goes through `_acquire_lock_until`: taking the
+  record and each poll. The connection check at the top (the same test as
+  `_abort_if_disconnected`) reads its two flags without the lock. A wait answered by rule 1 takes no state lock at all. If another RPC holds the lock past the deadline, or until
   the client has gone, the wait returns `RCS_EXEC` with an empty message, like any timeout, so
   it cannot overrun its timeout behind a slow lock holder. The first slice is always tried, so
   a free lock is still taken at or past the deadline and for an RPC that is already cancelled.

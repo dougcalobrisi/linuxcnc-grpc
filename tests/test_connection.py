@@ -632,11 +632,87 @@ class TestWaitingForLinuxCNC:
         service = make_service(require_linuxcnc=False)
         linuxcnc_switch.is_running = False
 
-        with patch("linuxcnc_grpc.linuxcnc_service.time.sleep"):
+        with patch.object(service._stop_requested, "wait", return_value=False):
             reconnected = service._reconnect()
 
         assert reconnected is False
         assert linuxcnc_switch.in_process_attempts_while_down == 0
+
+    def test_reconnect_does_not_wait_after_its_last_attempt(
+        self, make_service, linuxcnc_switch, service_module, monkeypatch
+    ):
+        """
+        The backoff waits between attempts only: 1, 2, 4 and 8 s between
+        five attempts, then it gives up at once (not after another 16 s).
+        """
+        # The production timings (the fixture makes them fast).
+        monkeypatch.setattr(service_module, "INITIAL_RECONNECT_INTERVAL", 1)
+        monkeypatch.setattr(service_module, "MAX_RECONNECT_INTERVAL", 30)
+        service = make_service(require_linuxcnc=False)
+        linuxcnc_switch.is_running = False
+        # Only this thread's probes and waits are counted: the servicer's
+        # waiting thread uses the same stop flag, and keeps its real wait.
+        reconnecting_thread = threading.current_thread()
+        real_wait = service._stop_requested.wait
+        waits_between_attempts = []
+        probes_made = []
+
+        def wait_that_returns_at_once(timeout=None):
+            if threading.current_thread() is not reconnecting_thread:
+                return real_wait(timeout)
+            waits_between_attempts.append(timeout)
+            return False
+
+        def probe_that_finds_linuxcnc_down(*args):
+            if threading.current_thread() is reconnecting_thread:
+                probes_made.append(True)
+            return False
+
+        with patch.object(
+            service_module.LinuxCNCServiceServicer, "_linuxcnc_is_reachable",
+            side_effect=probe_that_finds_linuxcnc_down,
+        ), patch.object(
+            service._stop_requested, "wait", side_effect=wait_that_returns_at_once
+        ), patch.object(service_module.time, "sleep") as plain_sleep:
+            reconnected = service._reconnect()
+
+        assert reconnected is False
+        assert len(probes_made) == 5
+        assert waits_between_attempts == [1, 2, 4, 8]
+        plain_sleep.assert_not_called()
+
+    def test_close_ends_the_reconnect_backoff(
+        self, make_service, linuxcnc_switch, service_module, monkeypatch
+    ):
+        """
+        close() interrupts a backoff wait: the RPC thread in _reconnect()
+        returns False at once instead of sleeping out its interval.
+        """
+        monkeypatch.setattr(service_module, "INITIAL_RECONNECT_INTERVAL", 600)
+        monkeypatch.setattr(service_module, "MAX_RECONNECT_INTERVAL", 10000)
+        service = make_service(require_linuxcnc=False)
+        linuxcnc_switch.is_running = False
+        first_probe_made = threading.Event()
+        reconnect_results = []
+
+        def probe_that_finds_linuxcnc_down():
+            first_probe_made.set()
+            return False
+
+        with patch.object(
+            service_module.LinuxCNCServiceServicer, "_linuxcnc_is_reachable",
+            side_effect=probe_that_finds_linuxcnc_down,
+        ):
+            reconnecting_rpc = threading.Thread(
+                target=lambda: reconnect_results.append(service._reconnect()), daemon=True
+            )
+            reconnecting_rpc.start()
+            assert first_probe_made.wait(5.0)
+            service.close()
+            reconnecting_rpc.join(timeout=5.0)
+
+        assert not reconnecting_rpc.is_alive()
+        assert reconnect_results == [False]
 
     def test_close_during_a_check_prevents_a_late_connect(
         self, make_service, linuxcnc_switch, service_module

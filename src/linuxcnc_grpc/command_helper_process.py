@@ -175,7 +175,7 @@ def _exit_without_destroying_channels(exit_status: int) -> None:
     """
     try:
         sys.stderr.flush()
-    except Exception:
+    except BaseException:
         pass
     os._exit(exit_status)
 
@@ -185,8 +185,19 @@ if __name__ == "__main__":
         main()
     except BaseException:
         # Whatever went wrong, the channels must not be destroyed on the
-        # way out either. The traceback goes to standard error first.
-        import traceback
+        # way out either. The traceback goes to standard error first, if it
+        # can: a standard error that fails (a closed pipe) must not stop the
+        # exit. The exit is made inside this handler: the exception's
+        # traceback keeps main()'s frame, and with it the channel objects,
+        # alive only until the handler ends.
+        try:
+            import traceback
 
-        traceback.print_exc()
+            traceback.print_exc()
+        except BaseException:
+            pass
+        _exit_without_destroying_channels(1)
+    finally:
+        # main() never returns (it ends with os._exit); should it ever, the
+        # process still ends here, with os._exit.
         _exit_without_destroying_channels(1)

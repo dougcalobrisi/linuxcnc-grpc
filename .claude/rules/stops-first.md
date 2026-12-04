@@ -137,7 +137,9 @@ by `SIGSTOP` where it says so; raw output and scripts are not in the repository.
   changed is refused `STOP_OVERTOOK_COMMAND_MESSAGE` (`not_sent` true): at once while it waits,
   at the last check before the handler, in `_command` before its first message, and **at the
   helper hand-over** (`_admit_helper_message` compares the counter again, under the channel's
-  lock right before the request line is written, closing the gap after `_command`'s check);
+  lock, after the request line is serialized and right before it is written: this narrows the
+  gap after `_command`'s check to the write itself, it does not close it; a stop accepted in
+  that instant goes next, as the turn is already held);
   between two messages of `coolant`, `set_limit`, `override_config`, `program_options` the rest
   is not sent (`STOP_CUT_COMMAND_MESSAGE`, `not_sent` false, partial dispatch recorded).
   `program_open` is one binding call and is not cut. Measured: 3.5-6.2 % of one client's back-to-back feed overrides against another client's stop every 50 ms (8 of 198, 13 of 209, 7 of 198), 0.07 % against a jogging client (1 of about 1500, three runs), all overtaken and `not_sent`, none lost; 6000 jog start/stop pairs from two clients 0-2 ms apart (3000 with the lock free, 3000 with a third client streaming feed overrides): 0 inversions, X never left moving, the start refused in 300-319 of 1000 (978-993 with the third client); a burst of 25 commands: 11 refused each time (limit 14).

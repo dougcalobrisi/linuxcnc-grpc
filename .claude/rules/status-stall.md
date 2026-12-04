@@ -70,7 +70,27 @@ change anything here without measuring again.
   made from it is appended (LinuxCNC searches the whole file for the process's own line
   before it falls back, so position does not matter); only a `LOCAL` line is changed (for
   REMOTE and AUTO the field is a network timeout; such a buffer is logged as unprotected,
-  and an unprotected status buffer means no copy). 0.1 s: about three times the 36 ms
+  and an unprotected status buffer means no copy). A changed or added line must fit the
+  254 bytes LinuxCNC reads at once (`fgets(line, LINELEN, fp)` with `LINELEN` 255 in
+  `cms_cfg.cc`): it does not skip a longer line but reads it in pieces of 254 bytes, each a
+  line of its own (`read_pieces`; its `> LINELEN` check only prints an error, and
+  `separate_words`' 255 in `rcs_print.cc` is never reached). An own line LinuxCNC already
+  reads in pieces is not changed (the buffer is unprotected), and a piece other than the
+  last ending in a backslash, which LinuxCNC joins with the next read in a way not modelled,
+  means no copy (`has_a_piece_linuxcnc_joins`). Bytes, not characters:
+  LinuxCNC's limits are `strlen`, so every
+  length in `nml_file.py` (source lines in `config_lines`, so the read-back too, and the
+  changed and added lines) is `encoded_length`, the text encoded as the module reads and
+  writes the file (`NML_FILE_ENCODING` UTF-8 with `surrogateescape`); a 254-byte line with an
+  "é" is 254, not 253 (`TestLineLengthsAreCountedInBytes`). Lines end at a line feed only, as
+  LinuxCNC's `fgets` reads them (`cms_cfg.cc`, which strips nothing, so a `\r` stays in its
+  line and counts in its length): `file_lines`, never `str.splitlines` (which also breaks at
+  `\r`, `\x0b`, `\x0c`, `\x1c`-`\x1e`, U+0085, U+2028, U+2029), and the file is opened
+  with `newline=""` both ways so a CRLF file is copied byte for byte
+  (`TestLinesEndAtLineFeedsOnly`). A changed line that
+  would not fit has its white space between words reduced to single spaces; one that still
+  does not fit, or an added line that does not, leaves that buffer unprotected the same way
+  (`TestLinesLinuxCNCWouldSkipAsTooLong`). 0.1 s: about three times the 36 ms
   healthy maximum measured on the simulator (not on controller hardware: the docs tell
   operators to raise it if `status-unreadable` appears with the task running), and the
   longest single stall a stopped task can now cause (measured 0.10 s). `emcCommand` keeps
@@ -162,6 +182,12 @@ change anything here without measuring again.
     `serve()` raises `UnrecoverableConnectionError`, the CLI exits 1; stops still go out through a fresh helper). GETPID gives 0 for a
     process outside this PID namespace (a server in a container sharing IPC but not PIDs):
     `semaphore_holder` returns None, i.e. "cannot check".
+    For the error channel the holder can be any reader of the error buffer, not only the
+    task: a GUI that dies holding the error semaphore leaves it at 0 just
+    the same, and the server declares LinuxCNC gone although LinuxCNC still runs. A
+    supervised server restarted in `always` mode reads the error channel and declares it gone
+    again, after every restart, until LinuxCNC is restarted. Kept by decision (the semaphore
+    stays at 0, so the error buffer stays unreadable for every reader until then).
   - The cap: `MAX_CHANNELS_PER_STALL` (100) counts only attempts made under the backoff
     (`scheduled_attempts`). It declares LinuxCNC gone only where the holder cannot be
     checked (`holder_checkable` false: no semaphore value, or no holder pid), about 15

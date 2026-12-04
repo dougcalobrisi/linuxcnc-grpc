@@ -2920,6 +2920,38 @@ class TestChannelsAreNeverDestroyed:
 
         assert not (helper_stand_in.control_directory / "destroyed.log").exists()
 
+    def test_unexpected_failure_with_a_broken_standard_error_still_ends_hard(
+        self, helper_stand_in
+    ):
+        """
+        A request line that is not JSON fails outside every expected path,
+        and printing its traceback fails too (standard error is a pipe
+        nobody reads any more). The helper must still end with os._exit, not
+        unwind through Python's exit, which destroys its channel objects.
+        """
+        import subprocess
+
+        helper_program = subprocess.Popen(
+            [sys.executable, command_helper.HELPER_SCRIPT_PATH],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            helper_program.stderr.close()
+            ready_line = helper_program.stdout.readline()
+            assert b'"ready": true' in ready_line, ready_line
+            helper_program.stdin.write(b"this is not a request\n")
+            helper_program.stdin.flush()
+
+            exit_status = helper_program.wait(timeout=THREAD_WAIT_TIMEOUT)
+        finally:
+            if helper_program.poll() is None:
+                helper_program.kill()
+                helper_program.wait()
+
+        assert exit_status == 1
+        destroyed_log = helper_stand_in.control_directory / "destroyed.log"
+        assert not destroyed_log.exists(), destroyed_log.read_text()
+
     def test_every_channel_is_pinned_when_it_is_created(self, make_service, service_module):
         service = make_service()
 
@@ -3229,6 +3261,56 @@ class TestAdmissionAtTheHandOver:
         assert fresh == fresh_again != first
         assert not process_exists(first_process_id)
         assert channel.requests_handed_over == 3
+
+    def test_the_request_line_is_made_before_the_last_answer_of_the_gate(
+        self, make_channel, helper_stand_in, monkeypatch
+    ):
+        """
+        Between the gate's last answer and the write there is only the
+        write: a long line is not serialized in that gap.
+        """
+        import json as json_module
+
+        channel = make_channel()
+        events_in_order = []
+
+        def recording_gate():
+            events_in_order.append("gate")
+            return command_helper.ADMIT_THROUGH_CURRENT_HELPER, None
+
+        class RecordingJson:
+            def __getattr__(self, attribute_name):
+                return getattr(json_module, attribute_name)
+
+            def dumps(self, value, *positional, **keywords):
+                if isinstance(value, dict) and "method" in value:
+                    events_in_order.append("request line")
+                return json_module.dumps(value, *positional, **keywords)
+
+        channel.admission_gate = recording_gate
+        monkeypatch.setattr(command_helper, "json", RecordingJson())
+        channel.begin_command()
+        channel.mdi("G0 X1 " + "(a long comment) " * 10)
+
+        assert events_in_order[-1] == "gate"
+        assert "request line" in events_in_order
+        assert events_in_order.index("request line") < len(events_in_order) - 1
+        assert helper_stand_in.calls()[-1][0] == "mdi"
+
+    def test_a_refused_message_uses_no_request_id(self, make_channel, helper_stand_in):
+        channel = make_channel()
+        decision = [(command_helper.REFUSE, "refused at the gate")]
+        channel.admission_gate = lambda: decision[0]
+        first_request_id = channel._next_request_id
+
+        channel.begin_command()
+        with pytest.raises(CommandNotHandedOver, match="refused at the gate"):
+            channel.mode(2)
+        decision[0] = (command_helper.ADMIT_THROUGH_CURRENT_HELPER, None)
+        channel.mode(3)
+
+        assert channel._next_request_id == first_request_id + 1
+        assert helper_stand_in.calls() == [("mode", [3])]
 
 
 class TestStopThatFindsLinuxCNCGone:

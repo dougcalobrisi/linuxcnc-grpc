@@ -734,3 +734,60 @@ class TestGetMachineConfigRpc:
 
         mock_grpc_context.abort.assert_called_once()
         assert mock_grpc_context.abort.call_args[0][0] == grpc.StatusCode.INTERNAL
+
+    def test_the_nc_files_directory_is_resolved_without_the_state_lock(
+        self, make_service, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context, tmp_path
+    ):
+        """
+        Path.resolve() and os.stat() are file system calls that a slow or
+        hung mount can block; nothing may wait on I/O holding the state
+        lock. The answer is the same as before.
+        """
+        from linuxcnc_pb import linuxcnc_pb2
+
+        mock_linuxcnc_module.ini.return_value.find.side_effect = _lookup_from(MILL_INI_VALUES)
+        service = make_service(tmp_path)
+        resolve_directory = service._resolved_nc_files_dir
+        state_lock_held_while_resolving = []
+
+        def resolve_noting_the_lock():
+            state_lock_held_while_resolving.append(service._lock._is_owned())
+            return resolve_directory()
+
+        with patch.object(service, "_resolved_nc_files_dir", resolve_noting_the_lock):
+            config = service.GetMachineConfig(
+                linuxcnc_pb2.GetMachineConfigRequest(), mock_grpc_context
+            )
+
+        assert state_lock_held_while_resolving == [False]
+        assert config.nc_files_directory == str(tmp_path.resolve())
+        assert config.ini_readable is True
+        mock_grpc_context.abort.assert_not_called()
+
+    def test_a_refusal_in_cycle_is_not_turned_into_internal_by_the_directory(
+        self, make_service, mock_linuxcnc_module, mock_linuxcnc_stat, mock_grpc_context, tmp_path
+    ):
+        """
+        The directory is resolved before the passes, but a failure is only
+        reported where the answer is built, as before: a call refused because
+        the INI file was not read in cycle is still refused that way.
+        """
+        import errno
+
+        from linuxcnc_pb import linuxcnc_pb2
+
+        mock_linuxcnc_stat.task_state = mock_linuxcnc_module.STATE_ON
+        mock_linuxcnc_stat.interp_state = mock_linuxcnc_module.INTERP_READING
+        mock_linuxcnc_stat.inpos = False
+        mock_linuxcnc_stat.current_vel = 0.5
+        service = make_service(tmp_path)
+
+        def resolve_failing():
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(tmp_path))
+
+        with patch.object(service, "_resolved_nc_files_dir", resolve_failing):
+            service.GetMachineConfig(linuxcnc_pb2.GetMachineConfigRequest(), mock_grpc_context)
+
+        mock_linuxcnc_module.ini.assert_not_called()
+        mock_grpc_context.abort.assert_called_once()
+        assert mock_grpc_context.abort.call_args[0][0] == grpc.StatusCode.FAILED_PRECONDITION

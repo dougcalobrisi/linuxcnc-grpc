@@ -68,11 +68,25 @@ STATUS_BUFFER_NAME = "emcStatus"
 LOCAL_PROCESS_TYPE = "LOCAL"
 # The 0-based word of a P line that holds the timeout (cms.cc reads word[7]).
 PROCESS_LINE_TIMEOUT_WORD = 7
-# LinuxCNC's reader (cms_cfg.cc) skips a line shorter than this, and its
-# word splitter (separate_words in rcs_print.cc) refuses a longer one than
-# the maximum, so such a line is skipped too.
+# LinuxCNC's reader (cms_cfg.cc) skips a line shorter than this. It reads
+# with fgets(line, LINELEN, fp), LINELEN being 255 (emc/linuxcnc.h), so one
+# read returns at most 254 bytes: a longer line is read in pieces of that
+# many bytes, and each piece is a line of its own. Nothing is skipped for
+# being long (the length check after the read only prints an error, and
+# separate_words' limit in rcs_print.cc is never reached). Both are C string
+# lengths (strlen), so bytes, not characters: see encoded_length.
 MIN_CONFIG_LINE_LENGTH = 3
-MAX_CONFIG_LINE_LENGTH = 255
+MAX_CONFIG_LINE_LENGTH = 254
+# How this module reads and writes NML files: the bytes LinuxCNC sees are
+# the text encoded this way (a byte that is not UTF-8 round-trips as a
+# surrogate).
+NML_FILE_ENCODING = "utf-8"
+NML_FILE_ERRORS = "surrogateescape"
+# Lines end at a line feed only, as fgets reads them (cms_cfg.cc): every
+# other character, a carriage return included, is part of its line. The
+# file is opened with this newline argument so that Python does not turn
+# "\r\n" or a lone "\r" into "\n" on the way in or out.
+NML_FILE_NEWLINE = ""
 # The characters LinuxCNC splits words at (strtok in separate_words).
 _WORD_PATTERN = re.compile(r"[^ \t\r\n]+")
 # The copy's name inside its private directory.
@@ -103,35 +117,98 @@ def checked_status_read_timeout(timeout):
     return float(timeout)
 
 
+def encoded_length(text: str) -> int:
+    """
+    The length of text in bytes as written to (and read from) an NML file,
+    which is what LinuxCNC's limits count: a character like "é" is two.
+    """
+    return len(text.encode(NML_FILE_ENCODING, NML_FILE_ERRORS))
+
+
+def file_lines(nml_text: str) -> list[str]:
+    """
+    The lines of an NML text as LinuxCNC's fgets reads them, each with its
+    line ending: split at line feeds only. A carriage return, form feed,
+    vertical tab, U+0085, U+2028 and the like stay inside their line
+    (str.splitlines would break there, LinuxCNC does not). The lines joined
+    give the text back unchanged; a last line without a line feed stays so.
+    """
+    pieces = nml_text.split("\n")
+    lines = [piece + "\n" for piece in pieces[:-1]]
+    if pieces[-1]:
+        lines.append(pieces[-1])
+    return lines
+
+
+def read_pieces(line_text: str) -> list[str]:
+    """
+    One line of file_lines as LinuxCNC's fgets reads it: whole if it is at
+    most MAX_CONFIG_LINE_LENGTH bytes, line ending included, else in pieces
+    of that many bytes (the last one shorter), each read as a line of its
+    own. A piece may end inside a multibyte character; its bytes are kept
+    (as surrogates), so the pieces joined give the line back.
+    """
+    line_bytes = line_text.encode(NML_FILE_ENCODING, NML_FILE_ERRORS)
+    if len(line_bytes) <= MAX_CONFIG_LINE_LENGTH:
+        return [line_text]
+    return [
+        line_bytes[start:start + MAX_CONFIG_LINE_LENGTH].decode(NML_FILE_ENCODING, NML_FILE_ERRORS)
+        for start in range(0, len(line_bytes), MAX_CONFIG_LINE_LENGTH)
+    ]
+
+
+def has_a_piece_linuxcnc_joins(nml_text: str) -> bool:
+    """
+    True if a line is read in pieces (read_pieces) and a piece other than
+    the last ends in a backslash: LinuxCNC then reads on into the same
+    buffer, over the byte before the backslash, and what it makes of that
+    is not modelled here.
+    """
+    return any(
+        piece.endswith("\\")
+        for line_text in file_lines(nml_text)
+        for piece in read_pieces(line_text)[:-1]
+    )
+
+
 class ConfigLine(NamedTuple):
     """One line LinuxCNC's NML reader looks at."""
 
-    position: int  # index among all the file's lines
-    text: str  # with its line ending
+    position: int  # index among all the file's lines (file_lines)
+    text: str  # with its line ending, if it has one (a piece other than the last has none)
     words: list[str]
+    # False for a piece of a line LinuxCNC reads in pieces (read_pieces):
+    # such a line cannot be changed without changing how it is split.
+    whole_line: bool = True
 
 
 def config_lines(nml_text: str) -> Iterator[ConfigLine]:
     """
     The lines of an NML file that LinuxCNC's reader considers, in order.
 
-    As cms_cfg.cc (2.8 and 2.9): a line shorter than 3 characters, one that
-    starts with "#" or white space, one longer than 255 characters and one
-    with fewer than 4 words are skipped; words are separated by spaces,
-    tabs, carriage returns and line feeds. That reader joins a line with
-    the next only when the last character it read is a backslash; fgets
-    keeps the line feed, so a backslash before a line break does not
-    continue a line, and lines are not joined here either.
+    As cms_cfg.cc (2.8 and 2.9): lines end at line feeds only
+    (file_lines), and a line longer than 254 bytes is read in pieces, each
+    a line of its own (read_pieces); a line shorter than 3 bytes, one that
+    starts with "#" or white space and one with fewer than 4 words are
+    skipped (lengths are counted in bytes, as LinuxCNC's strlen does, see
+    encoded_length); words are separated by spaces, tabs, carriage returns
+    and line feeds. That reader joins a line with the next only when the
+    last character it read is a backslash; fgets keeps the line feed, so a
+    backslash before a line break does not continue a line. A piece of a
+    long line that ends in a backslash does: that is not modelled here
+    (has_a_piece_linuxcnc_joins), and lines are not joined.
     """
-    for position, line_text in enumerate(nml_text.splitlines(keepends=True)):
-        if len(line_text) < MIN_CONFIG_LINE_LENGTH or len(line_text) > MAX_CONFIG_LINE_LENGTH:
-            continue
-        if line_text[0] in "# \t\r\n":
-            continue
-        words = _WORD_PATTERN.findall(line_text)
-        if len(words) < 4:
-            continue
-        yield ConfigLine(position, line_text, words)
+    for position, line_text in enumerate(file_lines(nml_text)):
+        pieces = read_pieces(line_text)
+        for piece in pieces:
+            if encoded_length(piece) < MIN_CONFIG_LINE_LENGTH:
+                continue
+            if piece[0] in "# \t\r\n":
+                continue
+            words = _WORD_PATTERN.findall(piece)
+            if len(words) < 4:
+                continue
+            yield ConfigLine(position, piece, words, whole_line=len(pieces) == 1)
 
 
 def buffer_keys(nml_text: str) -> dict[str, int]:
@@ -197,6 +274,30 @@ class ShortenedNml(NamedTuple):
     unprotected: dict[str, str]
 
 
+def _with_timeout_word(found_line: ConfigLine, timeout: float) -> str | None:
+    """
+    The line with its timeout word set to ``timeout``, or None if LinuxCNC
+    would read the result in pieces (longer than MAX_CONFIG_LINE_LENGTH).
+
+    Only the timeout word changes, unless the new word makes the line too
+    long: then the words are joined by single spaces (LinuxCNC splits a
+    line into the same words either way) and the line ending is kept.
+    """
+    new_timeout_word = f"{timeout:g}"
+    word_spans = [match.span() for match in _WORD_PATTERN.finditer(found_line.text)]
+    start, end = word_spans[PROCESS_LINE_TIMEOUT_WORD]
+    new_line = found_line.text[:start] + new_timeout_word + found_line.text[end:]
+    if encoded_length(new_line) <= MAX_CONFIG_LINE_LENGTH:
+        return new_line
+    new_words = list(found_line.words)
+    new_words[PROCESS_LINE_TIMEOUT_WORD] = new_timeout_word
+    line_ending = found_line.text[len(found_line.text.rstrip("\r\n")):]
+    collapsed_line = " ".join(new_words) + line_ending
+    if encoded_length(collapsed_line) <= MAX_CONFIG_LINE_LENGTH:
+        return collapsed_line
+    return None
+
+
 def with_short_reader_timeouts(nml_text: str, timeout: float = DEFAULT_STATUS_READ_TIMEOUT) -> ShortenedNml:
     """
     The NML text with process xemc's read timeout for the status and error
@@ -212,12 +313,27 @@ def with_short_reader_timeouts(nml_text: str, timeout: float = DEFAULT_STATUS_RE
     process type is not LOCAL is left alone: its timeout is a network
     timeout, and the buffer is reported in ``unprotected``.
 
+    LinuxCNC reads a line longer than MAX_CONFIG_LINE_LENGTH bytes (encoded
+    as the file is written, see encoded_length) in pieces, each a line of
+    its own, so a changed line must fit. A changed own line that would be
+    too long has its white space between words reduced to single spaces; if
+    it is still too long, or an added line would be, the buffer keeps its
+    line and is reported in ``unprotected``. So is a buffer whose own line
+    LinuxCNC already reads in pieces: changing it would change the pieces.
+    A file with a piece LinuxCNC joins with the next read
+    (has_a_piece_linuxcnc_joins) is not copied at all (ValueError).
+
     Raises ValueError if the status buffer has no usable line at all (the
     linuxcnc module could not open its status channel with this file) or
     could not be protected, since a copy would then change nothing that
     matters.
     """
-    output_lines = nml_text.splitlines(keepends=True)
+    if has_a_piece_linuxcnc_joins(nml_text):
+        raise ValueError(
+            f"a line longer than the {MAX_CONFIG_LINE_LENGTH} bytes LinuxCNC reads at once "
+            "has a piece ending in a backslash, which LinuxCNC joins with the next read"
+        )
+    output_lines = file_lines(nml_text)
     added_lines: list[str] = []
     unprotected: dict[str, str] = {}
     for buffer_name in SHORTENED_TIMEOUT_BUFFERS:
@@ -236,29 +352,67 @@ def with_short_reader_timeouts(nml_text: str, timeout: float = DEFAULT_STATUS_RE
                 "where the timeout is a network timeout"
             )
             continue
+        too_long_reason = (
+            f"its P line would be longer than the {MAX_CONFIG_LINE_LENGTH} bytes "
+            f"LinuxCNC reads at once with the timeout {timeout:g} ({found_line.text.strip()!r})"
+        )
         if is_own_line:
-            word_spans = [match.span() for match in _WORD_PATTERN.finditer(found_line.text)]
-            start, end = word_spans[PROCESS_LINE_TIMEOUT_WORD]
-            output_lines[found_line.position] = (
-                found_line.text[:start] + f"{timeout:g}" + found_line.text[end:]
-            )
+            if not found_line.whole_line:
+                unprotected[buffer_name] = (
+                    f"its P line is longer than the {MAX_CONFIG_LINE_LENGTH} bytes LinuxCNC "
+                    f"reads at once, so LinuxCNC reads it in pieces ({found_line.text.strip()!r})"
+                )
+                continue
+            new_line = _with_timeout_word(found_line, timeout)
+            if new_line is None:
+                # Left as it is: LinuxCNC would read a longer line in
+                # pieces, and the timeout word could end up in another one.
+                unprotected[buffer_name] = too_long_reason
+                continue
+            output_lines[found_line.position] = new_line
         else:
             new_words = [words[0], LINUXCNC_MODULE_PROCESS_NAME, buffer_name] + words[3:]
             new_words[PROCESS_LINE_TIMEOUT_WORD] = f"{timeout:g}"
-            added_lines.append(" ".join(new_words) + "\n")
+            added_line = " ".join(new_words) + "\n"
+            if encoded_length(added_line) > MAX_CONFIG_LINE_LENGTH:
+                unprotected[buffer_name] = too_long_reason
+                continue
+            added_lines.append(added_line)
     if STATUS_BUFFER_NAME in unprotected:
         raise ValueError(
             f"the status buffer cannot be given a short timeout: {unprotected[STATUS_BUFFER_NAME]}"
         )
     if added_lines:
-        if output_lines and not output_lines[-1].endswith(("\n", "\r")):
-            output_lines[-1] += "\n"
-        output_lines.append(
+        added_block = [
             f"# Added by linuxcnc-grpc: process {LINUXCNC_MODULE_PROCESS_NAME}'s own lines, "
             "made from the line LinuxCNC would otherwise use\n"
-        )
-        output_lines.extend(added_lines)
-    return ShortenedNml("".join(output_lines), unprotected)
+        ] + added_lines
+        if output_lines and not output_lines[-1].endswith("\n"):
+            # Before a last line without a line ending, which stays as it
+            # is: a line feed added to it could make it too long for
+            # LinuxCNC. Where the added lines are does not matter.
+            output_lines[-1:-1] = added_block
+        else:
+            output_lines.extend(added_block)
+    shortened_text = "".join(output_lines)
+    # Read back as LinuxCNC reads it: every buffer not reported unprotected
+    # must now be read through xemc's own line with the short timeout.
+    for buffer_name in SHORTENED_TIMEOUT_BUFFERS:
+        if buffer_name in unprotected:
+            continue
+        resolved = resolved_process_line(shortened_text, LINUXCNC_MODULE_PROCESS_NAME, buffer_name)
+        if (
+            resolved is None
+            or not resolved[1]
+            or resolved[0].words[PROCESS_LINE_TIMEOUT_WORD] != f"{timeout:g}"
+        ):
+            if buffer_name == STATUS_BUFFER_NAME:
+                raise ValueError(
+                    "the status buffer cannot be given a short timeout: the copy's line for "
+                    "it is not read as intended"
+                )
+            unprotected[buffer_name] = "the copy's line for it is not read as intended"
+    return ShortenedNml(shortened_text, unprotected)
 
 
 def nml_files_named_in_ini(ini_path: str) -> list[str]:
@@ -380,7 +534,12 @@ def use_private_nml_file(
         try:
             if source_path is None:
                 raise ValueError(f"no NML file is named ({configured_path!r})")
-            with open(source_path, encoding="utf-8", errors="surrogateescape") as source_file:
+            with open(
+                source_path,
+                encoding=NML_FILE_ENCODING,
+                errors=NML_FILE_ERRORS,
+                newline=NML_FILE_NEWLINE,
+            ) as source_file:
                 source_text = source_file.read()
             shortened = with_short_reader_timeouts(source_text, timeout)
             new_private_file = _write_fresh_copy(source_path, shortened.text, timeout)
@@ -534,7 +693,13 @@ def _write_fresh_copy(source_path: str, text: str, timeout: float) -> PrivateNml
     copy_path = os.path.join(private_directory, PRIVATE_NML_FILE_NAME)
     try:
         file_descriptor = os.open(copy_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(file_descriptor, "w", encoding="utf-8", errors="surrogateescape") as copy_file:
+        with os.fdopen(
+            file_descriptor,
+            "w",
+            encoding=NML_FILE_ENCODING,
+            errors=NML_FILE_ERRORS,
+            newline=NML_FILE_NEWLINE,
+        ) as copy_file:
             copy_file.write(text)
     except BaseException:
         shutil.rmtree(private_directory, ignore_errors=True)
