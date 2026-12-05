@@ -34,7 +34,7 @@ jobs:
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
-          version: "0.13.10"
+          version: "0.13.13"
 
       - name: Set up Python
         run: uv python install 3.12
@@ -42,7 +42,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.25"
+          go-version: "1.26"
           cache: true
 
       - name: Set up Node.js
@@ -147,7 +147,7 @@ jobs:
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
-          version: "0.13.10"
+          version: "0.13.13"
 
       - name: Set up Python
         run: uv python install 3.12
@@ -173,7 +173,7 @@ jobs:
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
-          version: "0.13.10"
+          version: "0.13.13"
 
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
@@ -203,7 +203,7 @@ jobs:
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
-          version: "0.13.10"
+          version: "0.13.13"
 
       - name: Set up Python (for mock server)
         run: uv python install 3.12
@@ -237,7 +237,7 @@ jobs:
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
-          version: "0.13.10"
+          version: "0.13.13"
 
       - name: Set up Python (for mock server)
         run: uv python install 3.12
@@ -287,7 +287,7 @@ jobs:
       fail-fast: false
       matrix:
         # The minimum that go.mod declares, and the current stable release.
-        go-version: ["1.25", "stable"]
+        go-version: ["1.26", "stable"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -301,7 +301,7 @@ jobs:
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
-          version: "0.13.10"
+          version: "0.13.13"
 
       - name: Set up Python (for mock server)
         run: uv python install 3.12
@@ -326,7 +326,7 @@ jobs:
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
-          version: "0.13.10"
+          version: "0.13.13"
 
       - name: Set up Python
         run: uv python install 3.12
@@ -380,14 +380,14 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.25"
+          go-version: "1.26"
           cache: true
 
       - name: Install uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
-          version: "0.13.10"
+          version: "0.13.13"
 
       - name: Set up Python (for mock server)
         run: uv python install 3.12
@@ -454,7 +454,7 @@ jobs:
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
-          version: "0.13.10"
+          version: "0.13.13"
 
       - name: Set up Python (for mock server)
         run: uv python install 3.12
@@ -521,7 +521,7 @@ jobs:
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
-          version: "0.13.10"
+          version: "0.13.13"
 
       - name: Set up Python (for mock server)
         run: uv python install 3.12

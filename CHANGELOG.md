@@ -4,7 +4,11 @@ All notable changes to linuxcnc-grpc (the server and the Python, Go, Node.js and
 
 ## Unreleased
 
+### Upgrade notes
+- **The Go client needs Go 1.26 or newer** (it needed 1.25). Go 1.25 is no longer supported by the Go project, and `golang.org/x/net` 0.62.0, which fixes six advisories (HTTP/2 server: GO-2026-6603, GO-2026-6611, GO-2026-6612, GO-2026-6617; HTML parsing: GO-2026-6860, GO-2026-6866), requires 1.26. None of them is reachable from the client, but a program that also uses those parts of `x/net` gets the fixed version.
+
 ### Maintainer tooling
+- CI builds the docs with Hugo 0.171.0 and installs uv 0.13.13.
 - Rust lock files (`packages/rust`, `examples/rust`): tokio 1.53.3, anyhow 1.0.105, rustix 1.1.6 and serial_test 3.5.0 (which drops scc) for RustSec advisories, and futures-util 0.3.32, which no longer uses the unmaintained pin-utils. The lock files only pin the versions CI and the examples build with; the published crate's requirements are unchanged.
 
 ## 1.1.0-rc.2
