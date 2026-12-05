@@ -113,6 +113,15 @@ class TestFindBrokenLinks:
         _write_page(built_site, "faq/index.html", '<a href="#top">up</a><a href="../server/#TOP">server top</a>')
         assert link_checker.find_broken_links(built_site, BASE_URL) == []
 
+    def test_svg_use_of_top_needs_a_real_id(self, link_checker, built_site):
+        _write_page(built_site, "faq/index.html", '<svg><use href="#top"/></svg>')
+        assert link_checker.find_broken_links(built_site, BASE_URL) == [("faq/index.html", "#top", "no anchor #top")]
+
+    def test_a_page_whose_name_ends_in_index_html_keeps_its_own_url(self, link_checker, built_site):
+        _write_page(built_site, "searchindex.html", '<h2 id="intro">Intro</h2><a href="#intro">here</a>')
+        _write_page(built_site, "faq/index.html", '<a href="../searchindex.html#intro">search</a>')
+        assert link_checker.find_broken_links(built_site, BASE_URL) == []
+
     def test_an_alias_page_redirecting_to_a_missing_anchor_or_page_is_reported(self, link_checker, built_site):
         # Hugo's alias page: a canonical link and a meta refresh to the page's new address.
         alias_head = (
@@ -180,3 +189,25 @@ class TestMain:
         config_path.write_text('title = "Site"\n', encoding="utf-8")
         assert link_checker.main([str(built_site), "--hugo-config", str(config_path)]) == 1
         assert "sets no baseURL" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "config_text",
+        [
+            'baseURL = "https://example.org/docs/site/"\ntitle = "Site"\n',
+            "baseurl = 'https://example.org/docs/site/'  # comment\n",
+            'title = "Site"\nbaseURL = "https://example.org/docs/site/"\n[params]\n  baseURL = "https://other/"\n',
+        ],
+    )
+    def test_the_base_url_is_read_without_tomllib(self, link_checker, tmp_path, monkeypatch, config_text):
+        # Python 3.10 has no tomllib: the checker falls back to reading the top-level line.
+        monkeypatch.setitem(__import__("sys").modules, "tomllib", None)
+        config_path = tmp_path / "hugo.toml"
+        config_path.write_text(config_text, encoding="utf-8")
+        assert link_checker.base_url_from_hugo_config(config_path) == BASE_URL
+
+    def test_a_base_url_inside_a_table_does_not_count_without_tomllib(self, link_checker, tmp_path, monkeypatch):
+        monkeypatch.setitem(__import__("sys").modules, "tomllib", None)
+        config_path = tmp_path / "hugo.toml"
+        config_path.write_text('[params]\n  baseURL = "https://other/"\n', encoding="utf-8")
+        with pytest.raises(ValueError, match="sets no baseURL"):
+            link_checker.base_url_from_hugo_config(config_path)

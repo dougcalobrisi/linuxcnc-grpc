@@ -32,6 +32,7 @@ class _PageScanner(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.defined_ids = set()
+        # (target, kind): kind is "use" for an SVG <use> reference, "link" for everything else.
         self.references = []
 
     def handle_starttag(self, tag, attrs):
@@ -41,15 +42,15 @@ class _PageScanner(HTMLParser):
         if tag == "a" and attribute_values.get("name"):
             self.defined_ids.add(attribute_values["name"])
         if tag in ("a", "link") and attribute_values.get("href"):
-            self.references.append(attribute_values["href"])
+            self.references.append((attribute_values["href"], "link"))
         if tag == "use":
             use_target = attribute_values.get("href") or attribute_values.get("xlink:href")
             if use_target:
-                self.references.append(use_target)
+                self.references.append((use_target, "use"))
         if tag == "meta" and (attribute_values.get("http-equiv") or "").lower() == "refresh":
             refresh_match = _REFRESH_DESTINATION.match(attribute_values.get("content") or "")
             if refresh_match:
-                self.references.append(refresh_match.group(1))
+                self.references.append((refresh_match.group(1), "link"))
 
     # Self-closing tags (<use .../>, minified SVG) carry references too.
     handle_startendtag = handle_starttag
@@ -69,7 +70,8 @@ def _with_trailing_slash(url):
 
 def _page_url(site_root, html_path, base_url):
     relative_path = html_path.relative_to(site_root).as_posix()
-    if relative_path.endswith("index.html"):
+    # Only a file named exactly index.html is served at its directory's URL (not searchindex.html).
+    if relative_path == "index.html" or relative_path.endswith("/index.html"):
         relative_path = relative_path[: -len("index.html")]
     return urljoin(base_url, relative_path)
 
@@ -87,14 +89,15 @@ def _file_for_url_path(site_root, base_path, url_path):
     return candidate
 
 
-def _fragment_is_defined(fragment, target_file, scanned_files):
+def _fragment_is_defined(fragment, target_file, scanned_files, reference_kind):
     target_scan = scanned_files.get(target_file.resolve())
     if target_scan is None:
         return False
     if fragment in target_scan.defined_ids:
         return True
-    # Browsers scroll an HTML page to its top for #top (any case) even without such an id.
-    return target_file.suffix == ".html" and fragment.lower() == "top"
+    # Browsers scroll an HTML page to its top for #top (any case) even without such an id. An
+    # SVG <use> has no such implicit target: it needs a real id.
+    return reference_kind == "link" and target_file.suffix == ".html" and fragment.lower() == "top"
 
 
 def find_broken_links(site_root, base_url):
@@ -113,7 +116,7 @@ def find_broken_links(site_root, base_url):
     for html_path in html_files:
         page_url = _page_url(site_root, html_path, base_url)
         page_name = html_path.relative_to(site_root).as_posix()
-        for href in scanned_files[html_path.resolve()].references:
+        for href, reference_kind in scanned_files[html_path.resolve()].references:
             absolute_url = urlsplit(urljoin(page_url, href))
             if absolute_url.scheme not in ("http", "https"):
                 continue
@@ -129,14 +132,17 @@ def find_broken_links(site_root, base_url):
             fragment = unquote(absolute_url.fragment)
             if not fragment or target_file.suffix not in (".html", ".svg"):
                 continue
-            if not _fragment_is_defined(fragment, target_file, scanned_files):
+            if not _fragment_is_defined(fragment, target_file, scanned_files, reference_kind):
                 broken_links.append((page_name, href, f"no anchor #{fragment}"))
     return broken_links
 
 
 def base_url_from_hugo_config(config_path):
     """The baseURL of a Hugo TOML config file, so the check follows the site's own setting."""
-    import tomllib  # Python 3.11+; only needed with --hugo-config
+    try:
+        import tomllib  # Python 3.11+
+    except ModuleNotFoundError:
+        return _base_url_from_toml_text(Path(config_path).read_text(encoding="utf-8"), config_path)
 
     with open(config_path, "rb") as config_file:
         hugo_config = tomllib.load(config_file)
@@ -144,6 +150,23 @@ def base_url_from_hugo_config(config_path):
     for config_key, config_value in hugo_config.items():
         if config_key.lower() == "baseurl" and isinstance(config_value, str) and config_value:
             return config_value
+    raise ValueError(f"{config_path} sets no baseURL")
+
+
+# A top-level baseURL line: key in any case, a quoted value, an optional comment after it.
+_BASE_URL_LINE = re.compile(r"""^\s*baseurl\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$""", re.IGNORECASE)
+
+
+def _base_url_from_toml_text(config_text, config_path):
+    """baseURL without tomllib (Python 3.10): the first top-level baseURL line, before any table."""
+    for config_line in config_text.splitlines():
+        if config_line.lstrip().startswith("["):
+            break
+        base_url_match = _BASE_URL_LINE.match(config_line)
+        if base_url_match:
+            config_value = base_url_match.group(1) if base_url_match.group(1) is not None else base_url_match.group(2)
+            if config_value:
+                return config_value
     raise ValueError(f"{config_path} sets no baseURL")
 
 
