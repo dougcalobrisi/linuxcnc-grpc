@@ -2,7 +2,7 @@
 
 All notable changes to linuxcnc-grpc (the server and the Python, Go, Node.js and Rust clients) are listed here. Versions follow [semantic versioning](https://semver.org).
 
-## Unreleased
+## 1.1.0-rc.2
 
 ### Highlights
 - **Server and connection identity:** clients can tell which server process and which connection to LinuxCNC a status, a command serial or an error message came from.
