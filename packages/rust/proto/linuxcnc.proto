@@ -1040,4 +1040,13 @@ message ServerInfo {
   // (which makes the server stop, see the server guide). Opaque: compare it,
   // do not parse it.
   string connection_id = 7;
+  // Whether this server requires a token ('authorization: Bearer <token>'
+  // metadata) on every call but the health service's (--token-file). A
+  // client only sees true here when it sent the right token, since the
+  // call is refused with UNAUTHENTICATED otherwise. False from a server
+  // older than this field.
+  bool auth_required = 8;
+  // Whether this server's port is served with TLS (--tls-cert and
+  // --tls-key). False from a server older than this field.
+  bool tls = 9;
 }

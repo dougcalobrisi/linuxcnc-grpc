@@ -6543,7 +6543,16 @@ type ServerInfo struct {
 	// only as good as the server's own detection of a restarted LinuxCNC
 	// (which makes the server stop, see the server guide). Opaque: compare it,
 	// do not parse it.
-	ConnectionId  string `protobuf:"bytes,7,opt,name=connection_id,json=connectionId,proto3" json:"connection_id,omitempty"`
+	ConnectionId string `protobuf:"bytes,7,opt,name=connection_id,json=connectionId,proto3" json:"connection_id,omitempty"`
+	// Whether this server requires a token ('authorization: Bearer <token>'
+	// metadata) on every call but the health service's (--token-file). A
+	// client only sees true here when it sent the right token, since the
+	// call is refused with UNAUTHENTICATED otherwise. False from a server
+	// older than this field.
+	AuthRequired bool `protobuf:"varint,8,opt,name=auth_required,json=authRequired,proto3" json:"auth_required,omitempty"`
+	// Whether this server's port is served with TLS (--tls-cert and
+	// --tls-key). False from a server older than this field.
+	Tls           bool `protobuf:"varint,9,opt,name=tls,proto3" json:"tls,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6625,6 +6634,20 @@ func (x *ServerInfo) GetConnectionId() string {
 		return x.ConnectionId
 	}
 	return ""
+}
+
+func (x *ServerInfo) GetAuthRequired() bool {
+	if x != nil {
+		return x.AuthRequired
+	}
+	return false
+}
+
+func (x *ServerInfo) GetTls() bool {
+	if x != nil {
+		return x.Tls
+	}
+	return false
 }
 
 var File_linuxcnc_proto protoreflect.FileDescriptor
@@ -7107,7 +7130,7 @@ const file_linuxcnc_proto_rawDesc = "" +
 	"\x12nc_files_directory\x18\x19 \x01(\tR\x10ncFilesDirectory\x12-\n" +
 	"\x06joints\x18\x1e \x03(\v2\x15.linuxcnc.JointConfigR\x06joints\x12(\n" +
 	"\x04axes\x18\x1f \x03(\v2\x14.linuxcnc.AxisConfigR\x04axes\"\x16\n" +
-	"\x14GetServerInfoRequest\"\xb1\x02\n" +
+	"\x14GetServerInfoRequest\"\xe8\x02\n" +
 	"\n" +
 	"ServerInfo\x12%\n" +
 	"\x0eserver_version\x18\x01 \x01(\tR\rserverVersion\x12-\n" +
@@ -7116,7 +7139,9 @@ const file_linuxcnc_proto_rawDesc = "" +
 	"\x12error_channel_mode\x18\x04 \x01(\tR\x10errorChannelMode\x12&\n" +
 	"\x0fstops_not_taken\x18\x05 \x01(\x05R\rstopsNotTaken\x12'\n" +
 	"\x0fserver_instance\x18\x06 \x01(\tR\x0eserverInstance\x12#\n" +
-	"\rconnection_id\x18\a \x01(\tR\fconnectionId*w\n" +
+	"\rconnection_id\x18\a \x01(\tR\fconnectionId\x12#\n" +
+	"\rauth_required\x18\b \x01(\bR\fauthRequired\x12\x10\n" +
+	"\x03tls\x18\t \x01(\bR\x03tls*w\n" +
 	"\vInterpState\x12\x1c\n" +
 	"\x18INTERP_STATE_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vINTERP_IDLE\x10\x01\x12\x12\n" +

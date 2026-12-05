@@ -14,6 +14,7 @@ Example:
 
 import argparse
 import logging
+import os
 import signal
 import time
 import sys
@@ -31,6 +32,16 @@ from .call_budget import (
     new_command_pool,
     new_general_pool,
     worker_budget,
+)
+from .auth import (
+    TOKEN_ENVIRONMENT_VARIABLE,
+    TOKEN_FILE_ENVIRONMENT_VARIABLE,
+    CredentialFileError,
+    TokenInterceptor,
+    check_token,
+    is_loopback_host,
+    server_credentials,
+    token_from_settings,
 )
 from .health_service import HealthServicer
 from .linuxcnc_service import MAX_UPLOAD_SIZE, LinuxCNCServiceServicer
@@ -120,6 +131,8 @@ def create_server(
     on_unrecoverable: Callable[[str], None] | None = None,
     command_helper: bool = True,
     status_read_timeout: float | None = DEFAULT_STATUS_READ_TIMEOUT,
+    token: str | None = None,
+    tls_credentials: grpc.ServerCredentials | None = None,
 ) -> grpc.Server:
     """
     Create and configure the gRPC server.
@@ -163,6 +176,11 @@ def create_server(
             file sets it). None uses LinuxCNC's own NML file unchanged: a
             task stopped while it holds the status buffer then stalls the
             whole server for that file's timeout (10 s in the stock file)
+        token: If given, every call but the health service's must carry
+            the metadata 'authorization: Bearer <token>' and is refused with
+            UNAUTHENTICATED otherwise (see auth.TokenInterceptor)
+        tls_credentials: If given, the port is bound with TLS
+            (auth.server_credentials); otherwise it is plain TCP
 
     Returns:
         Configured gRPC server (not yet started), with the port bound.
@@ -178,6 +196,10 @@ def create_server(
     """
     # Refused before anything is built (see nml_file for the range).
     status_read_timeout = checked_status_read_timeout(status_read_timeout)
+    if token is not None:
+        # None is the only way to run without one: an empty or unusable
+        # token is an error, never open access.
+        check_token(token, "create_server's token")
     budget = worker_budget(max_workers)
     logger.info(
         f"{max_workers} worker threads: up to {budget.health_watchers} health watchers and "
@@ -187,16 +209,25 @@ def create_server(
     )
     command_pool = new_command_pool(budget.command_workers)
     general_pool = new_general_pool(max_workers)
+    # gRPC takes the executor from the handler the whole pipeline returns.
+    # The token check comes first: an accepted call gets the router's
+    # handler unchanged (SendCommand in the command pool), and a refused one
+    # a handler of its own in the general pool, so it never takes a command
+    # pool thread a stop could need (auth.TokenInterceptor).
+    interceptors = [TokenInterceptor(token)] if token is not None else []
+    interceptors += [
+        CommandPoolRouter(command_pool),
+        _RequestLoggingInterceptor(),
+        LongLivedCallBudget(budget.long_lived_calls),
+    ]
     server = grpc.server(
         general_pool,
-        # The router first: gRPC takes the executor from the handler the
-        # whole pipeline returns.
-        interceptors=[
-            CommandPoolRouter(command_pool),
-            _RequestLoggingInterceptor(),
-            LongLivedCallBudget(budget.long_lived_calls),
-        ],
+        interceptors=interceptors,
         options=[
+            # No second process on the same port: with gRPC's default
+            # SO_REUSEPORT on Linux, a server started with a token could bind
+            # beside an old one without it, which would keep taking calls.
+            ('grpc.so_reuseport', 0),
             ('grpc.keepalive_time_ms', 30000),
             ('grpc.keepalive_timeout_ms', 10000),
             # Headroom above the 10 MB upload cap, so a too-large or near-limit upload reaches
@@ -251,6 +282,8 @@ def create_server(
             command_helper=command_helper,
             status_read_timeout=status_read_timeout,
             max_concurrent_commands=budget.commands,
+            auth_required=token is not None,
+            tls=tls_credentials is not None,
         )
         linuxcnc_pb2_grpc.add_LinuxCNCServiceServicer_to_server(linuxcnc_servicer, server)
         hal_servicer = HalServiceServicer()
@@ -338,7 +371,10 @@ def create_server(
         # nothing on it), so the port is only taken once nothing else can
         # fail. A bad address or a port in use fails here, and the cleanup
         # below stops what was built.
-        server.add_insecure_port(address)
+        if tls_credentials is not None:
+            server.add_secure_port(address, tls_credentials)
+        else:
+            server.add_insecure_port(address)
     except BaseException:
         # No server will be returned, so nothing else would ever stop the
         # LinuxCNC servicer's background threads (an error reader that
@@ -373,6 +409,8 @@ def serve(
     require_linuxcnc: bool = False,
     command_helper: bool = True,
     status_read_timeout: float | None = DEFAULT_STATUS_READ_TIMEOUT,
+    token: str | None = None,
+    tls_credentials: grpc.ServerCredentials | None = None,
 ):
     """
     Start the gRPC server and run until interrupted.
@@ -389,6 +427,8 @@ def serve(
             create_server)
         status_read_timeout: Seconds a status or error read waits, or None
             for LinuxCNC's own NML file (see create_server)
+        token: The token every call must carry, or None (see create_server)
+        tls_credentials: TLS for the port, or None (see create_server)
 
     Raises:
         UnrecoverableConnectionError: after stopping the server, if this
@@ -441,13 +481,20 @@ def serve(
             on_unrecoverable=record_unrecoverable_error,
             command_helper=command_helper,
             status_read_timeout=status_read_timeout,
+            token=token,
+            tls_credentials=tls_credentials,
         )
 
         server.start()
         logger.info("=" * 60)
         logger.info("LinuxCNC + HAL gRPC Server")
         logger.info("=" * 60)
-        logger.info(f"Listening on {host}:{port}")
+        logger.info(
+            f"Listening on {host}:{port} (token: {'required' if token else 'none'}, "
+            f"TLS: {'on' if tls_credentials is not None else 'off'})"
+        )
+        for security_warning in security_warnings(host, bool(token), tls_credentials is not None):
+            logger.warning(security_warning)
         logger.info("")
         logger.info("Services available:")
         logger.info("  - LinuxCNCService (linuxcnc.proto)")
@@ -508,6 +555,26 @@ def serve(
         raise UnrecoverableConnectionError(
             f"This process must be restarted: {unrecoverable_errors[0]}"
         )
+
+
+def security_warnings(host: str, token_required: bool, tls_on: bool) -> list[str]:
+    """What the startup log warns about this bind's security (none on loopback)."""
+    if is_loopback_host(host):
+        return []
+    warnings = []
+    if not token_required:
+        warnings.append(
+            f"NO TOKEN: anyone who can reach {host} can command this machine, move it "
+            "included. Give --token-file (and --tls-cert/--tls-key), or bind 127.0.0.1 "
+            "and use an SSH tunnel"
+        )
+    if not tls_on:
+        warnings.append(
+            "NO TLS: commands, files and status"
+            + (", and the token," if token_required else "")
+            + " cross the network in clear text. Give --tls-cert and --tls-key"
+        )
+    return warnings
 
 
 def parse_status_read_timeout(value: str) -> float | None:
@@ -599,6 +666,31 @@ def main():
         ),
     )
     parser.add_argument(
+        "--token-file",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Require every call (but health checks) to carry this file's token as "
+            "'authorization: Bearer <token>' metadata. The file must belong to this user "
+            "or root, be private (chmod 600), and hold at least 32 printable characters "
+            f"(e.g. `openssl rand -hex 32`). Default: ${TOKEN_FILE_ENVIRONMENT_VARIABLE}; "
+            f"or give the token itself in ${TOKEN_ENVIRONMENT_VARIABLE} (not both); "
+            "otherwise no token"
+        ),
+    )
+    parser.add_argument(
+        "--tls-cert",
+        default=None,
+        metavar="PATH",
+        help="PEM certificate chain; with --tls-key, the port is served with TLS",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default=None,
+        metavar="PATH",
+        help="PEM private key for --tls-cert (private, like the token file)",
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Enable debug logging"
@@ -610,6 +702,28 @@ def main():
         logging.getLogger().setLevel(logging.DEBUG)
         logger.debug("Debug logging enabled")
 
+    if (args.tls_cert is None) != (args.tls_key is None):
+        parser.error("--tls-cert and --tls-key go together")
+    # An empty path is refused, never taken as "no TLS" or "no token".
+    for option_name, option_value in (
+        ("--tls-cert", args.tls_cert), ("--tls-key", args.tls_key),
+        ("--token-file", args.token_file),
+    ):
+        if option_value is not None and not option_value.strip():
+            parser.error(f"{option_name} needs a path; it was given an empty one")
+    try:
+        token = token_from_settings(args.token_file, os.environ)
+        # Not passed on to the command helper or any other child process.
+        os.environ.pop(TOKEN_ENVIRONMENT_VARIABLE, None)
+        tls_credentials = (
+            server_credentials(args.tls_cert, args.tls_key)
+            if args.tls_cert is not None else None
+        )
+    except CredentialFileError as credential_error:
+        # Exit status 2, as for a bad option: restarting will not help.
+        logger.error(f"Cannot start: {credential_error}")
+        sys.exit(2)
+
     try:
         serve(
             host=args.host,
@@ -619,6 +733,8 @@ def main():
             require_linuxcnc=args.require_linuxcnc,
             command_helper=not args.in_process_commands,
             status_read_timeout=args.status_read_timeout,
+            token=token,
+            tls_credentials=tls_credentials,
         )
     except Exception as e:
         logger.error(f"Server error: {e}")

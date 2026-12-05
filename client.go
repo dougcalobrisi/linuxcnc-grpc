@@ -26,10 +26,14 @@ package linuxcnc
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
+	"os"
+	"strings"
 
 	pb "github.com/dougcalobrisi/linuxcnc-grpc/packages/go"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -524,6 +528,81 @@ func NewClient(address string, opts ...grpc.DialOption) (*Client, error) {
 		LinuxCNC: pb.NewLinuxCNCServiceClient(conn),
 		HAL:      pb.NewHalServiceClient(conn),
 	}, nil
+}
+
+// bearerToken sends "authorization: Bearer <token>" with every call.
+type bearerToken struct {
+	token string
+}
+
+func (b bearerToken) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
+	return map[string]string{"authorization": "Bearer " + b.token}, nil
+}
+
+// RequireTransportSecurity is false so a token also works over plain TCP
+// (an SSH tunnel, or a server bound to 127.0.0.1); on a network, use TLS too.
+func (b bearerToken) RequireTransportSecurity() bool {
+	return false
+}
+
+// WithToken sends the server's token (linuxcnc-grpc --token-file) with every call.
+// It sets no transport: NewClient uses plain TCP only when given no options at all,
+// so pass a transport option with it (WithTLS, or insecure credentials), or use
+// DialOptions, which builds both.
+func WithToken(token string) grpc.DialOption {
+	return grpc.WithPerRPCCredentials(bearerToken{token: token})
+}
+
+// ReadTokenFile reads a token file as the server does: its content without
+// surrounding whitespace.
+func ReadTokenFile(path string) (string, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	token := strings.TrimSpace(string(content))
+	if token == "" {
+		return "", fmt.Errorf("the token file %s is empty", path)
+	}
+	return token, nil
+}
+
+// WithTLS connects with TLS, trusting the CA certificates in caFile (PEM),
+// for a server started with --tls-cert and --tls-key. An empty caFile uses
+// the system's trusted CAs.
+func WithTLS(caFile string) (grpc.DialOption, error) {
+	if caFile == "" {
+		return grpc.WithTransportCredentials(credentials.NewClientTLSFromCert(nil, "")), nil
+	}
+	pem, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("no PEM certificate in %s", caFile)
+	}
+	return grpc.WithTransportCredentials(credentials.NewClientTLSFromCert(pool, "")), nil
+}
+
+// DialOptions builds the options for NewClient: TLS when useTLS is true
+// (trusting caFile, or the system's CAs when it is empty), plain TCP
+// otherwise, and the token when it is not empty.
+func DialOptions(token string, useTLS bool, caFile string) ([]grpc.DialOption, error) {
+	var opts []grpc.DialOption
+	if useTLS {
+		tlsOption, err := WithTLS(caFile)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, tlsOption)
+	} else {
+		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}
+	if token != "" {
+		opts = append(opts, WithToken(token))
+	}
+	return opts, nil
 }
 
 // Close closes the underlying gRPC connection.

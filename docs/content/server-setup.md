@@ -31,12 +31,14 @@ This installs both the gRPC server and the Python client library.
 
 The server can be started before or after LinuxCNC. If LinuxCNC is not running yet, the server waits for it and answers `UNAVAILABLE` until it has connected.
 
-> **The server has no authentication and no TLS.** Anyone who can reach its
-> port can command the machine (motion, spindle, programs, E-stop reset) and
-> read, upload and delete files in its NC files directory. Bind it to
-> `127.0.0.1` and reach it from other machines through an SSH tunnel, or bind
-> it to a LAN address only on a trusted, isolated machine network. Without
-> `--host` it listens on all interfaces (`0.0.0.0`). See
+> **By default the server has no authentication and no TLS.** Anyone who can
+> reach its port can command the machine (motion, spindle, programs, E-stop
+> reset) and read, upload and delete files in its NC files directory. Bind it
+> to `127.0.0.1` and reach it from other machines through an SSH tunnel, or
+> start it with a token and TLS (`--token-file`, `--tls-cert`, `--tls-key`) to
+> reach it over the network, or bind it to a LAN address without them only on
+> a trusted, isolated machine network. Without `--host` it listens on all
+> interfaces (`0.0.0.0`). See
 > [Security Considerations](server.md#security-considerations).
 
 ```bash
@@ -49,7 +51,7 @@ linuxcnc-grpc --host 127.0.0.1 --port 50051
 
 `--host 127.0.0.1` makes the server listen only on the LinuxCNC machine
 itself. A client on another machine connects through an SSH tunnel, which
-supplies the authentication and encryption the server lacks:
+supplies authentication and encryption:
 
 ```bash
 # On the client machine; then point the client at localhost:50051

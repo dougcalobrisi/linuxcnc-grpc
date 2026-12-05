@@ -5,14 +5,17 @@ weight: 30
 
 The linuxcnc-grpc server runs on your LinuxCNC machine and exposes both LinuxCNCService and HalService over gRPC.
 
-> **Security warning: the server has no authentication and no TLS.**
+> **Security warning: by default the server has no authentication and no TLS.**
 > Anyone who can reach the port can command the machine: jog it, start the
 > spindle, run or upload a program.
 >
-> - **Preferred:** bind to localhost with `--host 127.0.0.1` and reach it from
->   other machines through an SSH tunnel
+> - **On a network:** start it with a token and TLS (`--token-file`,
+>   `--tls-cert`, `--tls-key`), so only clients that hold the token can call
+>   it and nothing crosses the network in clear text.
+> - **Or:** bind to localhost with `--host 127.0.0.1` and reach it from other
+>   machines through an SSH tunnel
 >   (`ssh -N -L 50051:127.0.0.1:50051 user@cnc-machine`).
-> - **Otherwise:** only use `--host 0.0.0.0` on a trusted, isolated LAN.
+> - **Without either,** only use `--host 0.0.0.0` on a trusted, isolated LAN.
 >   Never expose the port to the internet or to a shared network.
 >
 > The examples below use `--host 0.0.0.0` for brevity, and it is the default.
@@ -75,6 +78,8 @@ python -m linuxcnc_grpc.server --host 0.0.0.0 --port 50051
 | `--require-linuxcnc` | off | Exit with an error if LinuxCNC is not running at startup, as versions up to 1.0 did. See [Starting before LinuxCNC](#starting-before-linuxcnc) |
 | `--status-read-timeout SECONDS\|off` | 0.1 | How long a read of LinuxCNC's status or error buffer waits for the buffer's lock: 0.01 to 3600 seconds, or `off`, which uses LinuxCNC's own NML file unchanged, as 1.0 did. See [A task stopped while it holds the status](#a-task-stopped-while-it-holds-the-status) |
 | `--in-process-commands` | off | Send commands to LinuxCNC from the server's own process, as versions up to 1.0 did, instead of from its command helper process. See [A LinuxCNC task that does not respond](#a-linuxcnc-task-that-does-not-respond) |
+| `--token-file PATH` | `$LINUXCNC_GRPC_TOKEN_FILE`, else none (or the token itself in `$LINUXCNC_GRPC_TOKEN`) | Require every call but the health service's to carry this file's token as `authorization: Bearer <token>` metadata. See [Token](#token) |
+| `--tls-cert PATH`, `--tls-key PATH` | none | Serve the port with TLS (PEM certificate chain and private key, given together). See [TLS](#tls) |
 | `--debug` | off | Enable debug logging |
 
 ## Auto-Start with LinuxCNC
@@ -1005,9 +1010,10 @@ On a healthy simulator: the medians of 100 commands, the previous release and th
   tell a stop from any other command there; the pool runs calls in the order
   they came, and a command refused over the limit still takes a thread for the
   moment its refusal takes. A client that sends commands faster than they are
-  refused (the server has no authentication) queues them ahead of every stop.
-  Bind the server to `127.0.0.1` or a trusted network (see
-  [Security Considerations](#security-considerations)). If the installed gRPC
+  refused queues them ahead of every stop. With a [token](#token), a client
+  without it is turned away without its request being waited for, so only clients that
+  hold the token can do this; without one, bind the server to `127.0.0.1` or a
+  trusted network (see [Security Considerations](#security-considerations)). If the installed gRPC
   ignored the pool a handler names, `SendCommand` would share the general pool;
   the server logs an error the first time it sees that.
 - **LinuxCNC 2.9 or newer** is required (see [Requirements](#requirements)).
@@ -1079,12 +1085,96 @@ Path traversal outside this directory is rejected — filenames like `../../etc/
 
 ## Security Considerations
 
-The server has **no authentication and no encryption**. Every RPC is open to
-anyone who can connect to the port, and that includes motion, spindle, program
-and file-upload commands. The default bind address is `0.0.0.0` (all
-interfaces), so decide deliberately where it listens.
+By default the server has **no authentication and no encryption**. Every RPC
+is open to anyone who can connect to the port, and that includes motion,
+spindle, program and file-upload commands. The default bind address is
+`0.0.0.0` (all interfaces), so decide deliberately where it listens. There
+are three ways to run it, from safest to least safe:
 
-### Recommended: localhost plus an SSH tunnel
+1. **A token and TLS** ([Token](#token), [TLS](#tls)): reachable over the
+   network, only by clients that hold the token, and encrypted.
+2. **Localhost plus an SSH tunnel**: SSH supplies the authentication and
+   encryption.
+3. **A trusted, isolated LAN with neither**: anyone on that network can move
+   the machine.
+
+When the server is bound to anything but a loopback address, it logs a
+warning at startup for a missing token and for missing TLS.
+
+### Token
+
+```bash
+sudo install -d -m 0755 /etc/linuxcnc-grpc
+sudo install -m 600 -o cnc -g cnc /dev/null /etc/linuxcnc-grpc/token   # cnc: the server's user
+openssl rand -hex 32 | sudo tee /etc/linuxcnc-grpc/token >/dev/null
+linuxcnc-grpc --host 0.0.0.0 --token-file /etc/linuxcnc-grpc/token
+```
+
+- Every call except those of the health service (`grpc.health.v1`, so
+  probes keep working) must carry the metadata
+  `authorization: Bearer <token>`. Any other call is refused with
+  `UNAUTHENTICATED` and the trailing metadata
+  `linuxcnc-grpc-reason: unauthenticated` without its request being waited for or parsed. The
+  token is compared in constant time.
+- The file is read once, at startup. It must be a regular file owned by the
+  server's user or root, with no access for group or others (`chmod 600`),
+  at least 32 printable ASCII characters without spaces, and reached without
+  a symbolic link through directories other users cannot change. Anything
+  else (also more than 1024 characters, or a token variable that is set but
+  empty) stops the server with exit status 2. To change the token, change the
+  file and restart the server.
+- `LINUXCNC_GRPC_TOKEN_FILE` can name the file instead of the option.
+- `LINUXCNC_GRPC_TOKEN` can hold the token itself instead of a file, for a
+  container or a server started by hand. Don't type it on a command line,
+  where shell history keeps it: read it without echo
+  (`read -rs LINUXCNC_GRPC_TOKEN && export LINUXCNC_GRPC_TOKEN`) or set it in
+  the container's secret settings. A process's environment is readable only
+  by its user and root, and the server removes the variable from its own
+  environment once read, so its child processes do not get it. Use one or
+  the other: both is an error. Don't put it in a systemd unit's
+  `Environment=` line (unit files are world-readable); use the file there.
+  There is no option that takes the token itself: command lines show in `ps`.
+- The token is never logged. Refused calls are logged at most once a minute
+  per client address, and 20 times a minute in all.
+- **Without TLS, the token crosses the network in clear text**, like every
+  command. Use TLS with it on any network you do not fully trust.
+- Stops: a call without the token is turned away by an interceptor before
+  its request is read, in a moment, so a flood of `SendCommand` calls from a
+  client without the token cannot queue ahead of an authorised stop (see
+  [What the server cannot do](#what-the-server-cannot-do)). A client with the
+  token can still do that.
+- `GetServerInfo.auth_required` is true on a server with a token (a client
+  only sees it after sending the right one).
+
+### TLS
+
+```bash
+cd /etc/linuxcnc-grpc
+# A small CA, once; keep ca.key off the machine or private.
+sudo openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=linuxcnc-grpc CA" \
+    -keyout ca.key -out ca.pem
+# The server's certificate, for the names and addresses clients use.
+sudo openssl req -newkey rsa:2048 -nodes -subj "/CN=cnc-machine" -keyout server.key -out server.csr
+echo "subjectAltName=DNS:cnc-machine,DNS:cnc-machine.local,IP:192.168.1.50" | sudo tee san.cnf
+sudo openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 825 \
+    -extfile san.cnf -out server.pem
+sudo chown cnc:cnc server.key && sudo chmod 600 server.key ca.key
+linuxcnc-grpc --host 0.0.0.0 --token-file token --tls-cert server.pem --tls-key server.key
+```
+
+- Clients trust `ca.pem` (copy it to them; it is not secret) and connect by
+  a name or address in the certificate's `subjectAltName`.
+- `--tls-cert` and `--tls-key` go together. The key must be private like the
+  token file and unencrypted. A key that does not match the certificate, or
+  a file that holds no PEM certificate or key, stops the server with exit
+  status 2.
+- Client certificates (mutual TLS) are not supported.
+- `GetServerInfo.tls` is true on a server with TLS.
+
+Connecting with a token and TLS is shown for each language in
+[Getting Started](getting-started.md#connecting-with-a-token-and-tls).
+
+### Localhost plus an SSH tunnel
 
 Bind the server to localhost on the LinuxCNC machine:
 
@@ -1099,46 +1189,24 @@ Then open a tunnel from each client machine and point the client at
 ssh -N -L 50051:127.0.0.1:50051 user@cnc-machine
 ```
 
-SSH supplies the authentication and encryption the server lacks, and no
-firewall port needs opening.
+SSH supplies the authentication and encryption, and no firewall port needs
+opening. Any program on the server machine can still reach the port; add a
+token if that matters.
 
 ### Trusted LAN only
 
-Binding to `0.0.0.0` or a LAN address is acceptable only on a network where
-you trust every device, such as an isolated machine network. In that case the
-insecure connection is suitable for:
+Binding to `0.0.0.0` or a LAN address without a token is acceptable only on
+a network where you trust every device, such as an isolated machine
+network. Never expose such a port to the internet or to a shared network.
 
-- Local development
-- Trusted private networks
-- Testing and evaluation
+### What the token and TLS do not protect
 
-### Production Security
-
-For production use on untrusted networks:
-
-1. **Use TLS** - gRPC supports TLS encryption. Configure your server with certificates.
-2. **Use a VPN** - Run LinuxCNC on a private network accessible only via VPN.
-3. **Firewall rules** - Restrict access to known client IPs.
-4. **Authentication** - Implement gRPC interceptors for authentication.
-
-### TLS Configuration (Advanced)
-
-To enable TLS, modify the server code or use a gRPC proxy like Envoy:
-
-```python
-# Example TLS configuration (requires code modification)
-import grpc
-
-with open('server.key', 'rb') as f:
-    private_key = f.read()
-with open('server.crt', 'rb') as f:
-    certificate_chain = f.read()
-
-server_credentials = grpc.ssl_server_credentials(
-    [(private_key, certificate_chain)]
-)
-server.add_secure_port('[::]:50051', server_credentials)
-```
+- **Everyone with the token has every RPC.** There are no roles: a token
+  that can read the status can also move the machine.
+- **Programs on the machine itself** that can read the token file, or run as
+  the server's user, are not kept out.
+- **The physical E-stop** stays the only stop that does not depend on
+  software.
 
 ## Command and Error Semantics
 
@@ -1791,8 +1859,8 @@ The server uses two thread pools:
   `SendCommand`, and it runs calls in the order they came. A command refused
   over the limit still holds a thread for the moment its refusal takes. A
   client that sends `SendCommand` calls faster than they are refused queues
-  them ahead of every stop (the server has no authentication; see
-  [Security Considerations](#security-considerations)). The command pool needs
+  them ahead of every stop (with a [token](#token), only a client that holds
+  it can; see [Security Considerations](#security-considerations)). The command pool needs
   gRPC to honour the thread pool a handler names (grpcio 1.76 does); if it did
   not, `SendCommand` would share the general pool, and the server logs an
   error the first time it sees that.

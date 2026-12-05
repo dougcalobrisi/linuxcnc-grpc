@@ -81,6 +81,13 @@ Try again after a short pause. `StreamStatus` does not end: it sends nothing
 meanwhile. `WaitComplete` keeps waiting (see [WaitComplete](#waitcomplete)).
 A 1.0 server sends no such entry.
 
+**On a server started with `--token-file`**, every call except the health
+service's that does not carry the metadata `authorization: Bearer <token>`
+(or carries a wrong token) fails with `UNAUTHENTICATED` and the entry
+`linuxcnc-grpc-reason: unauthenticated`, without the server waiting for or parsing the request
+(see [Security Considerations](server.md#security-considerations)). Nothing
+of such a call reaches LinuxCNC.
+
 **`GetMachineConfig` while the server has not read LinuxCNC's INI file**
 because the machine has been in cycle since the server connected fails with
 `FAILED_PRECONDITION` and the entry
@@ -1265,6 +1272,8 @@ rpc GetServerInfo(GetServerInfoRequest) returns (ServerInfo)
 | `stops_not_taken` | int32 | How many stops the server wrote that no good status read has shown taken (their send returned with `acknowledged` false or unset), plus each stop lost with the command helper (counting 1 until a stop written after it has been taken). 0 when every one has been shown taken. While it is above 0, commands that are not stops are held and then refused (see [Stops](#stops)). A reconnect to the same LinuxCNC keeps it; should a reconnect (rare, see [When the server finds its LinuxCNC gone](server.md#when-the-server-finds-its-linuxcnc-gone)) find an echo serial that went backwards (a LinuxCNC that started again), it is cleared |
 | `server_instance` | string | A random value made when the server starts (one per server object; the `linuxcnc-grpc` command runs one per process). A different value means a different server. Opaque: compare it, do not parse it |
 | `connection_id` | string | The server's current connection to LinuxCNC; empty while it is not connected and once it has found LinuxCNC gone. The same value is set on statuses, error messages and command responses. See [Telling servers and connections apart](#telling-servers-and-connections-apart) |
+| `auth_required` | bool | The server requires a token (`--token-file`). A client sees `true` only after sending the right token; without it the call is refused with `UNAUTHENTICATED`. False from an older server |
+| `tls` | bool | The server's port is served with TLS (`--tls-cert`, `--tls-key`). False from an older server |
 
 **Behavior:**
 

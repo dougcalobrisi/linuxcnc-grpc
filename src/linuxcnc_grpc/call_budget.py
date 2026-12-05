@@ -26,8 +26,10 @@ What this does not bound. The executor runs calls in the order they arrive,
 and the router cannot tell a stop from any other SendCommand: it runs before
 the request is read. A command refused over the limit still needs a command
 pool thread for the moment its handler takes to refuse it. So a client that
-sends SendCommand calls faster than they are refused (the server has no
-authentication) can fill the command pool's queue, and a stop sent then
+sends SendCommand calls faster than they are refused can fill the command
+pool's queue (without --token-file any client can; with it, only one that
+holds the token, since auth.TokenInterceptor refuses the others in the
+general pool), and a stop sent then
 waits behind them before its handler runs. The general pool's unary calls
 other than WaitComplete are not counted either. Those that read LinuxCNC's
 status (GetStatus, GetMachineConfig, ResolveFile) take the servicer's state
