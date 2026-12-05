@@ -1,6 +1,6 @@
 [package]
 name = "linuxcnc-grpc"
-version = "1.1.0-rc.2"
+version = "1.1.0"
 edition = "2021"
 description = "Rust gRPC client for LinuxCNC machine control and HAL"
 license = "MIT"
