@@ -1,7 +1,7 @@
 ---
 paths:
   - "examples/**"
-  - "docs/content/examples.md"
+  - "docs/content/guides/examples.md"
 ---
 
 **`examples/`** - Client examples in all supported languages:

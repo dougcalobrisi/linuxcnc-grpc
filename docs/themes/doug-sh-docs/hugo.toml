@@ -1,0 +1,18 @@
+# Defaults for a site that uses this theme component. The site's own hugo.toml overrides them.
+
+[module.hugoVersion]
+  min = "0.158.0"   # hugo-book v0.16.0's minimum
+
+# The strip across the top of every page (layouts/_partials/docs/inject/body.html).
+# Set params.ParentSite = false in a site to turn it off.
+[params.ParentSite]
+  name = "doug.sh"
+  url = "https://doug.sh/"
+
+  [[params.ParentSite.links]]
+    name = "Posts"
+    url = "https://doug.sh/posts/"
+
+  [[params.ParentSite.links]]
+    name = "Projects"
+    url = "https://doug.sh/projects/"

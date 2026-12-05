@@ -10,7 +10,8 @@ paths:
   - "tests/test_server_options.py"
   - "tests/test_command_helper.py"
   - "scripts/wait-for-linuxcnc.py"
-  - "docs/content/server.md"
+  - "docs/content/server/**"
+  - "docs/content/guides/stops.md"
 ---
 
 **Starting without LinuxCNC** (all measured on the 2.9 sim; do not "simplify" or extend any
@@ -42,9 +43,12 @@ of this without re-measuring):
   LinuxCNC is back. Retrying for ever would keep the server up and `NOT_SERVING` where no
   supervisor restarts it. It is three attempts and not one in case the failure was something
   else. A failed start of the command helper (`CommandNotHandedOver` from `_connect`, which
-  starts the helper before it tries anything in-process) is not counted: only the helper's
-  own process tried to connect, so this one is not poisoned; the thread logs a warning and
-  probes again. The thread then logs an error, calls `on_unrecoverable(error_text)` (a constructor
+  starts the helper before it tries anything in-process) is not counted against those three:
+  only the helper's own process tried to connect, so this one is not poisoned; the thread
+  logs a warning and probes again. Such failures have their own limit,
+  `MAX_HELPER_START_FAILURES_AFTER_GOOD_PROBE` (10) in a row, after which the thread gives up
+  the same way (a helper that can never start would otherwise keep the server `NOT_SERVING`
+  for ever). The thread then logs an error, calls `on_unrecoverable(error_text)` (a constructor
   argument; called once, from the waiting thread, without the lock) and ends; the servicer
   stays disconnected. `_report_unrecoverable` reads the stop flag right before the call and
   logs only after it, so it says nothing once it has seen `close()`. Nothing makes `close()`

@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html lang="en-us">
+  <head>
+    <title>{{ .Permalink }}</title>
+    <link rel="canonical" href="{{ .Permalink }}">
+    <meta charset="utf-8">
+    <meta name="robots" content="noindex">
+    {{/* Hugo's own alias page drops the #fragment; this one keeps it when JavaScript runs. */}}
+    <script>location.replace({{ .Permalink }} + location.hash);</script>
+    <meta http-equiv="refresh" content="0; url={{ .Permalink }}">
+  </head>
+</html>

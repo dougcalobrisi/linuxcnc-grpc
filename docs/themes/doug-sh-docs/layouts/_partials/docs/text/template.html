@@ -1,0 +1,22 @@
+{{/*
+  Override of hugo-book v0.16.0's partial, fixing the bug fixed upstream in commit 0e850a3
+  (issue #836). Returns rendered string from template and context.
+  Usage: partial "docs/text/template" (dict "Template" "param={{ . }}" "Context" "Input")
+
+  v0.16.0 keys the resource cache on .Path, which this dict does not have, so every page
+  got the first page's edit link. Upstream hashes the whole dict with jsonify, but that
+  serialises the Page and Site in .Context and makes Hugo warn about the deprecated
+  .Page.IsNode. The key here is the template plus the file path and the page path from
+  .Context (links/edit passes Path and Page, links/commit passes Page), so it differs
+  per page.
+*/}}
+{{- $cacheKey := .Template -}}
+{{- if reflect.IsMap .Context -}}
+  {{- with .Context.Path -}}{{- $cacheKey = printf "%s|%s" $cacheKey . -}}{{- end -}}
+  {{- with .Context.Page -}}{{- $cacheKey = printf "%s|%s" $cacheKey .Path -}}{{- end -}}
+{{- else -}}
+  {{- $cacheKey = printf "%s|%v" $cacheKey .Context -}}
+{{- end -}}
+{{- $checksum := $cacheKey | crypto.SHA1 | printf "book-template-%s" -}}
+{{- $template := resources.FromString $checksum .Template | resources.ExecuteAsTemplate "target" .Context -}}
+{{- return $template.Content -}}

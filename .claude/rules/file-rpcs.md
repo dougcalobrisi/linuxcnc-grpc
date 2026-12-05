@@ -5,7 +5,7 @@ paths:
   - "tests/test_linuxcnc_service.py"
   - "tests/test_e2e.py"
   - "proto/linuxcnc.proto"
-  - "docs/content/api-reference.md"
+  - "docs/content/api-reference/files.md"
 ---
 
 **File Management RPCs**: `UploadFile`, `ListFiles`, `DeleteFile`, `ReadFile` and `ResolveFile` provide remote file

@@ -14,7 +14,7 @@ paths:
   - "**/package-lock.json"
   - "**/Cargo.lock"
   - "**/go.sum"
-  - "docs/content/getting-started.md"
+  - "docs/content/get-started/client-quickstart.md"
   - "examples/go/README.md"
 ---
 
@@ -145,7 +145,7 @@ check fails if it changes. Run the generator afterwards and check nothing genera
   and every grpc release with the security fixes of 2026 is newer than that, so the minimum
   was raised from 1.24. The `go` line is what users must have: raise it only when a
   dependency demands it, together with CI's `go-version` (three places in `ci.yml`), the
-  changelog (Upgrade notes), `examples/go/README.md` and `docs/content/getting-started.md`.
+  changelog (Upgrade notes), `examples/go/README.md` and `docs/content/get-started/client-quickstart.md`.
   No `toolchain` line.
 - Update Go modules with `go get <module>@<version>` then `go mod tidy`, in the root and in
   `examples/go`, never `go get -u`. grpc is at the latest patch of the lowest minor series

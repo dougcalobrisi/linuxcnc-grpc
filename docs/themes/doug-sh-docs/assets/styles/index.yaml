@@ -1,0 +1,13 @@
+# Declares the order of CSS files. A copy of hugo-book v0.16.0's list with doug-sh-docs.css
+# added before the site's own custom.css; compare it with the theme's list when updating hugo-book.
+- normalize.css
+- variables.css
+- utils.css
+- book.css
+- markdown.css
+- shortcodes.css
+- print.css
+- themes.css
+- doug-sh-docs.css
+- doug-sh-docs-code.css
+- custom.css

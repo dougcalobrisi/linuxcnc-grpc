@@ -250,7 +250,10 @@ change anything here without measuring again.
   (GetStatus at most 0.104 s, 30 waits all correct, one new channel per hold, the
   status readable again 1 to 45 ms after `SIGCONT`). With holds
   shorter than 10 s the old server only stalls (the read completes when the task runs
-  again), which is why those runs show no reconnect.
+  again), which is why those runs show no reconnect. Over the fixed server's runs together
+  (the 20 hits of 6 and 8 s, the six 15 s holds, the 60 s one): StreamStatus gaps as long as
+  the hold (6.0-6.1 s, 8.0-8.1 s, 15.1 s, 60.1 s); a StreamErrors message posted after the
+  stop arrived within 0.06 s.
 - **The e2e tests.** `TestE2EStatusBufferHeldByStoppedTask` finds a
   natural hit by stop/check cycles (at most `HUNT_SECONDS`, 60 s; at 1.5 % a hit comes within
   a few seconds) and checks the RPCs during and after it; `TestE2EUnresponsiveTask` now

@@ -46,6 +46,22 @@ by `SIGSTOP` where it says so; raw output and scripts are not in the repository.
   call ahead of it returned; 0 inversions in 3000 jog start/stop pairs with the lock free and
   in 3000 with a third client busy; the E-stop behind a blocked command in effect 190-290 ms
   after SIGCONT. With stops first: the E-stop's helper call began within 2 ms of the blocked call's answer in every run (task continued at 2 s and at 8 s, three runs each, also behind coolant's first message); its RPC answered when its own call returned, at 2.2 s and 8.2 s, acknowledged true once the task ran.
+  The scenarios in full (task frozen by `SIGSTOP`, three runs each, times from the scenario's
+  first command; "before" is the server without stops first, run the same way; written
+  before / now, answered before / now): E-stop at 0.2 s behind a mode change blocked from 0,
+  task continued at 2 s: 2.06 / 2.05-2.07 s (when the mode change returned), 2.25 / 2.17-2.19
+  s; the same, continued at 8 s: 5.01 / 5.02-5.03 s (8.09 s in one run), 8.17 / 8.20-8.22 s;
+  E-stop at 1.0 s behind a blocked mode change and two queued commands, continued at 8 s:
+  8.11 s (5.01-8.12) / 5.02 s, 8.24 / 8.19-8.26 s; E-stop at 0.5 s while `coolant` waits on its
+  first message, continued at 8 s: 8.12 / 5.01-5.02 s (when mist returned, flood not sent),
+  8.26 / 8.13-8.23 s; task running with the error queue full (E-stop, six jog stops at 0.3 s,
+  5 s each in E-stop, a second E-stop at 1.0 s): second E-stop written 25.35 s (15.33-25.35)
+  / 1.005 s, at once, because the server read the error queue (its default without a GUI),
+  answered 25.48 / 1.13-1.15 s; `SIGTERM` to the server at 1.2 s, E-stop behind a blocked
+  command, continued at 8 s: 5.04 / about 5.03 s (during the shutdown), `UNAVAILABLE` at
+  6.36 s / 6.0-6.3 s. Every answer "now" `acknowledged` true, except `UNAVAILABLE`. The
+  commands queued behind the blocked one were refused when the E-stop arrived; `coolant`
+  sent its first message and not its second.
 - **A stop's way to the writer reads no status and waits for no state lock.** Inventory, produced by
   `TestStopsNeedNoStatus` (six stops x helper alive, dead, after `close()`, LinuxCNC gone;
   the state lock held by another thread and every poll blocked; a recording lock and poll
@@ -142,7 +158,10 @@ by `SIGSTOP` where it says so; raw output and scripts are not in the repository.
   that instant goes next, as the turn is already held);
   between two messages of `coolant`, `set_limit`, `override_config`, `program_options` the rest
   is not sent (`STOP_CUT_COMMAND_MESSAGE`, `not_sent` false, partial dispatch recorded).
-  `program_open` is one binding call and is not cut. Measured: 3.5-6.2 % of one client's back-to-back feed overrides against another client's stop every 50 ms (8 of 198, 13 of 209, 7 of 198), 0.07 % against a jogging client (1 of about 1500, three runs), all overtaken and `not_sent`, none lost; 6000 jog start/stop pairs from two clients 0-2 ms apart (3000 with the lock free, 3000 with a third client streaming feed overrides): 0 inversions, X never left moving, the start refused in 300-319 of 1000 (978-993 with the third client); a burst of 25 commands: 11 refused each time (limit 14).
+  `program_open` is one binding call and is not cut. Why refuse: with stops first and nothing
+  refused, a jog start that was waiting when another client's jog stop arrived was written
+  after the stop and left the axis moving in 995-1000 of 1000 pairs while a third client kept
+  the server busy. Measured: 3.5-6.2 % of one client's back-to-back feed overrides against another client's stop every 50 ms (8 of 198, 13 of 209, 7 of 198), 0.07 % against a jogging client (1 of about 1500, three runs), all overtaken and `not_sent`, none lost; 6000 jog start/stop pairs from two clients 0-2 ms apart (3000 with the lock free, 3000 with a third client streaming feed overrides): 0 inversions, X never left moving, the start refused in 300-319 of 1000 (978-993 with the third client); a burst of 25 commands: 11 refused each time (limit 14).
 - **Rule: the hold (written stops only).** After a stop's call returns, `_send_holding_the_turn`
   records it **before the turn passes**: `stop_written(serial, taken=False)` (an `_UntakenStop`
   in write order; `serial` None when the status cannot judge it, which holds nothing), or
@@ -195,7 +214,9 @@ by `SIGSTOP` where it says so; raw output and scripts are not in the repository.
   fill the pool and its queue. **The general pool** (`n` threads):
   health watchers `min(4, (n - SHORT_CALL_WORKERS_LEFT) // 2)`, streams and WaitComplete the
   rest of `n - SHORT_CALL_WORKERS_LEFT` (2): (0, 0, 4, 2) at 1 worker, (4, 4, 5, 3) at 10,
-  (4, 26, 16, 14) at 32. `LongLivedCallBudget`, an interceptor, refuses a stream or WaitComplete
+  (4, 26, 16, 14) at 32. The default of 32 general workers: measured, 32 instead of 10 made no
+  difference to the server's idle memory or start-up time (threads start when needed).
+  `LongLivedCallBudget`, an interceptor, refuses a stream or WaitComplete
   beyond its share with `RESOURCE_EXHAUSTED` and counts health `Watch` without refusing it (the
   health servicer's own limit answers `UNIMPLEMENTED` first). It counts inside the handler (an
   interceptor runs on gRPC's serving thread before the call has a worker, and can only choose a
@@ -307,7 +328,14 @@ by `SIGSTOP` where it says so; raw output and scripts are not in the repository.
   override 31.2 (31.4 without it). Again with the look before the kill
   (5 runs): helper SIGSTOPped before it read, E-stop written 0.82-0.84 s after it was sent;
   medians of two runs of 100 each, E-stop 217 and 215 ms, abort 88 and 81, jog stop 28.4 and
-  30.4, mode change 59 and 57, feed override 30.0 and 30.5.
+  30.4, mode change 59 and 57, feed override 30.0 and 30.5. Against the previous release (healthy
+  sim, 100 commands each, previous release / this one, run one after the other, twice,
+  measured before stops were written by their own call): E-stop 121/118 then 122/122 ms (the E-stop
+  median moves between about 110 and 200 ms from run to run with either), abort 76/73 then
+  74/72, jog stop 27/31, mode change 51/52 then 51/53, feed override 28/29 then 29/30. With
+  stops written by their own call, 100 each: E-stop 216 ms (moves between about 110 and 230 ms
+  from run to run; the RPC now answers when its call returns), abort 82, jog stop 28.5, mode
+  change 57, feed override 31.
 - **A stop's `acknowledged` is opportunistic.** After its turn, a stop's RPC only tries the state
   lock (`_task_has_echoed(..., wait_for_the_lock=False)`); taken, `acknowledged` is unset and the
   RPC returns, so a status read holding the lock cannot keep command threads that other stops

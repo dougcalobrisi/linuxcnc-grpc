@@ -59,7 +59,11 @@ the server cannot hide its reading from the GUI; never claim it can.
   a missing section, an unreadable INI, a `find` that returns no string, no `ini_filename`. Nothing in it raises: a connect must not fail over the INI. The decision
   is logged at INFO in one line naming the value and the mode, plus "pass --error-channel
   on-demand if this display reads LinuxCNC's error messages itself" when it chose
-  `always`.
+  `always`. Measured with `auto` (2.9.4 sim, no `StreamErrors` client): `DISPLAY = headless`,
+  60 refused MDI lines at 1/s then 60 back to back: `always` chosen, no stall, every line
+  answered within 0.16 s; `DISPLAY = axis` with nothing reading, 30 back to back: `on-demand`
+  chosen, lines 26-30 each stalled 5 s (as `on-demand`); `DISPLAY = axis` with a stand-in that
+  polls like AXIS, 60 at 1/s then 60 back to back: no stall, the stand-in received all 120.
 - **Provisional `always` after a connect in cycle.** With no INI settings (the machine was in
   cycle at the connect) `auto` is decided as `always` and one WARNING line says it is for now,
   why, and that `--error-channel on-demand` avoids it. When the deferred read is made

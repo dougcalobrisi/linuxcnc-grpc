@@ -74,7 +74,7 @@ def command_limit(max_workers: int) -> int:
     it is sent, up to about 5 seconds per message for a LinuxCNC task that
     does not answer). They leave STOP_WORKERS_RESERVED of the pool's threads
     to stops: 14 with the default 32 workers (a pool of 16), 3 with 10, and
-    2 with 8 or fewer (a pool of 4).
+    2 with 9 or fewer (a pool of 4).
     """
     return worker_budget(max_workers).commands
 

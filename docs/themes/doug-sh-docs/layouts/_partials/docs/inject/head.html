@@ -1,0 +1,25 @@
+{{/* Moved anchors. A page lists the ids it no longer has under movedAnchors in its front
+     matter, each with where that section is now: a site path ("guides/commands/#waitcomplete")
+     or an id on the same page ("#new-id"). A link to a moved id goes on to its new place.
+     The same targets are listed as hidden links, so a link checker sees them too. */}}
+{{- with .Params.movedAnchors }}
+  {{- $moves := dict }}
+  {{- range $oldId, $newPlace := . }}
+    {{- $target := cond (hasPrefix $newPlace "#") $newPlace ($newPlace | relURL) }}
+    {{- $moves = merge $moves (dict $oldId $target) }}
+  {{- end }}
+<script>
+  (function () {
+    var moves = {{ $moves }};
+    function followMovedAnchor() {
+      var anchorId = decodeURIComponent(location.hash.slice(1)).toLowerCase();
+      if (!anchorId || document.getElementById(anchorId) || !Object.prototype.hasOwnProperty.call(moves, anchorId)) {
+        return;
+      }
+      location.replace(moves[anchorId]);
+    }
+    document.addEventListener("DOMContentLoaded", followMovedAnchor);
+    window.addEventListener("hashchange", followMovedAnchor);
+  })();
+</script>
+{{- end }}

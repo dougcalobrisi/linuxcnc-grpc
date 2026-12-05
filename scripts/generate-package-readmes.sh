@@ -10,6 +10,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 REPO_URL="https://github.com/dougcalobrisi/linuxcnc-grpc"
 BLOB_URL="$REPO_URL/blob/main"
+DOCS_URL="https://doug.sh/docs/linuxcnc-grpc/"
 
 README="$PROJECT_ROOT/README.md"
 
@@ -18,9 +19,9 @@ get_badges() {
     sed -n '/^\[!\[/p' "$README"
 }
 
-# Extract the intro paragraph and Why gRPC section
+# Extract the intro, from the "gRPC interface" line up to the "Running the server" heading
 get_intro() {
-    sed -n '/^gRPC interface/,/^## Running the Server/{ /^## Running the Server/d; p; }' "$README"
+    sed -n '/^gRPC interface/,/^## Running the server/{ /^## Running the server/d; p; }' "$README"
 }
 
 # Common tail for all package READMEs
@@ -34,11 +35,11 @@ write_tail() {
 See the [examples directory]($BLOB_URL/examples/$examples_dir) for complete $lang_name examples:
 
 - \`get_status\` — Poll machine status
-- \`stream_status\` — Real-time status streaming
-- \`jog_axis\` — Jog axes with keyboard
+- \`stream_status\` — Live status streaming
+- \`jog_axis\` — Incremental and continuous jog demo
 - \`mdi_command\` — Execute G-code via MDI
 - \`hal_query\` — Query HAL pins/signals
-- \`upload_file\` — Upload, list, delete G-code files
+- \`upload_file\` — Upload and list G-code files (deletes only with \`--cleanup\`)
 
 ## Services
 
@@ -47,16 +48,15 @@ See the [examples directory]($BLOB_URL/examples/$examples_dir) for complete $lan
 
 ## Documentation
 
-See the [full documentation]($BLOB_URL/docs) for server setup, API reference, and tutorials.
+See the [full documentation]($DOCS_URL) for server setup, API reference, and tutorials.
 
 ## Safety Warning
 
-This package communicates with a gRPC server that controls real CNC machinery. Ensure proper safety measures:
+This package communicates with a gRPC server that controls real CNC machinery. The server has no authentication and no TLS: anyone who can reach its port can command the machine. Ensure proper safety measures:
 
-- Use only on trusted networks
-- Implement authentication in production (gRPC supports TLS/mTLS)
+- Bind the server to \`127.0.0.1\` and connect through an SSH tunnel (\`ssh -N -L 127.0.0.1:50051:127.0.0.1:50051 user@cnc-machine\`), or use it only on a trusted LAN
 - Never leave machines unattended during remote operation
-- Verify E-stop and safety systems are functional
+- The machine needs a physical, hardware E-stop: the server must never be the only way to stop it. Verify the E-stop and safety systems are functional
 
 ## License
 
@@ -105,6 +105,8 @@ EOF
 Add to `Cargo.toml`:
 
 > [crates.io](https://crates.io/crates/linuxcnc-grpc)
+
+The crate generates its code at build time, so `protoc` (the Protocol Buffers compiler) must be on the `PATH`: `sudo apt install protobuf-compiler` on Debian or Ubuntu, `brew install protobuf` on macOS.
 
 EOF
     # Extract the Rust toml block
