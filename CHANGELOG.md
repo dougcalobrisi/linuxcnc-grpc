@@ -2,6 +2,11 @@
 
 All notable changes to linuxcnc-grpc (the server and the Python, Go, Node.js and Rust clients) are listed here. Versions follow [semantic versioning](https://semver.org).
 
+## Unreleased
+
+### Maintainer tooling
+- Rust lock files (`packages/rust`, `examples/rust`): tokio 1.53.3, anyhow 1.0.105, rustix 1.1.6 and serial_test 3.5.0 (which drops scc) for RustSec advisories, and futures-util 0.3.32, which no longer uses the unmaintained pin-utils. The lock files only pin the versions CI and the examples build with; the published crate's requirements are unchanged.
+
 ## 1.1.0-rc.2
 
 ### Highlights
