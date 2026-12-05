@@ -622,7 +622,10 @@ export interface GetValueResponse {
   type: HalType;
 }
 
-/** Response for component_exists/component_ready/pin_has_writer */
+/**
+ * Not used: no RPC returns it. Kept because removing it would break client
+ * code that refers to the type.
+ */
 export interface BoolResponse {
   serial: number;
   success: boolean;
