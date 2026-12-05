@@ -38,6 +38,7 @@ from .auth import (
     TOKEN_FILE_ENVIRONMENT_VARIABLE,
     CredentialFileError,
     TokenInterceptor,
+    check_token,
     is_loopback_host,
     server_credentials,
     token_from_settings,
@@ -195,6 +196,10 @@ def create_server(
     """
     # Refused before anything is built (see nml_file for the range).
     status_read_timeout = checked_status_read_timeout(status_read_timeout)
+    if token is not None:
+        # None is the only way to run without one: an empty or unusable
+        # token is an error, never open access.
+        check_token(token, "create_server's token")
     budget = worker_budget(max_workers)
     logger.info(
         f"{max_workers} worker threads: up to {budget.health_watchers} health watchers and "
@@ -209,7 +214,7 @@ def create_server(
     # handler unchanged (SendCommand in the command pool), and a refused one
     # a handler of its own in the general pool, so it never takes a command
     # pool thread a stop could need (auth.TokenInterceptor).
-    interceptors = [TokenInterceptor(token)] if token else []
+    interceptors = [TokenInterceptor(token)] if token is not None else []
     interceptors += [
         CommandPoolRouter(command_pool),
         _RequestLoggingInterceptor(),
@@ -277,7 +282,7 @@ def create_server(
             command_helper=command_helper,
             status_read_timeout=status_read_timeout,
             max_concurrent_commands=budget.commands,
-            auth_required=bool(token),
+            auth_required=token is not None,
             tls=tls_credentials is not None,
         )
         linuxcnc_pb2_grpc.add_LinuxCNCServiceServicer_to_server(linuxcnc_servicer, server)

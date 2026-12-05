@@ -181,7 +181,10 @@ by `SIGSTOP` where it says so; raw output and scripts are not in the repository.
 - **Two clients streaming stops** (what `stops_not_taken` counts):
   Measured, two clients each sending a stop every 20 ms for 3 s to a frozen task, three runs: 258-268 stops, every one written once the task ran and answered `acknowledged` true; the echo reached the last stop 6.8-7.2 s after `SIGCONT` (one write at a time). `stops_not_taken` stayed 0 throughout: it counts only stops whose call has returned with the echo behind, and while the task was frozen no call had returned (the first was in LinuxCNC's wait), and afterwards each was taken by the time its call returned. Stops waiting for their turn are not counted; they are ahead of every command by priority instead.
 - **The worker budget** (`call_budget.py`). Two executors. **The command pool**:
-  `SendCommand` alone, sent there by `CommandPoolRouter` (the first interceptor: gRPC takes
+  `SendCommand` alone, sent there by `CommandPoolRouter` (the first interceptor, or the second
+  behind `auth.TokenInterceptor` when the server has a token, which hands an accepted call's
+  handler on unchanged and gives a refused one a handler naming no pool, so a tokenless
+  `SendCommand` never takes a command pool thread: gRPC takes
   the executor from the handler the whole pipeline returns, through the behaviour's
   `experimental_thread_pool` attribute, read by `_select_thread_pool_for_behavior` in
   grpc/_server.py; the behaviour is wrapped in a plain function because a bound method cannot

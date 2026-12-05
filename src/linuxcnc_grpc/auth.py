@@ -45,6 +45,7 @@ import os
 import re
 import ssl
 import stat
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -276,15 +277,34 @@ def server_credentials(certificate_path: str, key_path: str) -> grpc.ServerCrede
     The pair is checked first: gRPC itself would only fail to bind."""
     key = read_tls_key_file(key_path)
     certificate_chain = read_certificate_file(certificate_path)
-    try:
-        ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(
-            certificate_path, key_path
-        )
-    except (ssl.SSLError, OSError) as exc:
-        raise CredentialFileError(
-            f"{key_path} and {certificate_path} cannot be used together: {exc}"
-        ) from exc
+    check_key_matches_certificate(key, certificate_chain, key_path, certificate_path)
     return grpc.ssl_server_credentials([(key, certificate_chain)])
+
+
+def check_key_matches_certificate(
+    key: bytes, certificate_chain: bytes, key_path, certificate_path
+) -> None:
+    """Check the very bytes gRPC will be given (not the files again, which may
+    have changed): Python's ssl only loads from files, so they go into a
+    private temporary directory for the check and are removed with it."""
+    with tempfile.TemporaryDirectory(prefix="linuxcnc-grpc-tls-") as private_directory:
+        os.chmod(private_directory, 0o700)
+        snapshot_key = os.path.join(private_directory, "server.key")
+        snapshot_certificate = os.path.join(private_directory, "server.pem")
+        for snapshot_path, content in ((snapshot_key, key), (snapshot_certificate, certificate_chain)):
+            descriptor = os.open(snapshot_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(descriptor, content)
+            finally:
+                os.close(descriptor)
+        try:
+            ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(
+                snapshot_certificate, snapshot_key
+            )
+        except (ssl.SSLError, OSError) as exc:
+            raise CredentialFileError(
+                f"{key_path} and {certificate_path} cannot be used together: {exc}"
+            ) from exc
 
 
 def bearer_token_from(invocation_metadata) -> str | None:
