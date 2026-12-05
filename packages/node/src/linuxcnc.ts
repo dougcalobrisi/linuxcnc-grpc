@@ -1530,12 +1530,15 @@ export interface CommandResponse {
    * turned out to belong to another LinuxCNC than the one that took the
    * command, and for a command written by a command helper process that has
    * not been checked against the server's connection. Such a helper opens
-   * whatever LinuxCNC runs at that moment. In practice only a stop is written
-   * that way, by a helper started for it (after the server found LinuxCNC
-   * gone, or when the previous helper had ended) or one started since the
-   * server last checked LinuxCNC's shared memory; before any other command
-   * is written the server checks the helper it will use. See
-   * ServerInfo.connection_id for what equal and different values mean.
+   * whatever LinuxCNC runs at that moment. Mostly that is a stop, written by
+   * a helper started for it (after the server found LinuxCNC gone, or when
+   * the previous helper had ended) or one started since the server last
+   * checked LinuxCNC's shared memory. Before any other command is written the
+   * server checks the helper it will use, but if that helper ends after the
+   * check and another call starts a replacement first, the command goes
+   * through the unchecked replacement and its connection_id is empty too. So
+   * any command can come back without one. See ServerInfo.connection_id for
+   * what equal and different values mean.
    * Always empty from WaitComplete and from a server older than this field.
    */
   connectionId: string;
