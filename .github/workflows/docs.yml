@@ -5,10 +5,9 @@ on:
     branches: [main]
     paths: &docs-paths
       - 'docs/**'
-      # The build also reads these: the workflow itself, the Makefile, which
-      # pins the hugo-book theme (make docs-setup), and the link check.
+      # The build also reads these: the workflow itself and the link check.
+      # The theme modules are pinned in docs/go.mod, under docs/**.
       - '.github/workflows/docs.yml'
-      - 'Makefile'
       - 'scripts/check-docs-links.py'
   # Pull requests, and manual runs from any branch but main, only build and
   # check the site; the upload and deploy are skipped.
@@ -55,11 +54,13 @@ jobs:
           tar -xzf "$HUGO_ARCHIVE" -C /usr/local/bin hugo
           hugo version
 
-      # The hugo-book release and its commit are pinned in the Makefile
-      # (HUGO_BOOK_VERSION, HUGO_BOOK_COMMIT). make docs-setup clones that tag
-      # and fails if it is not at that commit; local builds use the same target.
-      - name: Download hugo-book theme
-        run: make docs-setup
+      # The theme is two Hugo modules, doug-sh-docs and hugo-book, pinned in
+      # docs/go.mod and checked against docs/go.sum. Hugo fetches them with Go.
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: docs/go.mod
+          cache-dependency-path: docs/go.sum
 
       - name: Build
         run: hugo --minify --source docs --printPathWarnings
