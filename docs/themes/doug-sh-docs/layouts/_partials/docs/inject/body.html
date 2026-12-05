@@ -1,5 +1,5 @@
 {{/* A thin strip across the top of every page linking to the author's site
-     (params.ParentSite in hugo.toml; styles in assets/styles/custom.css). */}}
+     (params.ParentSite in hugo.toml; styles in assets/styles/doug-sh-docs.css). */}}
 {{- with .Site.Params.ParentSite }}
 <nav class="parent-site-bar" aria-label="{{ .name }}">
   <a class="parent-site-home" href="{{ .url }}">{{ .name }}</a>
@@ -8,5 +8,14 @@
     <a href="{{ .url }}">{{ .name }}</a>
     {{- end }}
   </span>
+</nav>
+{{- end }}
+
+{{- with .Params.movedAnchors }}
+{{/* The targets of the page's moved anchors (inject/head.html), for link checkers. */}}
+<nav hidden class="moved-anchors">
+  {{- range $oldId, $newPlace := . }}
+  <a href="{{ cond (hasPrefix $newPlace "#") $newPlace ($newPlace | relURL) }}">{{ $oldId }}</a>
+  {{- end }}
 </nav>
 {{- end }}

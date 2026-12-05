@@ -3,6 +3,11 @@ title: "End-to-end testing"
 weight: 10
 aliases:
   - /e2e-testing/
+movedAnchors:
+  what-e2e-tests-cover: "#what-the-suite-covers"
+  ci-workflow: "#in-ci"
+  adding-new-e2e-tests: "#adding-e2e-tests"
+  mock-tests-vs-e2e-tests: "#mock-tests-and-e2e-tests"
 ---
 
 The e2e suite (`tests/test_e2e.py`, about 70 tests) runs the real server against a LinuxCNC

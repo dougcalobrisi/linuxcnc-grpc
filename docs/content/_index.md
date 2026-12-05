@@ -1,6 +1,10 @@
 ---
 title: "LinuxCNC gRPC documentation"
 weight: 1
+movedAnchors:
+  quick-links: "#start-here"
+  linuxcncservice: "#services"
+  halservice: "#services"
 ---
 
 linuxcnc-grpc is a server that runs on a LinuxCNC machine and gives other programs access to it

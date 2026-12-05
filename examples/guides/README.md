@@ -17,6 +17,8 @@ Start the server on the LinuxCNC machine, bound to `127.0.0.1`
 that runs the program:
 
 ```bash
+python3 -m venv venv
+source venv/bin/activate
 pip install linuxcnc-grpc
 python job_monitor.py --server localhost:50051
 python hal_logger.py --server localhost:50051 -p spindle.0.speed-out --output run.csv

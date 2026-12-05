@@ -3,6 +3,16 @@ title: "Client quickstart"
 weight: 20
 aliases:
   - /getting-started/
+movedAnchors:
+  streaming-status: "#quick-start-examples"
+  hal-queries: "#quick-start-examples"
+  python: "#quick-start-examples"
+  example-mdi-command-python: "#sending-commands"
+  example-jogging-python: "#sending-commands"
+  machine-configuration: "#more-calls"
+  server-version: "#more-calls"
+  files: "#more-calls"
+  next-steps: "#next"
 ---
 
 Install a client library and make the first calls. You need a
@@ -15,6 +25,7 @@ LinuxCNC machine itself or through an
 {{< tabs >}}
 {{% tab "Python" %}}
 ```bash
+python3 -m venv venv && . venv/bin/activate   # Debian refuses a plain pip install
 pip install linuxcnc-grpc
 ```
 {{% /tab %}}

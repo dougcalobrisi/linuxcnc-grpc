@@ -3,6 +3,30 @@ title: "Tutorial: a client on another computer"
 weight: 30
 aliases:
   - /tutorial/
+movedAnchors:
+  step-1-install-and-start-the-grpc-server: "#step-1"
+  step-2-set-up-your-client-project: "#step-2"
+  python: "#step-2"
+  nodejs--typescript: "#step-2"
+  go: "#step-2"
+  rust: "#step-2"
+  2a-install-dependencies: "#step-2"
+  2b-install-dependencies: "#step-2"
+  2c-install-dependencies: "#step-2"
+  2d-install-dependencies: "#step-2"
+  3a-get-machine-status: "#step-3"
+  3b-get-machine-status: "#step-3"
+  3c-get-machine-status: "#step-3"
+  3d-get-machine-status: "#step-3"
+  4a-stream-real-time-position-updates: "#step-4"
+  4b-stream-real-time-position-updates: "#step-4"
+  4c-stream-real-time-position-updates: "#step-4"
+  4d-stream-real-time-position-updates: "#step-4"
+  5a-send-commands-mdi-g-code: "#step-5"
+  5b-send-commands-mdi-g-code: "#step-5"
+  5c-send-commands-mdi-g-code: "#step-5"
+  5d-send-commands-mdi-g-code: "#step-5"
+  whats-next: "#next"
 ---
 
 Connect to a LinuxCNC machine from your development computer, read and stream its status, and

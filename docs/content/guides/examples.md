@@ -3,6 +3,36 @@ title: "Examples guide"
 weight: 60
 aliases:
   - /examples/
+movedAnchors:
+  directory-structure: "#running-the-examples"
+  running-examples: "#running-the-examples"
+  prerequisites: "#running-the-examples"
+  what-it-demonstrates: "#get_status"
+  key-code-python: "#get_status"
+  output: "#get_status"
+  what-it-demonstrates-1: "#stream_status"
+  key-code: "#stream_status"
+  output-1: "#stream_status"
+  usage: "#stream_status"
+  what-it-demonstrates-2: "#jog_axis"
+  key-code-python-1: "#jog_axis"
+  usage-1: "#jog_axis"
+  output-2: "#jog_axis"
+  what-it-demonstrates-3: "#mdi_command"
+  key-code-python-2: "#mdi_command"
+  usage-2: "#mdi_command"
+  interactive-session: "#mdi_command"
+  what-it-demonstrates-4: "#hal_query"
+  key-code-python-3: "#hal_query"
+  usage-3: "#hal_query"
+  output-3: "#hal_query"
+  what-it-demonstrates-5: "#upload_file"
+  key-code-python-4: "#upload_file"
+  usage-4: "#upload_file"
+  output-4: "#upload_file"
+  testing-with-mock-server: "#testing-with-the-mock-server"
+  deadlines: "guides/commands/#timeout"
+  error-handling: "get-started/client-quickstart/#error-handling"
 ---
 
 The repository has six example programs, each in Python, Go, Node.js and Rust. This page shows

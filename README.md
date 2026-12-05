@@ -53,6 +53,7 @@ Each program connects to `localhost:50051` and prints the position. The [client 
 ### Python
 
 ```bash
+python3 -m venv venv && . venv/bin/activate   # Debian refuses a plain pip install
 pip install linuxcnc-grpc
 ```
 

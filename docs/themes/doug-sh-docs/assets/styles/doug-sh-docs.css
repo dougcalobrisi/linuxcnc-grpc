@@ -158,7 +158,8 @@ html {
 }
 
 .parent-site-bar a {
-  color: var(--gray-500);
+  /* Muted but readable: at least 4.5:1 against the strip in both modes (--gray-500 is not). */
+  color: color-mix(in srgb, var(--body-font-color) 72%, var(--body-background));
 }
 
 .parent-site-bar a:hover {

@@ -12,6 +12,7 @@ what is not specific to one project, so another repository can use it as it is.
 | `layouts/_partials/docs/text/template.html` | Fixes hugo-book's edit-link cache key (upstream issue #836, fixed after v0.16.0), so each page's "Edit this page" link opens that page. Remove it once the pinned hugo-book has the fix. |
 | `layouts/alias.html` | The redirect page of an `aliases:` entry keeps the `#anchor` of the old URL. |
 | `layouts/_partials/docs/inject/body.html` | A thin strip across the top of every page linking back to doug.sh (`params.ParentSite`). |
+| `layouts/_partials/docs/inject/head.html` | Moved anchors: a page lists ids it no longer has under `movedAnchors` in its front matter, each with its new place, and a link to one goes there. See below. |
 | `assets/styles/doug-sh-docs.css` | Content width, line height, code and table spacing, the page title, Mermaid colours, tabs on small screens and the strip. Only the theme's CSS variables, so light and dark mode both work. |
 | `assets/styles/doug-sh-docs-code.css` | Code colours that follow light and dark mode (chroma's `github` and `github-dark`). Needs `noClasses = false` under `[markup.highlight]`. |
 | `assets/styles/index.yaml` | hugo-book's list of stylesheets with the two stylesheets above added before the site's `custom.css`. Compare it with hugo-book's list when updating hugo-book. |
@@ -61,6 +62,22 @@ It is a Hugo module. Hugo needs Go installed to fetch modules.
    `name`, `url` and `[[params.ParentSite.links]]` entries), or turn it off with
    `ParentSite = false` under `[params]`. Site-specific CSS goes in the site's own
    `assets/styles/custom.css`, which loads after this component's stylesheets.
+
+## Moved anchors
+
+When a section moves to another page or gets a new id, old links to it (`page/#old-id`) land
+at the top of the page. List them in the page's front matter, and they go on to the new
+place:
+
+```yaml
+movedAnchors:
+  waitcomplete: "guides/commands/#waitcomplete"   # a site path, relative to baseURL
+  old-heading: "#new-heading"                      # an id on the same page
+```
+
+Old pages that redirect through `aliases:` keep the `#fragment`, so list the ids of an old
+page on the page it now redirects to. Ids are lower case. The targets are also printed as
+hidden links, so a link checker reports one that points nowhere.
 
 ## Releasing
 

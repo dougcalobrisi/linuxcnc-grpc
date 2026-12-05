@@ -14,6 +14,7 @@ bound to `127.0.0.1`. On the computer that runs the monitor, install the Python 
 open an SSH tunnel, which runs until you stop it:
 
 ```bash
+python3 -m venv venv && . venv/bin/activate   # Debian refuses a plain pip install
 pip install linuxcnc-grpc
 ssh -N -L 127.0.0.1:50051:127.0.0.1:50051 user@cnc-machine
 ```

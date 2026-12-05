@@ -3,6 +3,13 @@ title: "Server setup"
 weight: 10
 aliases:
   - /server-setup/
+movedAnchors:
+  prerequisites: "#requirements"
+  from-the-linuxcnc-machine: "#start-the-server"
+  from-a-remote-machine: "#connect-from-another-computer"
+  verify-its-working: "#verify"
+  auto-start-with-linuxcnc: "#autostart"
+  whats-next: "#next"
 ---
 
 Install the server on the LinuxCNC machine, start it and check that it answers.

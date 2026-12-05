@@ -62,7 +62,7 @@ enum ExecState {
 ```protobuf
 enum RcsStatus {
   RCS_STATUS_UNSPECIFIED = 0;
-  RCS_DONE = 1;   // SendCommand: dispatched; WaitComplete: echoed
+  RCS_DONE = 1;   // SendCommand: dispatched; WaitComplete: finished, a later command echoed, or nothing to wait on
   RCS_EXEC = 2;   // WaitComplete: not seen to finish
   RCS_ERROR = 3;  // Refused, failed or not known
 }
