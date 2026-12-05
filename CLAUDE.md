@@ -85,8 +85,8 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 ├── docs/                      # Hugo documentation site
 │   ├── hugo.toml              # Hugo configuration
 │   ├── README.md              # Docs development guide
-│   ├── themes/doug-sh-docs/   # Reusable theme component over hugo-book (see its README):
-│   │                          #   page title H1, edit-link fix, redirects that keep #anchors, CSS, doug.sh strip
+│   ├── go.mod, go.sum         # Theme as Hugo modules: doug-sh-docs (github.com/dougcalobrisi/doug-sh-docs)
+│   │                          #   over hugo-book, versions pinned here
 │   └── content/               # Markdown documentation pages
 │       ├── _index.md          # Home page
 │       ├── get-started/       # Group: server-setup, client-quickstart, tutorial
@@ -357,8 +357,8 @@ The section folders without a page of their own (`get-started`, `guides`, `contr
 ### Local docs development
 
 ```bash
-make docs-serve    # Downloads theme + starts live-reload server at localhost:1313
+make docs-serve    # Live-reload server at localhost:1313 (needs Go to fetch the theme modules)
 make docs-build    # Production build to docs/public/
 ```
 
-The Hugo theme (hugo-book) is downloaded at build time and gitignored. The GitHub Actions workflow (`.github/workflows/docs.yml`) builds and deploys on push to main when `docs/**`, the workflow, the `Makefile` or `scripts/check-docs-links.py` changes, and on pull requests touching those (or a manual run from another branch) it only builds and checks every internal link, `#anchor`, resource and alias redirect (`scripts/check-docs-links.py docs/public --hugo-config docs/hugo.toml`; Hugo itself never checks anchors). Deploys happen only from main, and a running deploy is never cancelled (a newer queued run may replace a pending one). The hugo-book theme is pinned in the `Makefile` (`HUGO_BOOK_VERSION`, `HUGO_BOOK_COMMIT`).
+The theme is two Hugo modules, doug-sh-docs (the shared doug.sh look, its own repository) over hugo-book, pinned in `docs/go.mod` and `docs/go.sum` (see `docs/README.md` for updates; Dependabot opens the PRs). The GitHub Actions workflow (`.github/workflows/docs.yml`) builds and deploys on push to main when `docs/**`, the workflow or `scripts/check-docs-links.py` changes, and on pull requests touching those (or a manual run from another branch) it only builds and checks every internal link, `#anchor`, resource and alias redirect (`scripts/check-docs-links.py docs/public --hugo-config docs/hugo.toml`; Hugo itself never checks anchors). Deploys happen only from main, and a running deploy is never cancelled (a newer queued run may replace a pending one).

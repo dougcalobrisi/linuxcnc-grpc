@@ -1,6 +1,6 @@
 # linuxcnc-grpc Makefile
 
-.PHONY: all setup install install-dev proto proto-go proto-rust proto-node proto-all clean lint test test-cov test-go test-node test-all run run-debug dist help build build-python build-node build-rust build-all publish publish-python publish-node publish-rust publish-all publish-dry-run sync-version readme docs-setup docs-serve docs-build
+.PHONY: all setup install install-dev proto proto-go proto-rust proto-node proto-all clean lint test test-cov test-go test-node test-all run run-debug dist help build build-python build-node build-rust build-all publish publish-python publish-node publish-rust publish-all publish-dry-run sync-version readme docs-serve docs-build
 
 all: proto
 
@@ -133,7 +133,6 @@ help:
 	@echo "  readme         Generate package READMEs for npm/crates.io"
 	@echo ""
 	@echo "Documentation:"
-	@echo "  docs-setup     Download Hugo theme"
 	@echo "  docs-serve     Serve docs locally with live reload"
 	@echo "  docs-build     Build docs for production"
 	@echo ""
@@ -189,61 +188,13 @@ sync-version:
 
 # --- Documentation ---
 
-# hugo-book release and the commit its tag points to. This is the only copy:
-# the docs workflow (.github/workflows/docs.yml) runs `make docs-setup` too, so
-# local builds and the published site use the same theme. Change the two
-# together. This release needs Hugo 0.158 or newer.
-HUGO_BOOK_VERSION := v0.16.0
-HUGO_BOOK_COMMIT := c3319fd7fa8fa18f8f2c3dcaa4f7193652f88b15
-HUGO_BOOK_DIR := docs/themes/hugo-book
-
-# Download the Hugo theme at the pinned release and check its commit. A theme
-# directory that is already there is used only if it is at that commit and has
-# no local changes. Every failed step fails the target.
-docs-setup:
-	@remove_hint="  Remove it and run make docs-setup again: rm -rf $(HUGO_BOOK_DIR)"; \
-	if [ -e "$(HUGO_BOOK_DIR)" ]; then \
-		actual_commit=$$(git -C "$(HUGO_BOOK_DIR)" rev-parse HEAD 2>/dev/null) || actual_commit="not a git checkout"; \
-		if [ "$$actual_commit" != "$(HUGO_BOOK_COMMIT)" ]; then \
-			echo "ERROR: $(HUGO_BOOK_DIR) is at $$actual_commit, expected hugo-book $(HUGO_BOOK_VERSION) ($(HUGO_BOOK_COMMIT))." >&2; \
-			echo "$$remove_hint" >&2; \
-			exit 1; \
-		fi; \
-		if ! local_changes=$$(git -C "$(HUGO_BOOK_DIR)" status --porcelain); then \
-			echo "ERROR: could not check $(HUGO_BOOK_DIR) for local changes." >&2; \
-			echo "$$remove_hint" >&2; \
-			exit 1; \
-		fi; \
-		if [ -n "$$local_changes" ]; then \
-			echo "ERROR: $(HUGO_BOOK_DIR) is at the pinned commit but has local changes:" >&2; \
-			echo "$$local_changes" >&2; \
-			echo "$$remove_hint" >&2; \
-			exit 1; \
-		fi; \
-	else \
-		mkdir -p "$$(dirname "$(HUGO_BOOK_DIR)")" || exit 1; \
-		if ! git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$(HUGO_BOOK_VERSION)" https://github.com/alex-shpak/hugo-book.git "$(HUGO_BOOK_DIR)"; then \
-			echo "ERROR: could not clone hugo-book $(HUGO_BOOK_VERSION) into $(HUGO_BOOK_DIR)." >&2; \
-			rm -rf "$(HUGO_BOOK_DIR)"; \
-			exit 1; \
-		fi; \
-		if ! actual_commit=$$(git -C "$(HUGO_BOOK_DIR)" rev-parse HEAD); then \
-			echo "ERROR: could not read the commit of $(HUGO_BOOK_DIR); the clone was removed." >&2; \
-			rm -rf "$(HUGO_BOOK_DIR)"; \
-			exit 1; \
-		fi; \
-		if [ "$$actual_commit" != "$(HUGO_BOOK_COMMIT)" ]; then \
-			echo "ERROR: hugo-book $(HUGO_BOOK_VERSION) is at $$actual_commit, expected $(HUGO_BOOK_COMMIT); the clone was removed." >&2; \
-			rm -rf "$(HUGO_BOOK_DIR)"; \
-			exit 1; \
-		fi; \
-		echo "hugo-book $(HUGO_BOOK_VERSION) ($(HUGO_BOOK_COMMIT)) in $(HUGO_BOOK_DIR)"; \
-	fi
+# The theme (doug-sh-docs over hugo-book) comes as Hugo modules pinned in docs/go.mod;
+# Hugo fetches them on the first build, which needs Go installed.
 
 # Serve docs locally with live reload
-docs-serve: docs-setup
+docs-serve:
 	hugo server --source docs --buildDrafts
 
 # Build docs for production
-docs-build: docs-setup
+docs-build:
 	hugo --minify --source docs

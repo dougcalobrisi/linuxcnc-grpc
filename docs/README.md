@@ -11,7 +11,9 @@ This directory contains the Hugo source for the LinuxCNC gRPC documentation site
 make docs-serve
 ```
 
-This downloads the Hugo theme (if needed) and starts a local server with live reload at http://localhost:1313.
+This starts a local server with live reload at http://localhost:1313. It needs Hugo 0.158 or
+newer and Go: the theme comes as Hugo modules, which Hugo downloads with Go on the first
+build.
 
 ## Structure
 
@@ -43,9 +45,21 @@ This downloads the Hugo theme (if needed) and starts a local server with live re
   - A page that moves keeps its old URL in `aliases:` in its front matter.
   - Tab groups use `{{< tabs >}}` with no argument and `{{% tab "Name" %}}` for each tab.
   - A ```` ```mermaid ```` fence draws a diagram (the theme bundles Mermaid).
-- `themes/doug-sh-docs/` - The shared look of doug.sh project docs, a theme component layered
-  over hugo-book (`theme = ["doug-sh-docs", "hugo-book"]`). Its README lists what it changes
-  and how another repository uses it. Site-specific CSS can still go in
+- `go.mod`, `go.sum` - The theme, as two Hugo modules: doug-sh-docs, the shared look of
+  doug.sh project docs (https://github.com/dougcalobrisi/doug-sh-docs, its README lists what
+  it changes), layered over hugo-book. `hugo.toml` imports them; `go.mod` pins their versions
+  and `go.sum` their checksums. Site-specific CSS can still go in
   `assets/styles/custom.css`, which loads after the component's.
-- `themes/hugo-book/` - The hugo-book theme, downloaded by `make docs-setup` at the commit
-  pinned in the `Makefile` (gitignored).
+
+## Theme updates
+
+Dependabot opens a pull request when doug-sh-docs or hugo-book has a new release. To move by
+hand, run in `docs/`:
+
+```bash
+hugo mod get github.com/dougcalobrisi/doug-sh-docs@v0.2.1
+hugo mod tidy
+```
+
+and commit `go.mod` and `go.sum`. A change to the theme itself goes to the doug-sh-docs
+repository first, as a new tag.

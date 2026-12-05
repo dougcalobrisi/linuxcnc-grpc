@@ -1,7 +1,13 @@
 baseURL = "https://doug.sh/docs/linuxcnc-grpc/"
 title = "LinuxCNC gRPC"
-# doug-sh-docs (in docs/themes) layers the shared doug.sh look over hugo-book.
-theme = ["doug-sh-docs", "hugo-book"]
+# The shared doug.sh look (github.com/dougcalobrisi/doug-sh-docs) layered over hugo-book,
+# both Hugo modules: the versions are pinned in go.mod and go.sum next to this file.
+# Update one with `hugo mod get <path>@<version>` in docs/.
+[module]
+  [[module.imports]]
+    path = "github.com/dougcalobrisi/doug-sh-docs"
+  [[module.imports]]
+    path = "github.com/alex-shpak/hugo-book"
 
 disablePathToLower = true
 enableGitInfo = false
