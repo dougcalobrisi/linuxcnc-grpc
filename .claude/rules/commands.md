@@ -6,7 +6,8 @@ paths:
   - "tests/test_linuxcnc_service.py"
   - "tests/test_command_helper.py"
   - "tests/mock_server.py"
-  - "docs/content/api-reference.md"
+  - "docs/content/api-reference/linuxcnc-service.md"
+  - "docs/content/guides/commands.md"
 ---
 
 **Command Dispatch**: `SendCommand` uses an explicit `_command_handlers` dict mapping

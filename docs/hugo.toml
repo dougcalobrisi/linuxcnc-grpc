@@ -1,6 +1,7 @@
 baseURL = "https://doug.sh/docs/linuxcnc-grpc/"
 title = "LinuxCNC gRPC"
-theme = "hugo-book"
+# doug-sh-docs (in docs/themes) layers the shared doug.sh look over hugo-book.
+theme = ["doug-sh-docs", "hugo-book"]
 
 disablePathToLower = true
 enableGitInfo = false
@@ -10,10 +11,12 @@ enableGitInfo = false
   unsafe = true
 
 [markup.tableOfContents]
-  startLevel = 1
+  startLevel = 2
+  endLevel = 3
 
 [markup.highlight]
-  style = "dracula"
+  # Code colours come from the theme component's stylesheet and follow light and dark mode.
+  noClasses = false
   tabWidth = 4
 
 [params]
@@ -21,6 +24,16 @@ enableGitInfo = false
   BookSection = "/"
   BookSearch = true
   BookComments = false
-  BookEditLink = "https://github.com/dougcalobrisi/linuxcnc-grpc/edit/main/docs/content/{{ .Path }}"
-  BookPortableLinks = "warning"
+  BookEditLink = "https://github.com/dougcalobrisi/linuxcnc-grpc/edit/main/docs/{{ .Path }}"
+  BookPortableLinks = "error"
   BookToC = true
+
+[menu]
+[[menu.after]]
+  name = "GitHub"
+  url = "https://github.com/dougcalobrisi/linuxcnc-grpc"
+  weight = 10
+[[menu.after]]
+  name = "Changelog"
+  url = "https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/CHANGELOG.md"
+  weight = 20

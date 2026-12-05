@@ -7,7 +7,8 @@ paths:
   - "proto/linuxcnc.proto"
   - "examples/**/mdi_command*"
   - "examples/**/mdi_command/**"
-  - "docs/content/api-reference.md"
+  - "docs/content/api-reference/linuxcnc-service.md"
+  - "docs/content/guides/commands.md"
 ---
 
 **WaitComplete**: waits on the latest command this server dispatched and **ignores

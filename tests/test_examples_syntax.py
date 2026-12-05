@@ -16,11 +16,13 @@ EXAMPLES_DIR = Path(__file__).parent.parent / "examples"
 
 
 def get_example_files():
-    """Get all Python files in the examples/python directory."""
-    return sorted(EXAMPLES_DIR.glob("python/*.py"))
+    """All Python files in examples/python and examples/guides."""
+    return sorted(EXAMPLES_DIR.glob("python/*.py")) + sorted(EXAMPLES_DIR.glob("guides/*.py"))
 
 
-@pytest.mark.parametrize("example_file", get_example_files(), ids=lambda p: p.name)
+@pytest.mark.parametrize(
+    "example_file", get_example_files(), ids=lambda p: f"{p.parent.name}/{p.name}"
+)
 def test_example_syntax(example_file):
     """Verify example file has valid Python syntax."""
     try:
@@ -33,6 +35,8 @@ def test_examples_exist():
     """Verify that example files exist."""
     examples = get_example_files()
     assert len(examples) > 0, "No example files found in examples/python/"
+    guide_program_names = {path.name for path in examples if path.parent.name == "guides"}
+    assert guide_program_names == {"job_monitor.py", "hal_logger.py", "csv_to_influx.py"}
 
 
 def test_examples_have_docstrings():

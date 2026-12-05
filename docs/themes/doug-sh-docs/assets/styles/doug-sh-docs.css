@@ -1,0 +1,177 @@
+/*
+  doug-sh-docs: the shared look of doug.sh project docs, on top of hugo-book v0.16.0.
+  Loaded just before the site's own custom.css (assets/styles/index.yaml). Colours come
+  only from the theme's variables, so the light and dark modes of BookTheme = "auto" both
+  apply.
+*/
+
+:root {
+  /* A little wider than the theme's 50rem, still inside --layout-max-width
+     (16rem menu + 56rem page + 16rem ToC = 88rem of 90rem). */
+  --content-max-width: 56rem;
+}
+
+/* The page title (layouts/single.html, layouts/list.html). */
+.markdown h1.book-title {
+  margin-top: 0;
+  margin-bottom: 1.5rem;
+  padding-bottom: 0.5rem;
+  border-bottom: var(--space-1) solid var(--gray-200);
+  line-height: 1.25;
+}
+
+/* Prose: slightly more line spacing than the theme's 1.6. */
+.markdown p,
+.markdown li {
+  line-height: 1.7;
+}
+
+.markdown h2 {
+  margin-top: 2.25rem;
+}
+
+/* Code blocks: room above and below, a readable line height. */
+.markdown pre {
+  margin: 1.25rem 0;
+  line-height: 1.5;
+}
+
+.markdown pre code {
+  font-size: 0.85em;
+}
+
+/* Tables scroll inside their own box on narrow screens instead of widening the page. */
+.markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.markdown table th {
+  background: var(--gray-100);
+}
+
+/* Mermaid diagrams: centred, scroll on small screens. */
+.markdown pre.mermaid {
+  /* Labels in the body font, not the monospace font of <pre>. Mermaid measures the
+     text in this font when it draws, so boxes fit. */
+  font-family: system-ui, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  text-align: center;
+  overflow-x: auto;
+}
+
+/* On a phone, scroll the diagram sideways rather than shrink its text out of reach. */
+.markdown pre.mermaid svg {
+  min-width: 36rem;
+}
+
+/* Mermaid's own group and label colours (a brown group box and a black label box in its
+   dark theme) replaced with the page's colours. Mermaid writes its colours in a <style>
+   inside the SVG with an id selector, hence !important. */
+.markdown pre.mermaid .cluster rect {
+  fill: var(--gray-100) !important;
+  stroke: var(--gray-500) !important;
+}
+
+.markdown pre.mermaid .cluster-label,
+.markdown pre.mermaid .cluster-label span {
+  color: var(--body-font-color) !important;
+}
+
+.markdown pre.mermaid .edgeLabel,
+.markdown pre.mermaid .edgeLabel p,
+.markdown pre.mermaid .labelBkg {
+  background-color: var(--body-background) !important;
+  color: var(--body-font-color) !important;
+}
+
+/* Tabs. The theme's tab group is a <fieldset>, whose default min-width (min-content)
+   lets a long code line widen the whole page on a phone; min-width: 0 keeps it inside
+   the page and the code block scrolls instead. */
+.markdown .book-tabs {
+  margin: 1.25rem 0;
+  min-width: 0;
+}
+
+.markdown .book-tabs-content {
+  min-width: 0;
+}
+
+.markdown .book-tabs-content > :first-child,
+.markdown .book-tabs-content > .highlight:first-child pre {
+  margin-top: 0;
+}
+
+.markdown .book-tabs-content > :last-child,
+.markdown .book-tabs-content > .highlight:last-child pre {
+  margin-bottom: 0;
+}
+
+/* Arrows follow the page's colours too: the theme picks Mermaid's line colour once, at page
+   load, so a later light/dark switch would leave pale arrows on a light page. */
+.markdown pre.mermaid .flowchart-link {
+  stroke: var(--gray-500) !important;
+}
+
+.markdown pre.mermaid marker path {
+  fill: var(--gray-500) !important;
+  stroke: var(--gray-500) !important;
+}
+
+/* The strip across the top of every page (layouts/_partials/docs/inject/body.html).
+   The theme's sidebars are fixed at top: 0, so they move down by the strip's height. */
+:root {
+  --parent-site-bar-height: 2rem;
+}
+
+body {
+  padding-top: var(--parent-site-bar-height);
+}
+
+/* A link to a #heading must not land under the strip. */
+html {
+  scroll-padding-top: calc(var(--parent-site-bar-height) + 0.5rem);
+}
+
+.book-menu .book-menu-content,
+.book-toc .book-toc-content {
+  top: var(--parent-site-bar-height);
+}
+
+.parent-site-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--parent-site-bar-height);
+  padding: 0 1rem;
+  background: var(--gray-100);
+  border-bottom: 1px solid var(--gray-200);
+  font-size: 0.8rem;
+}
+
+.parent-site-bar a {
+  color: var(--gray-500);
+}
+
+.parent-site-bar a:hover {
+  color: var(--color-link);
+  text-decoration: none;
+}
+
+.parent-site-bar .parent-site-home {
+  font-weight: 600;
+  color: var(--body-font-color);
+}
+
+.parent-site-bar .parent-site-links {
+  display: flex;
+  gap: 1rem;
+}

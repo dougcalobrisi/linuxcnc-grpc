@@ -1,0 +1,11 @@
+{{/*
+  Same article markup as hugo-book's baseof.html "main" block, plus the front-matter
+  title as the page's H1 (the theme does not render it). Pages do not write their own
+  "# Title".
+*/}}
+{{ define "main" }}
+  <article class="markdown book-article">
+    <h1 class="book-title">{{ partial "docs/title" . }}</h1>
+    {{- .Content -}}
+  </article>
+{{ end }}

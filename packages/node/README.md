@@ -8,16 +8,19 @@
 [![crates.io](https://img.shields.io/crates/v/linuxcnc-grpc)](https://crates.io/crates/linuxcnc-grpc)
 [![Go Reference](https://pkg.go.dev/badge/github.com/dougcalobrisi/linuxcnc-grpc.svg)](https://pkg.go.dev/github.com/dougcalobrisi/linuxcnc-grpc)
 
-gRPC interface for LinuxCNC machine control and HAL (Hardware Abstraction Layer).
+gRPC interface for LinuxCNC. The server runs on the LinuxCNC machine and gives other programs its status, commands, error messages, G-code files and read-only HAL (Hardware Abstraction Layer). Client packages exist for Python, Go, Node.js/TypeScript and Rust, and any other gRPC language can generate a client from the [proto files](https://github.com/dougcalobrisi/linuxcnc-grpc/tree/main/proto). The clients are plain gRPC and are not tied to Linux; only the server has to run on the LinuxCNC machine, with LinuxCNC 2.9 or newer.
 
-## Why gRPC?
+## Why use it
 
-LinuxCNC's native Python API only works locally. This project exposes it over gRPC, enabling:
+LinuxCNC's own `linuxcnc` Python module is meant to run on the machine. `linuxcncrsh` is a text protocol that you poll, and `mqtt-publisher` only publishes the HAL pins and signals you choose. With linuxcnc-grpc a client on another computer gets:
 
-- **Remote monitoring** - Build web dashboards, mobile apps, or desktop GUIs
-- **Multi-machine management** - Monitor a fleet of CNC machines from one place
-- **Any-language integration** - Use Go, Node.js, Rust, or any gRPC-supported language
-- **Real-time streaming** - Subscribe to status updates instead of polling
+- typed messages in four languages, generated from one proto definition
+- live status streaming at an interval you choose, instead of a polling loop
+- LinuxCNC's error messages: the server fans out the ones it reads to every subscriber ([error messages](https://doug.sh/docs/linuxcnc-grpc/guides/error-messages/#buffers-and-sequence-numbers))
+- upload, listing, reading and deletion of G-code files
+- read-only HAL queries, streams and watches
+
+It suits dashboards, job notifications, job feeds from other systems, data logging and custom pendants (keep the physical E-stop in reach, and prefer incremental jogs: a client that loses the network cannot send the jog stop). It is not a real-time interface: status is sampled (every 100 ms by default) and commands go through LinuxCNC's normal command queue. The documentation has a [comparison with the alternatives](https://doug.sh/docs/linuxcnc-grpc/#compared-with-the-alternatives).
 
 ## Installation
 
@@ -28,15 +31,15 @@ npm install linuxcnc-grpc
 > [npm package](https://www.npmjs.com/package/linuxcnc-grpc)
 
 ```typescript
-import * as grpc from "@grpc/grpc-js";
-import { LinuxCNCServiceClient, GetStatusRequest } from "linuxcnc-grpc";
+import { LinuxCNCServiceClient, GetStatusRequest, credentials } from "linuxcnc-grpc";
 
-const client = new LinuxCNCServiceClient("localhost:50051", grpc.credentials.createInsecure());
+const client = new LinuxCNCServiceClient("localhost:50051", credentials.createInsecure());
 
 client.getStatus(GetStatusRequest.create(), (err, status) => {
   if (err) throw err;
   const pos = status!.position!.actualPosition!;
   console.log(`Position: X=${pos.x.toFixed(3)} Y=${pos.y.toFixed(3)} Z=${pos.z.toFixed(3)}`);
+  client.close();
 });
 ```
 
@@ -45,11 +48,11 @@ client.getStatus(GetStatusRequest.create(), (err, status) => {
 See the [examples directory](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/examples/node) for complete Node.js/TypeScript examples:
 
 - `get_status` — Poll machine status
-- `stream_status` — Real-time status streaming
-- `jog_axis` — Jog axes with keyboard
+- `stream_status` — Live status streaming
+- `jog_axis` — Incremental and continuous jog demo
 - `mdi_command` — Execute G-code via MDI
 - `hal_query` — Query HAL pins/signals
-- `upload_file` — Upload, list, delete G-code files
+- `upload_file` — Upload and list G-code files (deletes only with `--cleanup`)
 
 ## Services
 
@@ -58,16 +61,15 @@ See the [examples directory](https://github.com/dougcalobrisi/linuxcnc-grpc/blob
 
 ## Documentation
 
-See the [full documentation](https://github.com/dougcalobrisi/linuxcnc-grpc/blob/main/docs) for server setup, API reference, and tutorials.
+See the [full documentation](https://doug.sh/docs/linuxcnc-grpc/) for server setup, API reference, and tutorials.
 
 ## Safety Warning
 
-This package communicates with a gRPC server that controls real CNC machinery. Ensure proper safety measures:
+This package communicates with a gRPC server that controls real CNC machinery. The server has no authentication and no TLS: anyone who can reach its port can command the machine. Ensure proper safety measures:
 
-- Use only on trusted networks
-- Implement authentication in production (gRPC supports TLS/mTLS)
+- Bind the server to `127.0.0.1` and connect through an SSH tunnel (`ssh -N -L 127.0.0.1:50051:127.0.0.1:50051 user@cnc-machine`), or use it only on a trusted LAN
 - Never leave machines unattended during remote operation
-- Verify E-stop and safety systems are functional
+- The machine needs a physical, hardware E-stop: the server must never be the only way to stop it. Verify the E-stop and safety systems are functional
 
 ## License
 

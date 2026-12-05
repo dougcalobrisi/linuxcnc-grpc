@@ -16,6 +16,36 @@ This downloads the Hugo theme (if needed) and starts a local server with live re
 ## Structure
 
 - `hugo.toml` - Hugo configuration
-- `content/` - Markdown documentation pages
-- `static/` - Static assets (images, etc.)
-- `themes/` - Hugo theme (downloaded at build time, gitignored)
+- `content/` - Markdown documentation pages, in section folders that become the nav groups:
+  - `_index.md` - the home page.
+  - `get-started/` - server setup, client quickstart, tutorial.
+  - `guides/` - commands, stops, errors, error messages, identity, examples.
+  - `server/` - `_index.md` is the server configuration page (`/server/`), plus autostart,
+    lifecycle, unresponsive task, limits, embedding and troubleshooting.
+  - `api-reference/` - `_index.md` is the API overview (`/api-reference/`), plus the
+    LinuxCNCService, file, HalService and type pages.
+  - `contributing/` - e2e testing.
+
+  `weight` orders the sections (get-started 10, guides 20, server 30, api-reference 40,
+  contributing 50) and the pages inside each. A section folder without a page of its own has
+  an `_index.md` with only a `title`, its `weight` and `bookFlatSection: true`.
+
+  Page conventions:
+  - The page title comes from the front-matter `title` (the layouts render it as the H1), so a
+    page does not start with its own `# Title`.
+  - Internal links are relative paths to the `.md` file, for example
+    `[Security](../server/_index.md#security-considerations)`. `BookPortableLinks = "error"`
+    fails the build on a link to a page that does not exist; `scripts/check-docs-links.py`
+    checks the `#anchors` in the built site.
+  - A heading that another page, a README or an example links to has an explicit id
+    (`## Security Considerations {#security-considerations}`), so editing its text does not
+    break the links.
+  - A page that moves keeps its old URL in `aliases:` in its front matter.
+  - Tab groups use `{{< tabs >}}` with no argument and `{{% tab "Name" %}}` for each tab.
+  - A ```` ```mermaid ```` fence draws a diagram (the theme bundles Mermaid).
+- `themes/doug-sh-docs/` - The shared look of doug.sh project docs, a theme component layered
+  over hugo-book (`theme = ["doug-sh-docs", "hugo-book"]`). Its README lists what it changes
+  and how another repository uses it. Site-specific CSS can still go in
+  `assets/styles/custom.css`, which loads after the component's.
+- `themes/hugo-book/` - The hugo-book theme, downloaded by `make docs-setup` at the commit
+  pinned in the `Makefile` (gitignored).

@@ -14,7 +14,10 @@ the LinuxCNC 2.9.4 simulator (Debian's `linuxcnc-uspace` 2.9.4 package; CI's e2e
   queue (one FIFO for all clients; the write assigns the serial) and then waits for the task
   to echo the serial, for at most 5.0 s (a compile-time constant), **without releasing the
   GIL**. Then it returns normally. The command stays queued and runs when the task runs again
-  (35 ms after `SIGCONT`, in order when several were queued). `stat.poll()` returns at once,
+  (35 ms after `SIGCONT`, in order when several were queued). `SendCommand` answered after
+  5.01 s, and `coolant` (two messages) after 10.02 s, `RCS_DONE`, `acknowledged` false. A feed
+  override sent 0.5 s after a mode change returned after 9.5 s (its turn, then its own wait),
+  both `acknowledged` false. `stat.poll()` returns at once,
   **unless the task was stopped while it held the status buffer's semaphore** (1.5 to 2.0 %
   of stops; see "A task stopped while it holds a buffer"); then the echo wait in the
   helper takes 5.1 s instead of 5 (each of its peeks waits the 0.1 s read timeout), and

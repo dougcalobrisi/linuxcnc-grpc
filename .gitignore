@@ -70,7 +70,7 @@ venv.bak/
 .python-version
 
 # Hugo documentation
-docs/themes/
+docs/themes/hugo-book/
 docs/public/
 docs/resources/_gen/
 docs/.hugo_build.lock

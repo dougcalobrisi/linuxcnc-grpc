@@ -71,7 +71,9 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── test_linuxcnc_instance.py  # The /proc readers, with made-up /proc content
 │   ├── test_status_stall.py   # Status/error buffer held by a stopped task: NML copy, replacement, RPCs
 │   ├── test_server_options.py # Server-level gRPC options
-│   ├── test_examples_syntax.py  # The Python examples compile
+│   ├── test_examples_syntax.py  # The Python examples and guide programs compile
+│   ├── test_guide_programs.py # examples/guides/*.py run against the mock: first output, exit 0 on SIGTERM
+│   ├── test_job_monitor_tracker.py  # The job monitor's JobTracker, fed made-up statuses
 │   ├── command_stand_in.py    # linuxcnc.command() stand-in for handler call assertions
 │   ├── fixtures/              # hal_status.json, linuxcnc_status.json (client tests), linuxcnc_stock.nml (LinuxCNC 2.9.4's stock NML file, unchanged)
 │   ├── helper_stand_in/       # Stand-in linuxcnc module for the helper processes tests start
@@ -83,18 +85,21 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 ├── docs/                      # Hugo documentation site
 │   ├── hugo.toml              # Hugo configuration
 │   ├── README.md              # Docs development guide
+│   ├── themes/doug-sh-docs/   # Reusable theme component over hugo-book (see its README):
+│   │                          #   page title H1, edit-link fix, redirects that keep #anchors, CSS, doug.sh strip
 │   └── content/               # Markdown documentation pages
-│       ├── _index.md          # Documentation index
-│       ├── getting-started.md # Installation and quickstart
-│       ├── server-setup.md    # Install and start the server
-│       ├── server.md          # Server configuration
-│       ├── api-reference.md   # Complete API documentation
-│       ├── examples.md        # Examples guide
-│       ├── tutorial.md        # Step-by-step tutorial
-│       ├── e2e-testing.md     # E2E testing guide
-│       └── using-with-claude.md  # The linuxcnc-mcp server built on this API
+│       ├── _index.md          # Home page
+│       ├── get-started/       # Group: server-setup, client-quickstart, tutorial
+│       ├── guides/            # Group: commands, stops, errors, error-messages, identity, examples,
+│       │                      #   job-monitor, hal-logging, use-cases, faq
+│       ├── server/            # _index.md is the server configuration page (/server/);
+│       │                      #   autostart, lifecycle, unresponsive-task, limits, embedding, troubleshooting
+│       ├── api-reference/     # _index.md is the API overview (/api-reference/);
+│       │                      #   linuxcnc-service, files, hal-service, types
+│       └── contributing/      # Group: e2e-testing
 └── examples/                  # Multi-language client examples
     ├── python/                # Python examples
+    ├── guides/                # Python programs of the job-monitor and hal-logging guides (tested, not four-language)
     ├── go/                    # Go examples (in cmd/ subdirectories)
     ├── node/                  # Node.js/TypeScript examples
     └── rust/                  # Rust examples (cargo binaries)
@@ -103,6 +108,11 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 Examples exist in Python, Go, Node and Rust: `get_status`, `stream_status`, `jog_axis`,
 `mdi_command`, `hal_query`, `upload_file`. The rules for them are in
 `.claude/rules/examples.md`.
+
+`examples/guides/` holds the Python-only programs of two guides (`job_monitor.py`,
+`hal_logger.py`, `csv_to_influx.py`). The guide pages show excerpts of them and link to the
+files: change a program and its page's excerpts together. They send no commands. Their tests
+are `tests/test_guide_programs.py` and `tests/test_job_monitor_tracker.py`.
 
 Run examples:
 ```bash
@@ -159,6 +169,7 @@ changing anything in its area if it has not loaded. A reference like
 | `tests.md` | Tests and servicer threads, Tests for a stopped task holding a buffer, Mock server ports, Tests and helper processes | `tests/`, the Go, Node and Rust client tests |
 | `proto-generation.md` | Node.js 64-bit integers, Generated Code Locations | `proto/`, `generate-protos.sh`, `packages/` |
 | `release-and-ci.md` | Scripts, Building/Publishing Packages, Version Management, CI/CD (job structure, caching), Dependency updates, Releasing | `scripts/`, `.github/`, lock files |
+| `docs-style.md` | Docs style (14 rules, single homes per topic), docs site conventions (title as H1, `{#id}` on linked headings, portable links, aliases on moves, tabs, alerts, no simulator provenance) | `docs/content/`, `README.md`, `examples/**/README.md` |
 
 ## Rules that apply everywhere
 
@@ -200,7 +211,7 @@ Each is stated in full, with the measurements behind it, in the file named.
 - **Docs must keep stating** that the server has no authentication or TLS (Security, below).
 
 **Security**: the server has no authentication or TLS. Docs tell users to bind to
-`127.0.0.1` and use an SSH tunnel, or to run only on a trusted LAN (`docs/content/server.md`).
+`127.0.0.1` and use an SSH tunnel, or to run only on a trusted LAN (`docs/content/server/_index.md`).
 
 ## Development Setup
 
@@ -311,15 +322,37 @@ User-facing documentation is a Hugo static site in the `docs/` directory, deploy
 
 | Document | Description |
 |----------|-------------|
-| [docs/content/_index.md](docs/content/_index.md) | Documentation index and overview |
-| [docs/content/getting-started.md](docs/content/getting-started.md) | Installation and quickstart |
-| [docs/content/server-setup.md](docs/content/server-setup.md) | Installing and starting the server |
-| [docs/content/server.md](docs/content/server.md) | Server configuration and setup |
-| [docs/content/api-reference.md](docs/content/api-reference.md) | Complete API documentation |
-| [docs/content/examples.md](docs/content/examples.md) | Examples guide and walkthroughs |
-| [docs/content/tutorial.md](docs/content/tutorial.md) | Step-by-step tutorial |
-| [docs/content/e2e-testing.md](docs/content/e2e-testing.md) | E2E testing with LinuxCNC simulator |
-| [docs/content/using-with-claude.md](docs/content/using-with-claude.md) | linuxcnc-mcp, an MCP server built on this API |
+| [docs/content/_index.md](docs/content/_index.md) | Home page |
+| [docs/content/get-started/server-setup.md](docs/content/get-started/server-setup.md) | Installing and starting the server |
+| [docs/content/get-started/client-quickstart.md](docs/content/get-started/client-quickstart.md) | Client installation and first calls |
+| [docs/content/get-started/tutorial.md](docs/content/get-started/tutorial.md) | Step-by-step tutorial |
+| [docs/content/guides/commands.md](docs/content/guides/commands.md) | Sending commands and waiting: dispatched vs finished, serials, WaitComplete, modes and teleop |
+| [docs/content/guides/stops.md](docs/content/guides/stops.md) | Stops go first |
+| [docs/content/guides/errors.md](docs/content/guides/errors.md) | Error codes and the `linuxcnc-grpc-reason` metadata |
+| [docs/content/guides/error-messages.md](docs/content/guides/error-messages.md) | The error channel and the GUI |
+| [docs/content/guides/identity.md](docs/content/guides/identity.md) | Telling servers and connections apart |
+| [docs/content/guides/examples.md](docs/content/guides/examples.md) | Examples guide and walkthroughs |
+| [docs/content/guides/job-monitor.md](docs/content/guides/job-monitor.md) | Monitor a job and send alerts (`examples/guides/job_monitor.py`) |
+| [docs/content/guides/hal-logging.md](docs/content/guides/hal-logging.md) | Log HAL values to CSV and Prometheus (`examples/guides/hal_logger.py`, `csv_to_influx.py`) |
+| [docs/content/guides/use-cases.md](docs/content/guides/use-cases.md) | What people build with the server, the RPCs and the caveat of each case |
+| [docs/content/guides/faq.md](docs/content/guides/faq.md) | FAQ |
+| [docs/content/server/_index.md](docs/content/server/_index.md) | Server configuration (`/server/`, keeps `#security-considerations`) |
+| [docs/content/server/autostart.md](docs/content/server/autostart.md) | Starting the server with LinuxCNC |
+| [docs/content/server/lifecycle.md](docs/content/server/lifecycle.md) | Starting before LinuxCNC, LinuxCNC stopping or gone, reconnection, health |
+| [docs/content/server/unresponsive-task.md](docs/content/server/unresponsive-task.md) | A LinuxCNC task that does not respond, a held status buffer |
+| [docs/content/server/limits.md](docs/content/server/limits.md) | Thread pools and performance |
+| [docs/content/server/embedding.md](docs/content/server/embedding.md) | `create_server()` in your own program |
+| [docs/content/server/troubleshooting.md](docs/content/server/troubleshooting.md) | Troubleshooting |
+| [docs/content/api-reference/_index.md](docs/content/api-reference/_index.md) | API overview (`/api-reference/`) |
+| [docs/content/api-reference/linuxcnc-service.md](docs/content/api-reference/linuxcnc-service.md) | LinuxCNCService RPCs other than the file RPCs |
+| [docs/content/api-reference/files.md](docs/content/api-reference/files.md) | File management RPCs |
+| [docs/content/api-reference/hal-service.md](docs/content/api-reference/hal-service.md) | HalService RPCs |
+| [docs/content/api-reference/types.md](docs/content/api-reference/types.md) | Enums and messages, Node.js 64-bit integers |
+| [docs/content/contributing/e2e-testing.md](docs/content/contributing/e2e-testing.md) | E2E testing with LinuxCNC simulator |
+
+The section folders without a page of their own (`get-started`, `guides`, `contributing`) have an
+`_index.md` with only a title and `bookFlatSection: true`. Old page URLs (`/getting-started/`,
+`/server-setup/`, `/tutorial/`, `/examples/`, `/e2e-testing/`) redirect through `aliases:`.
 
 ### Local docs development
 

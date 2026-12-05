@@ -57,6 +57,7 @@ clean:
 lint:
 	uv run python -m py_compile src/linuxcnc_grpc/*.py
 	uv run python -m py_compile examples/python/*.py
+	uv run python -m py_compile examples/guides/*.py
 	uv run python -m py_compile tests/*.py
 	@echo "Syntax check passed"
 
