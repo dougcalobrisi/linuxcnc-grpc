@@ -26,7 +26,7 @@ Direct proto access:
     from linuxcnc_pb import linuxcnc_pb2, hal_pb2
 """
 
-__version__ = "1.1.0rc1"
+__version__ = "1.1.0rc2"
 
 import os as _os
 
