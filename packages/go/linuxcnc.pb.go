@@ -257,7 +257,12 @@ func (ExecState) EnumDescriptor() ([]byte, []int) {
 	return file_linuxcnc_proto_rawDescGZIP(), []int{3}
 }
 
-// RCS status
+// RCS status. In CommandResponse.status from SendCommand, RCS_DONE means
+// the command was dispatched, not that it finished. From WaitComplete it
+// means the command is done, or that a later one has been echoed (see
+// WaitCompleteRequest.linuxcnc_serial), or, for a wait without
+// linuxcnc_serial, that nothing has been sent through the server's current
+// connection (answered at once, without reading the status).
 type RcsStatus int32
 
 const (
@@ -3296,7 +3301,7 @@ func (x *BrakeCommand) GetSpindle() int32 {
 // Feed rate override command
 type FeedrateCommand struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Scale         float64                `protobuf:"fixed64,1,opt,name=scale,proto3" json:"scale,omitempty"` // Feed rate scale (0.0-2.0+); must be finite and not negative
+	Scale         float64                `protobuf:"fixed64,1,opt,name=scale,proto3" json:"scale,omitempty"` // Feed override, 1.0 = 100%; must be finite and not negative (the server sets no upper limit)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3341,7 +3346,7 @@ func (x *FeedrateCommand) GetScale() float64 {
 // Rapid rate override command
 type RapidrateCommand struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Scale         float64                `protobuf:"fixed64,1,opt,name=scale,proto3" json:"scale,omitempty"` // Rapid rate scale (0.0-1.0); must be finite and not negative
+	Scale         float64                `protobuf:"fixed64,1,opt,name=scale,proto3" json:"scale,omitempty"` // Rapid override, 1.0 = 100%; must be finite and not negative (the server sets no upper limit)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4935,7 +4940,11 @@ type CommandResponse struct {
 	Serial int32 `protobuf:"varint,1,opt,name=serial,proto3" json:"serial,omitempty"`
 	// From SendCommand: RCS_DONE means the command was dispatched to LinuxCNC,
 	// not that it finished (a stop is answered the same way, once its send
-	// has returned). From WaitComplete: the outcome of the wait.
+	// has returned). From WaitComplete: the outcome of the wait; RCS_DONE
+	// there means the command is done, or that LinuxCNC has echoed a later
+	// command, which says nothing about how the awaited one ended, or (a
+	// wait without linuxcnc_serial) that nothing has been sent through the
+	// server's current connection, answered at once without a status read.
 	Status       RcsStatus `protobuf:"varint,2,opt,name=status,proto3,enum=linuxcnc.RcsStatus" json:"status,omitempty"`
 	ErrorMessage string    `protobuf:"bytes,3,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"` // Error message if status is RCS_ERROR
 	// LinuxCNC's own serial number for the command the server handed to
@@ -4944,9 +4953,10 @@ type CommandResponse struct {
 	// LinuxCNC's send normally returns once the task has echoed the serial
 	// (TaskStatus.echo_serial_number), but it gives up after about 5 seconds
 	// without an error if the task does not answer; acknowledged says which
-	// of the two happened. Use WaitComplete, or the status, to confirm
-	// completion: compare this value with echo_serial_number, or pass it to
-	// WaitComplete. For a command sent as several LinuxCNC messages (coolant,
+	// of the two happened. An echo_serial_number at or past this value shows
+	// that the task took the command; how it ended is the status's state
+	// (TaskStatus.state) while echo_serial_number still equals this value.
+	// WaitComplete with this value makes that check. For a command sent as several LinuxCNC messages (coolant,
 	// set_limit, override_config, program_options, and program open, a close
 	// followed by the open) it is the serial of the last one LinuxCNC took. Unset
 	// when the command was not dispatched, which includes a command LinuxCNC
@@ -4959,10 +4969,17 @@ type CommandResponse struct {
 	// is not answering. The command is not withdrawn: it stays in the queue
 	// and runs when the task answers again, unless that LinuxCNC has shut
 	// down or been restarted meanwhile. Unset when the server cannot tell:
-	// nothing was dispatched, no good status read was made after the send
-	// (the status could not be read), the server's status turned out to belong to another LinuxCNC than the one
-	// that took the command (the server then stops), or the server is older
-	// than this field. It does not change status: RCS_DONE still means
+	// the command was not dispatched or answered RCS_ERROR; no good status
+	// read was made after the send (the status could not be read, or, for a
+	// stop, the server's status lock was busy at that moment: a stop's answer
+	// does not wait for it); the server's connection to LinuxCNC changed
+	// between the send and that read, or the server found LinuxCNC gone; the
+	// server's status turned out to belong to another LinuxCNC than the one
+	// that took the command; or the server is older than this field. That
+	// last-but-one case makes the server find LinuxCNC gone (and stop) at once
+	// for a command that is not a stop; for a stop it only leaves
+	// acknowledged unset, and the server finds LinuxCNC gone later, by its
+	// periodic check or with the next command that is not a stop. It does not change status: RCS_DONE still means
 	// "dispatched". For a command sent as several LinuxCNC messages it
 	// describes the last one LinuxCNC took.
 	Acknowledged *bool `protobuf:"varint,5,opt,name=acknowledged,proto3,oneof" json:"acknowledged,omitempty"`
@@ -4982,10 +4999,17 @@ type CommandResponse struct {
 	// of a status with the same connection_id, and only with that. Empty
 	// whenever linuxcnc_serial is unset; also empty when the server's status
 	// turned out to belong to another LinuxCNC than the one that took the
-	// command, and for a stop written by a command helper process started for
-	// it (after the server found LinuxCNC gone, or when the previous helper had
-	// ended): such a helper opens whatever LinuxCNC runs at that moment. See
-	// ServerInfo.connection_id for what equal and different values mean.
+	// command, and for a command written by a command helper process that has
+	// not been checked against the server's connection. Such a helper opens
+	// whatever LinuxCNC runs at that moment. Mostly that is a stop, written by
+	// a helper started for it (after the server found LinuxCNC gone, or when
+	// the previous helper had ended) or one started since the server last
+	// checked LinuxCNC's shared memory. Before any other command is written the
+	// server checks the helper it will use, but if that helper ends after the
+	// check and another call starts a replacement first, the command goes
+	// through the unchecked replacement and its connection_id is empty too. So
+	// any command can come back without one. See ServerInfo.connection_id for
+	// what equal and different values mean.
 	// Always empty from WaitComplete and from a server older than this field.
 	ConnectionId  string `protobuf:"bytes,7,opt,name=connection_id,json=connectionId,proto3" json:"connection_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -6179,9 +6203,15 @@ func (x *AxisConfig) GetJoints() []int32 {
 
 type MachineConfig struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
-	IniFilename string                 `protobuf:"bytes,1,opt,name=ini_filename,json=iniFilename,proto3" json:"ini_filename,omitempty"`  // INI file LinuxCNC was started with
-	IniReadable bool                   `protobuf:"varint,2,opt,name=ini_readable,json=iniReadable,proto3" json:"ini_readable,omitempty"` // False if the server could not read that file; INI-based fields are then empty or 0
-	MachineName string                 `protobuf:"bytes,3,opt,name=machine_name,json=machineName,proto3" json:"machine_name,omitempty"`  // [EMC]MACHINE
+	IniFilename string                 `protobuf:"bytes,1,opt,name=ini_filename,json=iniFilename,proto3" json:"ini_filename,omitempty"` // INI file LinuxCNC was started with
+	// False if the server could not read that file, and also when the machine
+	// now has joints or axes the server did not read settings for; INI-based
+	// fields are then empty or 0. The settings are kept per connection and per
+	// INI file name: a status naming another file makes the server read that
+	// one, and a reconnect reads the file again unless it can reuse settings
+	// read while it waited.
+	IniReadable bool   `protobuf:"varint,2,opt,name=ini_readable,json=iniReadable,proto3" json:"ini_readable,omitempty"`
+	MachineName string `protobuf:"bytes,3,opt,name=machine_name,json=machineName,proto3" json:"machine_name,omitempty"` // [EMC]MACHINE
 	// Kinematics
 	Kinematics       string         `protobuf:"bytes,4,opt,name=kinematics,proto3" json:"kinematics,omitempty"`                                                             // [KINS]KINEMATICS in full, e.g. "trivkins coordinates=XYYZ kinstype=BOTH"
 	KinematicsModule string         `protobuf:"bytes,5,opt,name=kinematics_module,json=kinematicsModule,proto3" json:"kinematics_module,omitempty"`                         // Its first word, e.g. "trivkins"
@@ -6212,8 +6242,10 @@ type MachineConfig struct {
 	MaxAngularVelocity     float64 `protobuf:"fixed64,18,opt,name=max_angular_velocity,json=maxAngularVelocity,proto3" json:"max_angular_velocity,omitempty"`             // [TRAJ]MAX_ANGULAR_VELOCITY
 	DefaultAngularVelocity float64 `protobuf:"fixed64,19,opt,name=default_angular_velocity,json=defaultAngularVelocity,proto3" json:"default_angular_velocity,omitempty"` // [TRAJ]DEFAULT_ANGULAR_VELOCITY
 	// Display hints from the [DISPLAY] section
-	Lathe              bool           `protobuf:"varint,20,opt,name=lathe,proto3" json:"lathe,omitempty"`                                                        // [DISPLAY]LATHE = 1
-	BackToolLathe      bool           `protobuf:"varint,21,opt,name=back_tool_lathe,json=backToolLathe,proto3" json:"back_tool_lathe,omitempty"`                 // [DISPLAY]BACK_TOOL_LATHE = 1
+	// True when the value, with surrounding whitespace removed, is 1, true or
+	// yes (any case); anything else is false. AXIS counts any non-empty value, so LATHE = 0 is false here.
+	Lathe              bool           `protobuf:"varint,20,opt,name=lathe,proto3" json:"lathe,omitempty"`                                                        // [DISPLAY]LATHE
+	BackToolLathe      bool           `protobuf:"varint,21,opt,name=back_tool_lathe,json=backToolLathe,proto3" json:"back_tool_lathe,omitempty"`                 // [DISPLAY]BACK_TOOL_LATHE, same rule as lathe
 	MaxFeedOverride    float64        `protobuf:"fixed64,22,opt,name=max_feed_override,json=maxFeedOverride,proto3" json:"max_feed_override,omitempty"`          // [DISPLAY]MAX_FEED_OVERRIDE (1.2 = 120%); 0 if not set
 	MinSpindleOverride float64        `protobuf:"fixed64,23,opt,name=min_spindle_override,json=minSpindleOverride,proto3" json:"min_spindle_override,omitempty"` // [DISPLAY]MIN_SPINDLE_OVERRIDE; 0 if not set
 	MaxSpindleOverride float64        `protobuf:"fixed64,24,opt,name=max_spindle_override,json=maxSpindleOverride,proto3" json:"max_spindle_override,omitempty"` // [DISPLAY]MAX_SPINDLE_OVERRIDE; 0 if not set
@@ -6499,16 +6531,24 @@ type ServerInfo struct {
 	// When the server reads LinuxCNC's error channel right now: "on-demand"
 	// (only while a StreamErrors client is connected, so without one
 	// status.errors holds only what earlier streams read), "always" (from the
-	// connect on) or "off" (never; StreamErrors is refused). A server started with "auto", the default,
-	// reports "auto" until it has connected and then the mode it chose from the
-	// INI file's [DISPLAY]DISPLAY.
+	// connect on) or "off" (never; StreamErrors is refused). A server started
+	// with "auto", the default, reports "auto" until it has connected and then
+	// the mode it chose from the INI file's [DISPLAY]DISPLAY. If the machine
+	// was in cycle when the server connected, the INI file is not read yet and
+	// the server reports "always" (and reads that way) until it has read the
+	// file after the cycle, then the mode it chose.
 	ErrorChannelMode string `protobuf:"bytes,4,opt,name=error_channel_mode,json=errorChannelMode,proto3" json:"error_channel_mode,omitempty"`
 	// How many stops this server wrote to LinuxCNC that its task is not
-	// known to have taken: a stop whose send returned with the echo behind
-	// its serial (CommandResponse.acknowledged false) counts until a good
-	// status read shows the echo at or past it; a stop lost with the
-	// server's command helper process (it may still be in LinuxCNC's queue)
-	// counts until a stop written after it has been taken. While it is above
+	// known to have taken: a stop written to LinuxCNC counts from the end of
+	// its send until a good status read shows the echo at or past its serial,
+	// so this includes stops answered with CommandResponse.acknowledged false
+	// and stops answered with acknowledged unset because no good status read
+	// was made after the send (a stop the server's status cannot judge,
+	// because that status belongs to another LinuxCNC or LinuxCNC was found
+	// gone, is not counted); a stop whose send has an unknown outcome (lost
+	// with the server's command helper process, or an unexpected failure after
+	// it may have been written; it may still be in LinuxCNC's queue) counts
+	// until a stop written after it has been taken. While it is above
 	// 0, commands that are not stops are held and then refused (see
 	// SendCommand). A reconnect to the same LinuxCNC keeps it; one that
 	// finds an echo serial that went backwards (a LinuxCNC that started

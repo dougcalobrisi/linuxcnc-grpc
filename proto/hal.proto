@@ -330,7 +330,8 @@ message GetValueResponse {
   HalType type = 5;             // Type of the value
 }
 
-// Response for component_exists/component_ready/pin_has_writer
+// Not used: no RPC returns it. Kept because removing it would break client
+// code that refers to the type.
 message BoolResponse {
   int32 serial = 1;
   bool success = 2;

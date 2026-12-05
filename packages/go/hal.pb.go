@@ -2571,7 +2571,8 @@ func (x *GetValueResponse) GetType() HalType {
 	return HalType_HAL_TYPE_UNSPECIFIED
 }
 
-// Response for component_exists/component_ready/pin_has_writer
+// Not used: no RPC returns it. Kept because removing it would break client
+// code that refers to the type.
 type BoolResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Serial        int32                  `protobuf:"varint,1,opt,name=serial,proto3" json:"serial,omitempty"`
