@@ -204,7 +204,8 @@ def check_token(token: str, source: str) -> str:
             f"the token in {source} has {len(token)} characters; use at most "
             f"{MAXIMUM_TOKEN_LENGTH} (gRPC metadata must carry it)"
         )
-    if not _TOKEN_PATTERN.match(token):
+    # fullmatch: `$` would let a final newline through, which presented tokens never carry.
+    if not _TOKEN_PATTERN.fullmatch(token):
         raise CredentialFileError(
             f"the token in {source} must be printable ASCII without spaces "
             "(for example `openssl rand -hex 32`)"

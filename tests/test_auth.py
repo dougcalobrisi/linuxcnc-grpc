@@ -664,7 +664,7 @@ class TestSecurityWarnings:
         assert exit_status.value.code == 2
         serve.assert_not_called()
 
-    @pytest.mark.parametrize("bad_token", ["", "short", "x" * 1025])
+    @pytest.mark.parametrize("bad_token", ["", "short", "x" * 1025, "a" * 32 + "\n"])
     def test_create_server_refuses_an_unusable_token(self, server_module, bad_token):
         with pytest.raises(auth.CredentialFileError):
             server_module.create_server(host="127.0.0.1", port=0, token=bad_token)
