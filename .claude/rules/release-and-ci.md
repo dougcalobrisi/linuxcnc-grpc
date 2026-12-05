@@ -130,8 +130,8 @@ including 0: an example that stops early without an error has still lost its str
 
 ### Dependency updates
 
-Dependabot only watches `github-actions`. Security updates of the other ecosystems are done by
-hand, one package at a time (`uv lock --upgrade-package <name>`, `npm update <name>`,
+Dependabot watches `github-actions` and the docs theme modules (`gomod` in `/docs`). Security
+updates of the other ecosystems are done by hand, one package at a time (`uv lock --upgrade-package <name>`, `npm update <name>`,
 `cargo update -p <name> --precise <version>`), never a full re-resolve: `grpcio-tools`,
 `protobuf` (Python) and `ts-proto` decide what the generated code looks like, and CI's proto
 check fails if it changes. Run the generator afterwards and check nothing generated changed.
@@ -153,6 +153,13 @@ check fails if it changes. Run the generator afterwards and check nothing genera
   alert, so check `gh api "/advisories?ecosystem=go&affects=<module>@<version>"`).
   `protoc-gen-go` and `protoc-gen-go-grpc` are pinned in `ci.yml` and are separate from the
   runtime versions in `go.mod`, so a runtime update does not change the generated Go code.
+- `golang.org/x/net` stays at 0.58.0 (indirect, through grpc): 0.60.0 fixes four HTTP/2
+  *server* advisories (GO-2026-6603, 6611, 6612, 6617) but needs Go 1.26. This module is a
+  gRPC client and govulncheck finds none of them reachable, so it is not worth raising the
+  minimum Go. Revisit when grpc requires it or the minimum moves to 1.26.
+- Rust: check the lock files against OSV (`api.osv.dev/v1/querybatch`, or `cargo audit`).
+  `pin-utils` (through hyper 1.8) is flagged unmaintained, not vulnerable; it goes when hyper
+  is next updated.
 - `examples/node/package-lock.json` only records the link to `packages/node` and its ranges;
   the versions are in `packages/node/package-lock.json`.
 
