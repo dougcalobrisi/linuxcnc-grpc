@@ -128,8 +128,8 @@ The server does not switch modes or teleop for you; see
 | `not_sent` | bool | With `RCS_ERROR`, `true` means nothing was written to LinuxCNC, so sending again cannot run the command twice; see [`not_sent`](../guides/commands.md#not_sent-says-when-a-retry-is-safe). |
 | `connection_id` | string | The server connection that took the command, set only with `linuxcnc_serial` and only when the server can name it; see [Telling servers and connections apart](../guides/identity.md). |
 
-A stop's answer can also have an empty `connection_id`; then don't compare
-its serial.
+Any command's answer can have an empty `connection_id`, a stop's most often; then don't
+compare its serial.
 
 **Error codes:**
 
