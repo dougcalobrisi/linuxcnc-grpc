@@ -34,7 +34,7 @@ pip install linuxcnc-grpc
 go get github.com/dougcalobrisi/linuxcnc-grpc
 ```
 
-Requires Go 1.25 or later.
+Requires Go 1.26 or later.
 {{% /tab %}}
 {{% tab "Node.js / TypeScript" %}}
 ```bash

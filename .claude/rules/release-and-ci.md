@@ -138,12 +138,13 @@ check fails if it changes. Run the generator afterwards and check nothing genera
 - `@grpc/grpc-js` is held to one minor series with `~` on purpose: 1.14.x crashed with the
   ts-proto client ("Incorrect arguments passed"). Test the client against the mock server
   before moving to a new series.
-- Go is at `go 1.25.0` in `go.mod` and `examples/go/go.mod`. CI's `test-go` job runs on 1.25
-  (the declared minimum) and on the current stable Go; the proto check and the examples job
-  use 1.25.
-  `google.golang.org/grpc` 1.81 and newer and `golang.org/x/net` 0.51 and newer need Go 1.25,
-  and every grpc release with the security fixes of 2026 is newer than that, so the minimum
-  was raised from 1.24. The `go` line is what users must have: raise it only when a
+- Go is at `go 1.26.0` in `go.mod` and `examples/go/go.mod` (and `go 1.26` in `docs/go.mod`,
+  which only pins the theme modules; the docs workflow installs that Go). CI's `test-go` job
+  runs on 1.26 (the declared minimum) and on the current stable Go; the proto check and the
+  examples job use 1.26.
+  The minimum went from 1.24 to 1.25 for `google.golang.org/grpc` 1.81+, and from 1.25 to
+  1.26 for `golang.org/x/net` 0.60.0 and newer (it is at 0.62.0, for six advisories:
+  GO-2026-6603, 6611, 6612, 6617, 6860, 6866), when Go 1.25 had left Go's support window. The `go` line is what users must have: raise it only when a
   dependency demands it, together with CI's `go-version` (three places in `ci.yml`), the
   changelog (Upgrade notes), `examples/go/README.md` and `docs/content/get-started/client-quickstart.md`.
   No `toolchain` line.
@@ -153,10 +154,6 @@ check fails if it changes. Run the generator afterwards and check nothing genera
   alert, so check `gh api "/advisories?ecosystem=go&affects=<module>@<version>"`).
   `protoc-gen-go` and `protoc-gen-go-grpc` are pinned in `ci.yml` and are separate from the
   runtime versions in `go.mod`, so a runtime update does not change the generated Go code.
-- `golang.org/x/net` stays at 0.58.0 (indirect, through grpc): 0.60.0 fixes four HTTP/2
-  *server* advisories (GO-2026-6603, 6611, 6612, 6617) but needs Go 1.26. This module is a
-  gRPC client and govulncheck finds none of them reachable, so it is not worth raising the
-  minimum Go. Revisit when grpc requires it or the minimum moves to 1.26.
 - Rust: check the lock files against OSV (`api.osv.dev/v1/querybatch`, or `cargo audit`).
   `pin-utils` (through hyper 1.8) is flagged unmaintained, not vulnerable; it goes when hyper
   is next updated.
