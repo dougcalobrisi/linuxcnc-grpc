@@ -36,6 +36,7 @@ All automation scripts are in the `scripts/` directory:
 | `publish-all.sh` | Publish all packages (with confirmation). Refuses a working tree with uncommitted changes unless given `--allow-dirty`; with `--tag`, checks an existing local or remote tag first and creates the tag only if every package was published. `--allow-dirty` with `--tag` is refused (exit 1, before anything else, dry run included): a dirty tree must not be tagged as what was published |
 | `sync-versions.sh` | Synchronize version across all packages, the example projects and doc examples |
 | `common.sh` | Shared helper functions sourced by other scripts |
+| `check-docs-links.py` | Check every internal reference of the built docs site (`docs/public`): `<a href>` links and their `#anchor`s (`#top` needs no id), `<link href>` resources, SVG `<use href>`/`xlink:href` icons (the fragment must be an id of that SVG file, or of the page for a bare `#id`) and alias pages' meta refresh destinations. The base URL comes from `--hugo-config docs/hugo.toml` (its `baseURL`) or `--base-url`. Run by `docs.yml` after the Hugo build. Hugo and hugo-book check only that a linked page exists |
 | `wait-for-linuxcnc.py` | Poll LinuxCNC readiness (used by e2e CI). Each attempt, and the initial `import linuxcnc` check, runs in a child process with a timeout; `--timeout` covers the whole run |
 
 ### Building Packages
@@ -89,6 +90,7 @@ GitHub Actions workflows:
 
 - **ci.yml**: Runs on push/PR - tests all languages, checks proto freshness, checks package README freshness
 - **e2e.yml**: Runs on push/PR - e2e tests against a real LinuxCNC simulator (builds from source on Ubuntu 24.04). The tests skip themselves when the server cannot be reached and pytest counts that as success, so a step after the run reads the JUnit report and fails the job if no test passed or any test was skipped for a reason not listed in `TOLERATED_SKIP_REASONS` The LinuxCNC build cache key includes `LINUXCNC_COMMIT` as well as the tag and platform, and the "Verify LinuxCNC commit" step compares the checkout's `git rev-parse HEAD` with it on every run, restored or freshly cloned; change `LINUXCNC_VERSION` and `LINUXCNC_COMMIT` together.
+- **docs.yml**: Builds the Hugo site and checks its links (`check-docs-links.py`) on pull requests and pushes to main that touch `docs/**`, the workflow, the `Makefile` or the check script; uploads and deploys to GitHub Pages only for a push to main or a manual dispatch from main (a manual run from another branch only builds and checks). Deploying runs share one concurrency group: a running deploy is never cancelled, though a newer queued run may replace a pending one. Every other run has its own group; a newer push to a pull request cancels its older build
 - **release.yml**: Unified release workflow (manual dispatch) - publishes to PyPI, npm, and crates.io
 - **version-bump.yml**: Creates a version bump PR (manual dispatch) - updates all package versions via `sync-versions.sh`
 

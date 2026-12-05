@@ -51,6 +51,7 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── build-*.sh             # Build scripts per language
 │   ├── publish-*.sh           # Publish scripts per registry
 │   ├── sync-versions.sh       # Version management
+│   ├── check-docs-links.py    # Check internal links and anchors of the built docs site
 │   └── wait-for-linuxcnc.py   # Poll LinuxCNC readiness (e2e CI)
 ├── tests/                     # Python test suite
 │   ├── test_e2e.py            # E2E tests against real LinuxCNC simulator
@@ -59,6 +60,7 @@ Repository: `dougcalobrisi/linuxcnc-grpc`
 │   ├── test_*_service.py      # Unit tests for gRPC services
 │   ├── test_connection.py     # Start without LinuxCNC, reconnect, health
 │   ├── test_wait_for_linuxcnc.py  # scripts/wait-for-linuxcnc.py
+│   ├── test_check_docs_links.py   # scripts/check-docs-links.py
 │   ├── test_error_broker.py   # Error fan-out, StreamErrors, status.errors
 │   ├── test_health_service.py # Health Check/Watch, watcher cap, the Watch storm
 │   ├── health_watch_storm.py  # Child process for the storm test (not collected)
@@ -326,4 +328,4 @@ make docs-serve    # Downloads theme + starts live-reload server at localhost:13
 make docs-build    # Production build to docs/public/
 ```
 
-The Hugo theme (hugo-book) is downloaded at build time and gitignored. The GitHub Actions workflow (`.github/workflows/docs.yml`) builds and deploys on push to main when `docs/**`, the workflow or the `Makefile` changes; the hugo-book theme is pinned in the `Makefile` (`HUGO_BOOK_VERSION`, `HUGO_BOOK_COMMIT`).
+The Hugo theme (hugo-book) is downloaded at build time and gitignored. The GitHub Actions workflow (`.github/workflows/docs.yml`) builds and deploys on push to main when `docs/**`, the workflow, the `Makefile` or `scripts/check-docs-links.py` changes, and on pull requests touching those (or a manual run from another branch) it only builds and checks every internal link, `#anchor`, resource and alias redirect (`scripts/check-docs-links.py docs/public --hugo-config docs/hugo.toml`; Hugo itself never checks anchors). Deploys happen only from main, and a running deploy is never cancelled (a newer queued run may replace a pending one). The hugo-book theme is pinned in the `Makefile` (`HUGO_BOOK_VERSION`, `HUGO_BOOK_COMMIT`).
