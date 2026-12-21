@@ -1,6 +1,6 @@
 ---
 title: "Contributing"
-description: "How to run the linuxcnc-grpc end-to-end tests against a real LinuxCNC."
+description: "How to run the linuxcnc-grpc end-to-end tests against the real server and a LinuxCNC simulator."
 weight: 50
 bookFlatSection: true
 ---
