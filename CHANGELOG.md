@@ -6,6 +6,7 @@ All notable changes to linuxcnc-grpc (the server and the Python, Go, Node.js and
 
 ### Documentation
 - The Get started, Guides and Contributing pages of the docs site list their pages with a line on each, instead of showing only a heading.
+- The docs home page has a title that says what the server does, and the empty Tags and Categories pages are gone.
 
 ## 1.1.0
 

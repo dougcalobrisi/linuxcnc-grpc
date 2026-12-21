@@ -30,7 +30,9 @@ build.
 
   `weight` orders the sections (get-started 10, guides 20, server 30, api-reference 40,
   contributing 50) and the pages inside each. A section folder without a page of its own has
-  an `_index.md` with only a `title`, its `weight` and `bookFlatSection: true`.
+  an `_index.md` with a `title`, a `description`, its `weight` and `bookFlatSection: true`, and a
+  body that lists the section's pages in weight order with one line on each. A new page adds its
+  line there.
 
   Page conventions:
   - The page title comes from the front-matter `title` (the layouts render it as the H1), so a
@@ -57,7 +59,7 @@ Dependabot opens a pull request when doug-sh-docs or hugo-book has a new release
 hand, run in `docs/`:
 
 ```bash
-hugo mod get github.com/dougcalobrisi/doug-sh-docs@v0.2.1
+hugo mod get github.com/dougcalobrisi/doug-sh-docs@v0.3.0
 hugo mod tidy
 ```
 

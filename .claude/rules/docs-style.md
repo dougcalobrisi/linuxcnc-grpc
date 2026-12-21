@@ -59,8 +59,9 @@ WaitComplete ignores `request.serial`; examples never take a machine out of E-st
 - **Moves:** a page that moves or is renamed keeps its old URL in `aliases:`. An alias drops
   the `#fragment`, so `/server/` stays a real page with `{#security-considerations}`.
 - **Sections:** folders under `content/` are the nav groups, ordered by `weight`. A group
-  without a page of its own has an `_index.md` with a title, its weight and
-  `bookFlatSection: true`.
+  without a page of its own has an `_index.md` with a title, a `description`, its weight and
+  `bookFlatSection: true`, and a body that lists its pages in weight order, one line on each.
+  A new page in the group adds its line there.
 - **Tabs:** `{{< tabs >}}` with no argument, one `{{% tab "Python" %}}` ... `{{% /tab %}}` per
   language, closed by `{{< /tabs >}}`.
 - **Alerts:** `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`.

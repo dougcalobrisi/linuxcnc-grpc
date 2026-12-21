@@ -5,13 +5,13 @@ weight: 20
 bookFlatSection: true
 ---
 
-Task-by-task guides to writing a client for linuxcnc-grpc.
+Guides to writing clients for linuxcnc-grpc, its example programs, and what to watch for.
 
 - [Sending commands and waiting](commands.md): what the answers of `SendCommand` and `WaitComplete` mean.
 - [Stops go first](stops.md): which commands only stop something, and how the server sends them ahead of the rest.
 - [Errors and reasons](errors.md): the gRPC status codes the server answers with, and the reasons it adds.
 - [Error messages and the GUI](error-messages.md): why each LinuxCNC error message reaches either the GUI or the server, never both.
-- [Telling servers and connections apart](identity.md): what to do when command serials and error numbers start again.
+- [Telling servers and connections apart](identity.md): what to do when command serials and error sequence numbers start again.
 - [Examples guide](examples.md): the six example programs, in Python, Go, Node.js and Rust.
 - [Monitor a job and send alerts](job-monitor.md): `job_monitor.py`, which watches one machine and reports on its jobs.
 - [Log HAL values to CSV and Prometheus](hal-logging.md): `hal_logger.py`, which records chosen HAL values as they change.

@@ -31,7 +31,7 @@ enableGitInfo = false
 
 [params]
   # The home page's <title>, written for search results (doug-sh-docs v0.3.0+).
-  HomeTitle = "LinuxCNC gRPC: Control a LinuxCNC Machine over gRPC"
+  HomeTitle = "LinuxCNC gRPC: Monitor and Control a LinuxCNC Machine"
   BookTheme = "auto"
   BookSection = "/"
   BookSearch = true
