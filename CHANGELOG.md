@@ -2,6 +2,11 @@
 
 All notable changes to linuxcnc-grpc (the server and the Python, Go, Node.js and Rust clients) are listed here. Versions follow [semantic versioning](https://semver.org).
 
+## Unreleased
+
+### Documentation
+- The Get started, Guides and Contributing pages of the docs site list their pages with a line on each, instead of showing only a heading.
+
 ## 1.1.0
 
 Everything in 1.1 is additive on the wire: 1.0 clients work with a 1.1 server, and 1.1 clients work with a 1.0 server apart from the new RPCs and fields. The protos carry no version of their own, and the `linuxcnc` and `hal` package names are unchanged. The package version is the API version.
