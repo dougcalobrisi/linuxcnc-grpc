@@ -1,5 +1,9 @@
 baseURL = "https://doug.sh/docs/linuxcnc-grpc/"
 title = "LinuxCNC gRPC"
+
+# No taxonomy pages: nothing here uses tags or categories, so /tags/ and
+# /categories/ were empty pages listed in the sitemap.
+disableKinds = ["taxonomy", "term"]
 # The shared doug.sh look (github.com/dougcalobrisi/doug-sh-docs) layered over hugo-book,
 # both Hugo modules: the versions are pinned in go.mod and go.sum next to this file.
 # Update one with `hugo mod get <path>@<version>` in docs/.
@@ -26,6 +30,8 @@ enableGitInfo = false
   tabWidth = 4
 
 [params]
+  # The home page's <title>, written for search results (doug-sh-docs v0.3.0+).
+  HomeTitle = "LinuxCNC gRPC: Monitor and Control a LinuxCNC Machine"
   BookTheme = "auto"
   BookSection = "/"
   BookSearch = true
