@@ -21,7 +21,8 @@ build.
 - `content/` - Markdown documentation pages, in section folders that become the nav groups:
   - `_index.md` - the home page.
   - `get-started/` - server setup, client quickstart, tutorial.
-  - `guides/` - commands, stops, errors, error messages, identity, examples.
+  - `guides/` - commands, stops, errors, error messages, identity, examples, job monitor, HAL
+    logging, use cases and FAQ.
   - `server/` - `_index.md` is the server configuration page (`/server/`), plus autostart,
     lifecycle, unresponsive task, limits, embedding and troubleshooting.
   - `api-reference/` - `_index.md` is the API overview (`/api-reference/`), plus the

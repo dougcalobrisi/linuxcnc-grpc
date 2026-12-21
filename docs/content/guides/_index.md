@@ -1,11 +1,11 @@
 ---
 title: "Guides"
-description: "How to send commands, handle stops and errors, tell servers apart, and use the example programs with linuxcnc-grpc."
+description: "How to send commands, handle stops and errors, tell servers apart and use the example programs with linuxcnc-grpc."
 weight: 20
 bookFlatSection: true
 ---
 
-Guides to writing clients for linuxcnc-grpc, its example programs, and what to watch for.
+Guides to writing a client for linuxcnc-grpc, the example programs and answers to common questions.
 
 - [Sending commands and waiting](commands.md): what the answers of `SendCommand` and `WaitComplete` mean.
 - [Stops go first](stops.md): which commands only stop something, and how the server sends them ahead of the rest.
