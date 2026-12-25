@@ -9,10 +9,15 @@ ids each page defines, and reports every internal reference whose target is miss
 the page itself for a bare #id), and the destination of an alias page's
 <meta http-equiv="refresh">.
 
+With --published-urls it also compares the site with a list of every page URL ever published.
+A listed URL the site no longer has is an error, so a page cannot be moved or removed without
+an alias. A page missing from the list is one too, so the list stays complete.
+
 Usage:
-  scripts/check-docs-links.py docs/public --hugo-config docs/hugo.toml
+  scripts/check-docs-links.py docs/public --hugo-config docs/hugo.toml \
+      --published-urls docs/published-urls.txt
   scripts/check-docs-links.py docs/public --base-url https://doug.sh/docs/linuxcnc-grpc/
-Exit status: 0 when every internal reference resolves, 1 otherwise.
+Exit status: 0 when every internal reference resolves and the list matches, 1 otherwise.
 """
 
 import argparse
@@ -137,6 +142,32 @@ def find_broken_links(site_root, base_url):
     return broken_links
 
 
+def read_published_urls(list_path):
+    """The site-relative page URLs in the list, such as /guides/faq/. Blank lines and # comments are skipped."""
+    published_urls = []
+    for list_line in Path(list_path).read_text(encoding="utf-8").splitlines():
+        published_url = list_line.strip()
+        if not published_url or published_url.startswith("#"):
+            continue
+        if not (published_url.startswith("/") and published_url.endswith("/")):
+            raise ValueError(f"{list_path}: {published_url!r} must start and end with a slash")
+        published_urls.append(published_url)
+    return published_urls
+
+
+def compare_published_urls(site_root, published_urls):
+    """(gone, unlisted): listed URLs the site has no page for, and its pages the list lacks.
+
+    An alias page counts as a page: it keeps the old URL working.
+    """
+    site_root = Path(site_root)
+    built_urls = set()
+    for index_path in site_root.rglob("index.html"):
+        page_directory = index_path.parent.relative_to(site_root).as_posix()
+        built_urls.add("/" if page_directory == "." else f"/{page_directory}/")
+    return sorted(set(published_urls) - built_urls), sorted(built_urls - set(published_urls))
+
+
 def base_url_from_hugo_config(config_path):
     """The baseURL of a Hugo TOML config file, so the check follows the site's own setting."""
     try:
@@ -182,6 +213,9 @@ def main(argv=None):
     base_url_source.add_argument(
         "--base-url", help="the site's baseURL, e.g. https://doug.sh/docs/linuxcnc-grpc/"
     )
+    parser.add_argument(
+        "--published-urls", help="the list of every page URL ever published, e.g. docs/published-urls.txt"
+    )
     arguments = parser.parse_args(argv)
     site_root = Path(arguments.site_root)
     if not (site_root / "index.html").is_file():
@@ -195,11 +229,26 @@ def main(argv=None):
             return 1
     else:
         base_url = arguments.base_url
+    gone_urls, unlisted_urls = [], []
+    if arguments.published_urls:
+        try:
+            published_urls = read_published_urls(arguments.published_urls)
+        except (OSError, ValueError) as list_error:
+            print(f"ERROR: {list_error}", file=sys.stderr)
+            return 1
+        gone_urls, unlisted_urls = compare_published_urls(site_root, published_urls)
+    for gone_url in gone_urls:
+        print(f"{gone_url}: published before, now missing: add it to `aliases:` of the page that replaces it")
+    for unlisted_url in unlisted_urls:
+        print(f"{unlisted_url}: new page: add this URL to {arguments.published_urls}")
     broken_links = find_broken_links(site_root, base_url)
     for page_name, href, problem in broken_links:
         print(f"{page_name}: {href}: {problem}")
     if broken_links:
         print(f"{len(broken_links)} broken internal link(s).", file=sys.stderr)
+    if gone_urls or unlisted_urls:
+        print(f"{len(gone_urls)} published URL(s) missing, {len(unlisted_urls)} not listed.", file=sys.stderr)
+    if broken_links or gone_urls or unlisted_urls:
         return 1
     print("Every internal link, resource and anchor resolves.")
     return 0

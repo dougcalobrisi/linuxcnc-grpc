@@ -56,7 +56,10 @@ WaitComplete ignores `request.serial`; examples never take a machine out of E-st
   `BookPortableLinks = "error"` fails the build on a missing page;
   `scripts/check-docs-links.py` checks anchors in the built site. Absolute site URLs
   (`https://doug.sh/docs/linuxcnc-grpc/...`) appear only in README files and examples.
-- **Moves:** a page that moves or is renamed keeps its old URL in `aliases:`. An alias drops
+- **Moves:** a page that moves or is renamed keeps its old URL in `aliases:`, and a removed page
+  leaves its URL in the `aliases:` of the nearest page. `docs/published-urls.txt` lists every page
+  URL ever published: add a new page's URL there. `scripts/check-docs-links.py` fails the docs
+  build when a listed URL is missing or a page is not listed. An alias drops
   the `#fragment`, so `/server/` stays a real page with `{#security-considerations}`.
 - **Sections:** folders under `content/` are the nav groups, ordered by `weight`. A group
   without a page of its own has an `_index.md` with a title, a `description`, its weight and

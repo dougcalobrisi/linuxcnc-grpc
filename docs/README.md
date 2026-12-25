@@ -45,7 +45,9 @@ build.
   - A heading that another page, a README or an example links to has an explicit id
     (`## Security Considerations {#security-considerations}`), so editing its text does not
     break the links.
-  - A page that moves keeps its old URL in `aliases:` in its front matter.
+  - A page that moves keeps its old URL in `aliases:` in its front matter. A page that is removed
+    leaves its URL in the `aliases:` of the nearest page. `published-urls.txt` lists every page URL
+    ever published, and the docs build fails if one is missing or a new page is not listed.
   - Tab groups use `{{< tabs >}}` with no argument and `{{% tab "Name" %}}` for each tab.
   - A ```` ```mermaid ```` fence draws a diagram (the theme bundles Mermaid).
 - `go.mod`, `go.sum` - The theme, as two Hugo modules: doug-sh-docs, the shared look of
