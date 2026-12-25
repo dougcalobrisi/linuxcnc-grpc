@@ -1,0 +1,41 @@
+# Every page URL this site has ever published, relative to its base URL.
+# When a page moves or is removed, keep its line and put its URL in the `aliases:` of the page that
+# replaces it. Add a line for each new page. Delete a line only to retire a URL on purpose: it will
+# answer 404.
+# scripts/check-docs-links.py compares this list with the built site (docs.yml).
+/
+/api-reference/
+/api-reference/files/
+/api-reference/hal-service/
+/api-reference/linuxcnc-service/
+/api-reference/types/
+/contributing/
+/contributing/e2e-testing/
+/e2e-testing/
+/examples/
+/get-started/
+/get-started/client-quickstart/
+/get-started/server-setup/
+/get-started/tutorial/
+/getting-started/
+/guides/
+/guides/commands/
+/guides/error-messages/
+/guides/errors/
+/guides/examples/
+/guides/faq/
+/guides/hal-logging/
+/guides/identity/
+/guides/job-monitor/
+/guides/stops/
+/guides/use-cases/
+/server-setup/
+/server/
+/server/autostart/
+/server/embedding/
+/server/lifecycle/
+/server/limits/
+/server/troubleshooting/
+/server/unresponsive-task/
+/tutorial/
+/using-with-claude/

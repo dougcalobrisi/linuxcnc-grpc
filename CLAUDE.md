@@ -352,7 +352,9 @@ User-facing documentation is a Hugo static site in the `docs/` directory, deploy
 
 The section folders without a page of their own (`get-started`, `guides`, `contributing`) have an
 `_index.md` with only a title and `bookFlatSection: true`. Old page URLs (`/getting-started/`,
-`/server-setup/`, `/tutorial/`, `/examples/`, `/e2e-testing/`) redirect through `aliases:`.
+`/server-setup/`, `/tutorial/`, `/examples/`, `/e2e-testing/`, `/using-with-claude/`) redirect
+through `aliases:`. `docs/published-urls.txt` lists every page URL ever published; the docs build
+fails when one is missing or a new page is not listed.
 
 ### Local docs development
 
@@ -361,4 +363,4 @@ make docs-serve    # Live-reload server at localhost:1313 (needs Go to fetch the
 make docs-build    # Production build to docs/public/
 ```
 
-The theme is two Hugo modules, doug-sh-docs (the shared doug.sh look, its own repository) over hugo-book, pinned in `docs/go.mod` and `docs/go.sum` (see `docs/README.md` for updates; Dependabot opens the PRs). The GitHub Actions workflow (`.github/workflows/docs.yml`) builds and deploys on push to main when `docs/**`, the workflow or `scripts/check-docs-links.py` changes, and on pull requests touching those (or a manual run from another branch) it only builds and checks every internal link, `#anchor`, resource and alias redirect (`scripts/check-docs-links.py docs/public --hugo-config docs/hugo.toml`; Hugo itself never checks anchors). Deploys happen only from main, and a running deploy is never cancelled (a newer queued run may replace a pending one).
+The theme is two Hugo modules, doug-sh-docs (the shared doug.sh look, its own repository) over hugo-book, pinned in `docs/go.mod` and `docs/go.sum` (see `docs/README.md` for updates; Dependabot opens the PRs). The GitHub Actions workflow (`.github/workflows/docs.yml`) builds and deploys on push to main when `docs/**`, the workflow or `scripts/check-docs-links.py` changes, and on pull requests touching those (or a manual run from another branch) it only builds and checks every internal link, `#anchor`, resource and alias redirect (`scripts/check-docs-links.py docs/public --hugo-config docs/hugo.toml --published-urls docs/published-urls.txt`; Hugo itself never checks anchors). Deploys happen only from main, and a running deploy is never cancelled (a newer queued run may replace a pending one).

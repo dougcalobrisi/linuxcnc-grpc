@@ -68,8 +68,9 @@ jobs:
       # Hugo checks that a linked page exists, never that its #anchor does,
       # nor that the theme's stylesheet, icons and SVG sprites are there.
       # The base URL comes from hugo.toml, the one the site was built with.
-      - name: Check internal links, resources and anchors
-        run: python3 scripts/check-docs-links.py docs/public --hugo-config docs/hugo.toml
+      # The list makes a page moved or removed without an alias fail here.
+      - name: Check internal links, resources, anchors and published URLs
+        run: python3 scripts/check-docs-links.py docs/public --hugo-config docs/hugo.toml --published-urls docs/published-urls.txt
 
       - name: Upload artifact
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

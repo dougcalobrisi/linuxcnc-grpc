@@ -211,3 +211,41 @@ class TestMain:
         config_path.write_text('[params]\n  baseURL = "https://other/"\n', encoding="utf-8")
         with pytest.raises(ValueError, match="sets no baseURL"):
             link_checker.base_url_from_hugo_config(config_path)
+
+
+class TestPublishedUrls:
+    @pytest.fixture
+    def run_with_list(self, link_checker, built_site):
+        def run(list_text):
+            list_path = built_site.parent / "published-urls.txt"
+            list_path.write_text(list_text, encoding="utf-8")
+            return link_checker.main([str(built_site), "--base-url", BASE_URL, "--published-urls", str(list_path)])
+
+        return run
+
+    def test_a_complete_list_passes(self, run_with_list):
+        assert run_with_list("# comment\n\n/\n/guide/\n/server/\n") == 0
+
+    def test_a_removed_page_without_an_alias_fails(self, run_with_list, capsys):
+        assert run_with_list("/\n/guide/\n/server/\n/old-page/\n") == 1
+        assert "/old-page/: published before, now missing" in capsys.readouterr().out
+
+    def test_an_alias_page_keeps_the_old_url(self, run_with_list, built_site):
+        alias_path = built_site / "old-page" / "index.html"
+        alias_path.parent.mkdir()
+        alias_path.write_text(
+            f'<html><head><meta http-equiv=refresh content="0; url={BASE_URL}guide/"></head></html>', encoding="utf-8"
+        )
+        assert run_with_list("/\n/guide/\n/server/\n/old-page/\n") == 0
+
+    def test_a_new_page_must_be_listed(self, run_with_list, capsys):
+        assert run_with_list("/\n/guide/\n") == 1
+        assert "/server/: new page" in capsys.readouterr().out
+
+    def test_a_url_without_both_slashes_is_an_error(self, run_with_list, capsys):
+        assert run_with_list("/\n/guide\n/server/\n") == 1
+        assert "must start and end with a slash" in capsys.readouterr().err
+
+    def test_a_missing_list_is_an_error(self, link_checker, built_site):
+        missing_list = str(built_site.parent / "no-such-list.txt")
+        assert link_checker.main([str(built_site), "--base-url", BASE_URL, "--published-urls", missing_list]) == 1
