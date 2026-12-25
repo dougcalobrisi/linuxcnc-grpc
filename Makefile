@@ -197,4 +197,4 @@ docs-serve:
 
 # Build docs for production
 docs-build:
-	hugo --minify --source docs
+	hugo --cleanDestinationDir --minify --source docs
