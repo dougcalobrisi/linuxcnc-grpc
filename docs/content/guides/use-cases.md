@@ -1,6 +1,9 @@
 ---
 title: "Use cases"
 weight: 90
+aliases:
+  # Removed in 1.1. Drop this alias if a page returns at that URL: both would write the same file.
+  - /using-with-claude/
 ---
 
 What you can build on the server, with the RPCs each case uses and the thing to watch out for.
